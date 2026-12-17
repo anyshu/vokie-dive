@@ -1,6 +1,6 @@
-# Skydive MVP (`skydive-mvp`)
+# Vokie Dive
 
-基于 **macOS 原生感知与控制 + `Qwen-Audio-3.1-Jev-Tiny` + 双端可选视觉大脑（Mac 本地 MLX / 外部 RTX 5090 `Holo4-27B-NVFP4`）** 构建的 Skydive 风格连续语音桌面操控 MVP。
+基于 OpenAI Skydive 思路复刻的 macOS 实时连续语音桌面操控智能体，结合 **macOS 原生感知与控制 + `Qwen-Audio-3.1-Jev-Tiny` + 双端可选视觉大脑（Mac 本地 MLX / 外部 RTX 5090 `Holo4-27B-NVFP4`）** 构建。
 
 ## 核心架构
 - **语音识别与硬件抗回声（macOS ANE + VPIO AEC）**：`SpeechAnalyzer` + `SpeechTranscriber`（`zh-CN` 离线流式识别，已按 `CMTimeRange` 去重叠词）配合 `AVAudioInputNode` 硬件级回声消除（AEC），播放网易云音乐/播报语音时自动抑制外放声音回灌麦克风
@@ -89,7 +89,7 @@
       "skydive-macos": {
         "command": "/opt/homebrew/anaconda3/envs/skydive-mvp/bin/python",
         "args": [
-          "/Users/hc/.gemini/antigravity/scratch/skydive-mvp/python/mcp_server.py"
+          "/path/to/vokie-dive/python/mcp_server.py"
         ],
         "env": {
           "SKYDIVE_ORCHESTRATOR_HTTP": "http://127.0.0.1:18762"

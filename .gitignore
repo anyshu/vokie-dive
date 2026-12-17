@@ -1,0 +1,10 @@
+.build/
+macos-host/.build/
+__pycache__/
+*.pyc
+.models.json
+.owner_voice.wav
+.skill_cache.json
+.env
+.DS_Store
+*.log
