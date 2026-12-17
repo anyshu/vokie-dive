@@ -216,6 +216,7 @@ async def trigger_stop(clear_queue: bool = False, reason: str = "stop") -> None:
         else:
             state.running_task.summary = f"Stopped ({reason})"
         state.cancel_current_event.set()
+        asyncio.create_task(send_host_json({"type": "abort_execution"}))
     if clear_queue:
         for item in state.queued_items:
             item.status = "cancelled"
@@ -239,6 +240,7 @@ COMMAND_VERBS = (
     "网页", "浏览器", "百度", "谷歌", "必应", "哔哩", "b站", "网易", "音乐",
     "播放", "放一首", "听", "暂停", "点击", "点一下", "双击",
     "滚动", "往下", "往上", "回车", "复制", "粘贴", "刷新", "返回", "新建", "保存",
+    "后退", "前进", "撤销", "撤回", "顶部", "底部", "音量", "静音", "标签页",
     "第", "首", "个", "条", "换", "再", "继续", "确认", "取消", "大声", "小声", "全屏", "最大化", "最小化",
 )
 BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击", "打开网页", "打开浏览器"}
@@ -399,6 +401,12 @@ def format_step_label(step_idx: int, action_obj: dict[str, Any]) -> str:
         if action_obj.get("id") is not None:
             return f"Step {step_idx}: 在 #{action_obj.get('id')} 输入文本"
         return f"Step {step_idx}: 输入文本"
+    if act == "hotkey":
+        return f"Step {step_idx}: 快捷键 {'+'.join(str(k) for k in action_obj.get('keys', []))}"
+    if act == "scroll":
+        return f"Step {step_idx}: 滚动"
+    if act == "system_volume":
+        return f"Step {step_idx}: 调节系统音量"
     if act == "save_note":
         return f"Step {step_idx}: 暂存信息"
     if act == "done":

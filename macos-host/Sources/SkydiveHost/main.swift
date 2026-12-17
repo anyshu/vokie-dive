@@ -28,10 +28,12 @@ final class HostAppController: NSObject, NSApplicationDelegate {
     @MainActor
     private func setupHUDCallbacks() {
         OverlayHUD.shared.onEmergencyStop = { [weak self] in
+            ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
             self?.sendJSON(["type": "emergency_stop", "reason": "hud_or_esc"])
             OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 已发送中断")
         }
         OverlayHUD.shared.onPhysicalMouseTakeover = { [weak self] in
+            ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
             self?.sendJSON(["type": "emergency_stop", "reason": "human_mouse_takeover"])
             OverlayHUD.shared.hideCursorPill()
             OverlayHUD.shared.updateConnectionStatus("Skydive MVP · ✋ 已手动接管鼠标")
@@ -224,6 +226,12 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         case "voice_stop":
             Task { @MainActor in
                 OverlayHUD.shared.stopSpeakingImmediate()
+            }
+
+        case "abort_execution":
+            ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
+            Task { @MainActor in
+                OverlayHUD.shared.hideCursorPill()
             }
 
         case "preview_box":

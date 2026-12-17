@@ -38,8 +38,7 @@ struct ObservationResult: Codable {
 }
 
 private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDelegate {
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    var onFrame: ((CGImage, CFAbsoluteTime) -> Void)?
+    var onFrame: ((CVPixelBuffer, CFAbsoluteTime) -> Void)?
     var onError: ((Error) -> Void)?
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -48,9 +47,7 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
-        let ciImg = CIImage(cvPixelBuffer: pixelBuffer)
-        guard let cgImg = ciContext.createCGImage(ciImg, from: ciImg.extent) else { return }
-        onFrame?(cgImg, CFAbsoluteTimeGetCurrent())
+        onFrame?(pixelBuffer, CFAbsoluteTimeGetCurrent())
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -70,11 +67,12 @@ final class ScreenObserver {
 
     // Persistent 6fps SCStream live ring buffer
     private let streamQueue = DispatchQueue(label: "skydive.scstream", qos: .userInteractive)
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var _scStream: SCStream?
     private var _streamOutput: StreamOutputHandler?
     private var _isStreaming = false
     private var _isStartingStream = false
-    private var _latestStreamCGImage: CGImage?
+    private var _latestStreamPixelBuffer: CVPixelBuffer?
     private var _latestFullResCGImage: CGImage?
     private var _latestStreamTime: CFAbsoluteTime = 0
     private var _latestStreamThumb: [UInt8]?
@@ -212,8 +210,8 @@ final class ScreenObserver {
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
 
             let handler = StreamOutputHandler()
-            handler.onFrame = { [weak self] cgImg, ts in
-                self?.ingestStreamFrame(cgImg, timestamp: ts)
+            handler.onFrame = { [weak self] pixelBuffer, ts in
+                self?.ingestStreamFrame(pixelBuffer, timestamp: ts)
             }
             handler.onError = { [weak self] err in
                 fputs("[ScreenObserver] SCStream stopped with error: \(err.localizedDescription)\n", stderr)
@@ -236,12 +234,14 @@ final class ScreenObserver {
     }
 
     func stopLiveStream() {
-        lock.lock()
-        let stream = _scStream
-        _scStream = nil
-        _streamOutput = nil
-        _isStreaming = false
-        lock.unlock()
+        let stream = withLock { () -> SCStream? in
+            let s = _scStream
+            _scStream = nil
+            _streamOutput = nil
+            _isStreaming = false
+            _latestStreamPixelBuffer = nil
+            return s
+        }
         if let stream = stream {
             Task {
                 try? await stream.stopCapture()
@@ -250,35 +250,65 @@ final class ScreenObserver {
     }
 
     private func handleStreamStopped() {
-        lock.lock()
-        _isStreaming = false
-        _scStream = nil
-        _streamOutput = nil
-        lock.unlock()
+        withLock {
+            _isStreaming = false
+            _scStream = nil
+            _streamOutput = nil
+            _latestStreamPixelBuffer = nil
+        }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             await self?.startLiveStream()
         }
     }
 
-    private func ingestStreamFrame(_ cgImg: CGImage, timestamp: CFAbsoluteTime) {
-        guard let thumb = grayscaleThumbBytes(cgImg) else { return }
-        lock.lock()
-        let prev = _latestStreamThumb
-        var activeTiles = 16
-        var globalDiff = 1.0
-        if let prev = prev, prev.count == thumb.count {
-            let stats = computeTileDiffStats(prev: prev, curr: thumb)
-            activeTiles = stats.activeTiles
-            globalDiff = stats.globalDiff
+    private func ingestStreamFrame(_ pixelBuffer: CVPixelBuffer, timestamp: CFAbsoluteTime) {
+        guard let thumb = grayscaleThumbBytes(from: pixelBuffer) else { return }
+        withLock {
+            let prev = _latestStreamThumb
+            var activeTiles = 16
+            var globalDiff = 1.0
+            if let prev = prev, prev.count == thumb.count {
+                let stats = computeTileDiffStats(prev: prev, curr: thumb)
+                activeTiles = stats.activeTiles
+                globalDiff = stats.globalDiff
+            }
+            _latestStreamPixelBuffer = pixelBuffer
+            _latestStreamTime = timestamp
+            _latestStreamThumb = thumb
+            _latestActiveTiles = activeTiles
+            _latestGlobalDiff = globalDiff
+            _streamFrameSeq &+= 1
         }
-        _latestStreamCGImage = cgImg
-        _latestStreamTime = timestamp
-        _latestStreamThumb = thumb
-        _latestActiveTiles = activeTiles
-        _latestGlobalDiff = globalDiff
-        _streamFrameSeq &+= 1
-        lock.unlock()
+    }
+
+    private func makeCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
+        let ciImg = CIImage(cvPixelBuffer: pixelBuffer)
+        return ciContext.createCGImage(ciImg, from: ciImg.extent)
+    }
+
+    private func grayscaleThumbBytes(from pixelBuffer: CVPixelBuffer, w: Int = 160, h: Int = 90) -> [UInt8]? {
+        let srcW = Double(CVPixelBufferGetWidth(pixelBuffer))
+        let srcH = Double(CVPixelBufferGetHeight(pixelBuffer))
+        guard srcW > 0, srcH > 0 else { return nil }
+        let ciImg = CIImage(cvPixelBuffer: pixelBuffer)
+        let scaled = ciImg.transformed(by: CGAffineTransform(scaleX: Double(w) / srcW, y: Double(h) / srcH))
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        var buf = [UInt8](repeating: 0, count: w * h)
+        let ok = buf.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress else { return false }
+            ciContext.render(
+                scaled,
+                toBitmap: base,
+                rowBytes: w,
+                bounds: bounds,
+                format: .L8,
+                colorSpace: graySpace
+            )
+            return true
+        }
+        return ok ? buf : nil
     }
 
     private func computeTileDiffStats(prev: [UInt8], curr: [UInt8], w: Int = 160, h: Int = 90) -> (activeTiles: Int, globalDiff: Double) {
@@ -758,10 +788,10 @@ final class ScreenObserver {
 
         // Check live SCStream ring buffer first (0ms capture)
         let streamSnap = withLock {
-            (running: _isStreaming, img: _latestStreamCGImage, ts: _latestStreamTime)
+            (running: _isStreaming, pixelBuffer: _latestStreamPixelBuffer, ts: _latestStreamTime)
         }
         let streamRunning = streamSnap.running
-        let streamImg = streamSnap.img
+        let streamPixelBuffer = streamSnap.pixelBuffer
         let streamTs = streamSnap.ts
 
         let nowTs = CFAbsoluteTimeGetCurrent()
@@ -775,7 +805,9 @@ final class ScreenObserver {
         var usedStream = false
         var frameAgeMs = streamRunning && streamTs > 0 ? max(0, Int((frameAgeSec * 1000.0).rounded())) : -1
 
-        if streamRunning, let liveImg = streamImg, frameAgeSec < 0.85 {
+        if streamRunning, frameAgeSec < 0.85,
+           let livePB = streamPixelBuffer,
+           let liveImg = makeCGImage(from: livePB) {
             if !forceFullscreen, let winInfo = findFrontmostWindowViaCG(pid: frontPID, frontName: frontName) {
                 let winMid = CGPoint(x: winInfo.rect.midX, y: winInfo.rect.midY)
                 if mainBounds.contains(winMid) {

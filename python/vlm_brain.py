@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
-from turbo_engine import fast_ground_ui_action
+from turbo_engine import fast_ground_ui_action, fast_system_shortcut_action
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MODELS_JSON = ROOT_DIR / ".models.json"
@@ -395,6 +395,10 @@ class VLMBrain:
         if fast is not None:
             return [fast], "fast_route"
 
+        sys_fast = fast_system_shortcut_action(instruction)
+        if sys_fast is not None:
+            return sys_fast, "sys_fast_route"
+
         if skill_cache is not None and os.environ.get("SKYDIVE_SKILL_CACHE", "1") != "0":
             replayed = skill_cache.try_replay(instruction, screen_info)
             if replayed:
@@ -443,6 +447,12 @@ class VLMBrain:
         fast = self._try_fast_route(instruction, step_idx, history, screen_info)
         if fast is not None:
             yield fast, "fast_route"
+            return
+
+        sys_fast = fast_system_shortcut_action(instruction)
+        if sys_fast is not None:
+            for act in sys_fast:
+                yield act, "sys_fast_route"
             return
 
         if skill_cache is not None and os.environ.get("SKYDIVE_SKILL_CACHE", "1") != "0":

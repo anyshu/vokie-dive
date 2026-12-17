@@ -11,6 +11,132 @@ import httpx
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
+_SYS_COMPOUND_OR_GUIDE_MARKERS = (
+    "并", "然后", "再", "接着", "之后", "并且",
+    ",", "，", "、", ";", "；",
+    "如果", "怎样", "怎么", "如何", "为什么", "为何",
+    "在哪", "哪里", "哪个", "指给我看", "教我", "别点", "不要点",
+    "吗", "？", "?",
+)
+
+_SYS_SHORTCUT_RULES: list[tuple[frozenset[str], dict[str, Any], str]] = [
+    (
+        frozenset({"刷新页面", "刷新网页", "刷新", "刷新一下", "刷新当前页", "刷新当前页面", "重新加载"}),
+        {"action": "hotkey", "keys": ["cmd", "r"]},
+        "已刷新页面",
+    ),
+    (
+        frozenset({"返回上一页", "网页后退", "后退", "上一页", "返回上页", "退回上一页"}),
+        {"action": "hotkey", "keys": ["cmd", "["]},
+        "已返回上一页",
+    ),
+    (
+        frozenset({"前进", "下一页", "网页前进", "前进一页"}),
+        {"action": "hotkey", "keys": ["cmd", "]"]},
+        "已前进到下一页",
+    ),
+    (
+        frozenset({"新建标签页", "新开标签页", "新建tab", "新开tab", "打开新标签页"}),
+        {"action": "hotkey", "keys": ["cmd", "t"]},
+        "已新建标签页",
+    ),
+    (
+        frozenset({"关闭标签页", "关闭当前页", "关掉标签页", "关掉当前页", "关闭当前标签页"}),
+        {"action": "hotkey", "keys": ["cmd", "w"]},
+        "已关闭标签页",
+    ),
+    (
+        frozenset({"保存", "保存文件", "保存一下", "保存当前文件"}),
+        {"action": "hotkey", "keys": ["cmd", "s"]},
+        "已保存",
+    ),
+    (
+        frozenset({"撤销", "撤回", "撤销一下", "撤回一下"}),
+        {"action": "hotkey", "keys": ["cmd", "z"]},
+        "已撤销",
+    ),
+    (
+        frozenset({"全屏", "切换全屏", "进入全屏", "退出全屏"}),
+        {"action": "hotkey", "keys": ["ctrl", "cmd", "f"]},
+        "已切换全屏",
+    ),
+    (
+        frozenset({"最小化", "最小化窗口", "窗口最小化"}),
+        {"action": "hotkey", "keys": ["cmd", "m"]},
+        "已最小化窗口",
+    ),
+    (
+        frozenset({"往下滚", "向下滚动", "往下翻", "向下滚", "往下滚动", "向下翻", "往下滑", "向下滑"}),
+        {"action": "scroll", "dy": -480},
+        "已向下滚动",
+    ),
+    (
+        frozenset({"往上滚", "向上滚动", "往上翻", "向上滚", "往上滚动", "向上翻", "往上滑", "向上滑"}),
+        {"action": "scroll", "dy": 480},
+        "已向上滚动",
+    ),
+    (
+        frozenset({"回到顶部", "滚到顶部", "返回顶部", "滑到顶部"}),
+        {"action": "hotkey", "keys": ["cmd", "up"]},
+        "已回到顶部",
+    ),
+    (
+        frozenset({"滚到底部", "到底部", "滑到底部", "拉到底部"}),
+        {"action": "hotkey", "keys": ["cmd", "down"]},
+        "已滚到底部",
+    ),
+    (
+        frozenset({"暂停播放", "继续播放", "暂停", "恢复播放", "播放暂停"}),
+        {"action": "hotkey", "keys": ["space"]},
+        "已切换播放状态",
+    ),
+    (
+        frozenset({"大声点", "声音大一点", "调大音量", "音量加", "音量调大", "声音大点", "大声一点", "音量大一点", "增大音量"}),
+        {"action": "system_volume", "delta": 15},
+        "已调大系统音量",
+    ),
+    (
+        frozenset({"小声点", "声音小一点", "调小音量", "音量减", "音量调小", "声音小点", "小声一点", "音量小一点", "减小音量", "降低音量"}),
+        {"action": "system_volume", "delta": -15},
+        "已调小系统音量",
+    ),
+    (
+        frozenset({"系统静音", "静音电脑", "电脑静音"}),
+        {"action": "system_volume", "mute": True},
+        "已将系统静音",
+    ),
+    (
+        frozenset({"取消静音系统", "取消系统静音", "解除系统静音", "电脑取消静音"}),
+        {"action": "system_volume", "mute": False},
+        "已取消系统静音",
+    ),
+]
+
+_SYS_SHORTCUT_LOOKUP: dict[str, tuple[dict[str, Any], str]] = {
+    phrase.lower(): (act, summary)
+    for phrases, act, summary in _SYS_SHORTCUT_RULES
+    for phrase in phrases
+}
+
+
+def fast_system_shortcut_action(instruction: str) -> list[dict[str, Any]] | None:
+    """Match unambiguous single-intent desktop/browser/media/volume commands in <1ms."""
+    raw = instruction.strip()
+    if not raw:
+        return None
+    if any(marker in raw for marker in _SYS_COMPOUND_OR_GUIDE_MARKERS):
+        return None
+    cleaned = raw.rstrip("。！! ").strip()
+    cleaned = re.sub(r"^(?:请|帮我|麻烦你|麻烦|给我)+\s*", "", cleaned)
+    if not cleaned:
+        return None
+    hit = _SYS_SHORTCUT_LOOKUP.get(cleaned.lower())
+    if hit is None:
+        return None
+    action_tpl, summary = hit
+    act = {k: (list(v) if isinstance(v, list) else v) for k, v in action_tpl.items()}
+    return [act, {"action": "done", "summary": summary}]
+
 
 def _resolve_app_name(raw_app: str, installed_apps: list[str]) -> str | None:
     cleaned = raw_app.strip()

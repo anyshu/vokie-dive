@@ -6,7 +6,64 @@ import Foundation
 final class ActionExecutor {
     static let shared = ActionExecutor()
 
+    private let cancelLock = NSLock()
+    private var _cancelGen: UInt64 = 0
+    private var _isMouseDown = false
+
     private init() {}
+
+    private func currentCancelGen() -> UInt64 {
+        cancelLock.lock()
+        defer { cancelLock.unlock() }
+        return _cancelGen
+    }
+
+    private func isCancelled(since gen: UInt64) -> Bool {
+        cancelLock.lock()
+        defer { cancelLock.unlock() }
+        return _cancelGen != gen
+    }
+
+    private func setMouseDown(_ down: Bool) {
+        cancelLock.lock()
+        _isMouseDown = down
+        cancelLock.unlock()
+    }
+
+    private func consumeMouseDownIfHeld() -> Bool {
+        cancelLock.lock()
+        defer { cancelLock.unlock() }
+        let wasDown = _isMouseDown
+        _isMouseDown = false
+        return wasDown
+    }
+
+    private func abortedResult() -> [String: Any] {
+        return ["ok": false, "error": "aborted"]
+    }
+
+    func cancelActiveExecutionAndReleaseInputs() {
+        let shouldReleaseMouse: Bool = {
+            cancelLock.lock()
+            defer { cancelLock.unlock() }
+            _cancelGen &+= 1
+            let wasDown = _isMouseDown
+            _isMouseDown = false
+            return wasDown
+        }()
+
+        let src = makeAIEventSource()
+        if shouldReleaseMouse {
+            let loc = CGEvent(source: nil)?.location ?? .zero
+            let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: loc, mouseButton: .left)
+            postAIEvent(up)
+        }
+        if let flagsEv = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: false) {
+            flagsEv.type = .flagsChanged
+            flagsEv.flags = []
+            postAIEvent(flagsEv)
+        }
+    }
 
     func hasAccessibilityPermission() -> Bool {
         return AXIsProcessTrusted()
@@ -119,6 +176,11 @@ final class ActionExecutor {
             let dx = Int32(numberValue(actionDict["dx"]) ?? 0.0)
             return scroll(dx: dx, dy: dy)
 
+        case "system_volume":
+            let mute = actionDict["mute"] as? Bool
+            let delta = numberValue(actionDict["delta"]).map { Int($0.rounded()) }
+            return await setSystemVolume(delta: delta, mute: mute)
+
         case "wait":
             let secs = min(5.0, max(0.1, numberValue(actionDict["seconds"]) ?? 1.0))
             try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
@@ -207,7 +269,10 @@ final class ActionExecutor {
         }
     }
 
-    private func glideCursor(to target: CGPoint, durationMs: Int = 55, pillText: String? = nil) async {
+    @discardableResult
+    private func glideCursor(to target: CGPoint, durationMs: Int = 55, pillText: String? = nil, cancelGen: UInt64? = nil) async -> Bool {
+        let gen = cancelGen ?? currentCancelGen()
+        if isCancelled(since: gen) { return false }
         await MainActor.run {
             OverlayHUD.shared.dodgeIfOverlapping(at: target)
             if let pill = pillText {
@@ -223,6 +288,7 @@ final class ActionExecutor {
             let steps = 5
             let stepNs = UInt64((Double(durationMs) / Double(steps)) * 1_000_000.0)
             for i in 1...steps {
+                if isCancelled(since: gen) { return false }
                 let t = Double(i) / Double(steps)
                 let eased = 1.0 - pow(1.0 - t, 3.0)
                 let pt = CGPoint(x: current.x + dx * eased, y: current.y + dy * eased)
@@ -237,8 +303,10 @@ final class ActionExecutor {
                 }
             }
         } else {
+            if isCancelled(since: gen) { return false }
             postAIEvent(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left))
         }
+        return !isCancelled(since: gen)
     }
 
     private func clickNormalized(
@@ -246,24 +314,40 @@ final class ActionExecutor {
         y: Double,
         count: Int,
         waitSettle: Bool = false,
-        pillText: String? = nil
+        pillText: String? = nil,
+        cancelGen: UInt64? = nil
     ) async -> [String: Any] {
+        let gen = cancelGen ?? currentCancelGen()
+        if isCancelled(since: gen) {
+            return abortedResult()
+        }
         let pt = normalizedToScreenPoint(x: x, y: y)
         await MainActor.run {
             OverlayHUD.shared.dodgeIfOverlapping(at: pt)
             OverlayHUD.shared.flashClickIndicator(at: pt)
         }
-        await glideCursor(to: pt, durationMs: 50, pillText: pillText ?? "点击")
+        let glided = await glideCursor(to: pt, durationMs: 50, pillText: pillText ?? "点击", cancelGen: gen)
+        if !glided || isCancelled(since: gen) {
+            return abortedResult()
+        }
         let src = makeAIEventSource()
         try? await Task.sleep(nanoseconds: 25_000_000)
         for clickIdx in 1...count {
+            if isCancelled(since: gen) {
+                return abortedResult()
+            }
             let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)
             down?.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
             let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
             up?.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+            setMouseDown(true)
             postAIEvent(down)
             postAIEvent(up)
+            setMouseDown(false)
             try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+        if isCancelled(since: gen) {
+            return abortedResult()
         }
         var out: [String: Any] = ["ok": true, "detail": "clicked (\(Int(x)), \(Int(y)))"]
         if waitSettle {
@@ -273,6 +357,7 @@ final class ActionExecutor {
     }
 
     private func hoverTarget(targetID: Int?, x: Double?, y: Double?, durationMs: Int, waitSettle: Bool) async -> [String: Any] {
+        let gen = currentCancelGen()
         let normX: Double
         let normY: Double
         var desc = ""
@@ -296,8 +381,14 @@ final class ActionExecutor {
         }
 
         let pt = normalizedToScreenPoint(x: normX, y: normY)
-        await glideCursor(to: pt, durationMs: 60, pillText: "悬停 \(desc)")
+        let glided = await glideCursor(to: pt, durationMs: 60, pillText: "悬停 \(desc)", cancelGen: gen)
+        if !glided || isCancelled(since: gen) {
+            return abortedResult()
+        }
         try? await Task.sleep(nanoseconds: UInt64(durationMs) * 1_000_000)
+        if isCancelled(since: gen) {
+            return abortedResult()
+        }
         var out: [String: Any] = ["ok": true, "detail": "hovered \(desc)"]
         if waitSettle {
             out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 100, maxWaitMs: 450)
@@ -306,6 +397,7 @@ final class ActionExecutor {
     }
 
     private func rightClickTarget(targetID: Int?, x: Double?, y: Double?, waitSettle: Bool) async -> [String: Any] {
+        let gen = currentCancelGen()
         let normX: Double
         let normY: Double
         var desc = ""
@@ -329,7 +421,10 @@ final class ActionExecutor {
             OverlayHUD.shared.dodgeIfOverlapping(at: pt)
             OverlayHUD.shared.flashClickIndicator(at: pt)
         }
-        await glideCursor(to: pt, durationMs: 50, pillText: "右键 \(desc)")
+        let glided = await glideCursor(to: pt, durationMs: 50, pillText: "右键 \(desc)", cancelGen: gen)
+        if !glided || isCancelled(since: gen) {
+            return abortedResult()
+        }
         let src = makeAIEventSource()
         let down = CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right)
         let up = CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right)
@@ -343,15 +438,35 @@ final class ActionExecutor {
         return out
     }
 
+    private func releaseDraggedMouseIfNeeded(at fallbackPt: CGPoint, source src: CGEventSource?) {
+        if consumeMouseDownIfHeld() {
+            let loc = CGEvent(source: nil)?.location ?? fallbackPt
+            postAIEvent(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: loc, mouseButton: .left))
+        }
+    }
+
     private func dragNormalized(x1: Double, y1: Double, x2: Double, y2: Double, waitSettle: Bool) async -> [String: Any] {
+        let gen = currentCancelGen()
         let p1 = normalizedToScreenPoint(x: x1, y: y1)
         let p2 = normalizedToScreenPoint(x: x2, y: y2)
-        await glideCursor(to: p1, durationMs: 45, pillText: "拖拽")
+        let glided = await glideCursor(to: p1, durationMs: 45, pillText: "拖拽", cancelGen: gen)
+        if !glided || isCancelled(since: gen) {
+            return abortedResult()
+        }
         let src = makeAIEventSource()
+        setMouseDown(true)
         postAIEvent(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left))
         try? await Task.sleep(nanoseconds: 30_000_000)
+        if isCancelled(since: gen) {
+            releaseDraggedMouseIfNeeded(at: p1, source: src)
+            return abortedResult()
+        }
         let steps = 8
         for i in 1...steps {
+            if isCancelled(since: gen) {
+                releaseDraggedMouseIfNeeded(at: p1, source: src)
+                return abortedResult()
+            }
             let t = Double(i) / Double(steps)
             let cur = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
             postAIEvent(CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: cur, mouseButton: .left))
@@ -360,7 +475,12 @@ final class ActionExecutor {
             }
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
+        if isCancelled(since: gen) {
+            releaseDraggedMouseIfNeeded(at: p2, source: src)
+            return abortedResult()
+        }
         postAIEvent(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left))
+        setMouseDown(false)
         var out: [String: Any] = ["ok": true, "detail": "dragged (\(Int(x1)),\(Int(y1)))->(\(Int(x2)),\(Int(y2)))"]
         if waitSettle {
             out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 150, maxWaitMs: 650)
@@ -396,7 +516,17 @@ final class ActionExecutor {
         return ["ok": true, "detail": "annotated \(cleanLabel)", "settled": true]
     }
 
-    private func clickByID(_ targetID: Int, count: Int, waitSettle: Bool = false, preferAX: Bool = false) async -> [String: Any] {
+    private func clickByID(
+        _ targetID: Int,
+        count: Int,
+        waitSettle: Bool = false,
+        preferAX: Bool = false,
+        cancelGen: UInt64? = nil
+    ) async -> [String: Any] {
+        let gen = cancelGen ?? currentCancelGen()
+        if isCancelled(since: gen) {
+            return abortedResult()
+        }
         guard let el = ScreenObserver.shared.latestElement(for: targetID) else {
             return ["ok": false, "error": "UI element id \(targetID) not found"]
         }
@@ -411,6 +541,9 @@ final class ActionExecutor {
            count == 1,
            ["button", "link", "menu", "tab", "checkbox", "radio"].contains(el.role),
            let axRef = ScreenObserver.shared.latestAXRef(for: targetID) {
+            if isCancelled(since: gen) {
+                return abortedResult()
+            }
             AXUIElementSetMessagingTimeout(axRef, 0.20)
             if AXUIElementPerformAction(axRef, kAXPressAction as CFString) == .success {
                 await MainActor.run {
@@ -430,6 +563,9 @@ final class ActionExecutor {
         }
 
         try? await Task.sleep(nanoseconds: 75_000_000)
+        if isCancelled(since: gen) {
+            return abortedResult()
+        }
 
         if (el.role == "input" || el.role == "search"),
            let axRef = ScreenObserver.shared.latestAXRef(for: targetID) {
@@ -438,7 +574,14 @@ final class ActionExecutor {
         }
 
         let shortLabel = el.text.isEmpty ? "#\(targetID)" : el.text
-        let res = await clickNormalized(x: Double(el.x), y: Double(el.y), count: count, waitSettle: waitSettle, pillText: "点击 \(shortLabel)")
+        let res = await clickNormalized(
+            x: Double(el.x),
+            y: Double(el.y),
+            count: count,
+            waitSettle: waitSettle,
+            pillText: "点击 \(shortLabel)",
+            cancelGen: gen
+        )
         if (res["ok"] as? Bool) == true {
             return [
                 "ok": true,
@@ -462,7 +605,20 @@ final class ActionExecutor {
         return await clickNormalized(x: Double(chosen.x), y: Double(chosen.y), count: 1, waitSettle: waitSettle, pillText: "点击 \(chosen.text)")
     }
 
+    private func restoreClipboardIfUnchanged(_ pbInfo: (prev: String?, changeCount: Int)) {
+        guard let prev = pbInfo.prev else { return }
+        let expectedChangeCount = pbInfo.changeCount
+        Task { @MainActor in
+            let pb = NSPasteboard.general
+            if pb.changeCount == expectedChangeCount {
+                pb.clearContents()
+                pb.setString(prev, forType: .string)
+            }
+        }
+    }
+
     private func typeText(text: String, submit: Bool, targetID: Int? = nil, replaceExplicit: Bool? = nil) async -> [String: Any] {
+        let gen = currentCancelGen()
         var shouldReplace = replaceExplicit ?? false
         if let tid = targetID {
             if replaceExplicit == nil,
@@ -470,11 +626,17 @@ final class ActionExecutor {
                el.role == "search" {
                 shouldReplace = true
             }
-            let clickRes = await clickByID(tid, count: 1, waitSettle: false)
+            let clickRes = await clickByID(tid, count: 1, waitSettle: false, cancelGen: gen)
             if (clickRes["ok"] as? Bool) != true {
                 return clickRes
             }
+            if isCancelled(since: gen) {
+                return abortedResult()
+            }
             try? await Task.sleep(nanoseconds: 90_000_000)
+        }
+        if isCancelled(since: gen) {
+            return abortedResult()
         }
         let pbInfo: (prev: String?, changeCount: Int) = await MainActor.run {
             let pb = NSPasteboard.general
@@ -484,6 +646,10 @@ final class ActionExecutor {
             return (old, pb.changeCount)
         }
         try? await Task.sleep(nanoseconds: 45_000_000)
+        if isCancelled(since: gen) {
+            restoreClipboardIfUnchanged(pbInfo)
+            return abortedResult()
+        }
 
         let src = makeAIEventSource()
         if shouldReplace {
@@ -497,6 +663,11 @@ final class ActionExecutor {
             try? await Task.sleep(nanoseconds: 35_000_000)
         }
 
+        if isCancelled(since: gen) {
+            restoreClipboardIfUnchanged(pbInfo)
+            return abortedResult()
+        }
+
         // Cmd+V (keyCode 9 = 'v')
         let vDown = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true)
         vDown?.flags = .maskCommand
@@ -508,6 +679,10 @@ final class ActionExecutor {
         try? await Task.sleep(nanoseconds: 180_000_000)
 
         if submit {
+            if isCancelled(since: gen) {
+                restoreClipboardIfUnchanged(pbInfo)
+                return abortedResult()
+            }
             postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true))
             postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false))
             try? await Task.sleep(nanoseconds: 60_000_000)
@@ -562,6 +737,59 @@ final class ActionExecutor {
         let src = makeAIEventSource()
         postAIEvent(CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
         return ["ok": true, "detail": "scroll dy=\(dy)"]
+    }
+
+    private func runOsascript(_ script: String) async -> (ok: Bool, stdout: String, error: String) {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                proc.arguments = ["-e", script]
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    let outStr = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    cont.resume(returning: (proc.terminationStatus == 0, outStr, errStr))
+                } catch {
+                    cont.resume(returning: (false, "", error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    private func setSystemVolume(delta: Int?, mute: Bool?) async -> [String: Any] {
+        guard delta != nil || mute != nil else {
+            return ["ok": false, "error": "system_volume requires delta or mute"]
+        }
+        var details: [String] = []
+        if let m = mute {
+            let res = await runOsascript("set volume output muted \(m ? "true" : "false")")
+            if !res.ok {
+                return ["ok": false, "error": res.error.isEmpty ? "osascript mute failed" : res.error]
+            }
+            details.append("muted=\(m)")
+        }
+        if let d = delta {
+            let curRes = await runOsascript("output volume of (get volume settings)")
+            if !curRes.ok {
+                return ["ok": false, "error": curRes.error.isEmpty ? "osascript read volume failed" : curRes.error]
+            }
+            let currentVol = Int(curRes.stdout) ?? 50
+            let nextVol = max(0, min(100, currentVol + d))
+            let setRes = await runOsascript("set volume output volume \(nextVol)")
+            if !setRes.ok {
+                return ["ok": false, "error": setRes.error.isEmpty ? "osascript set volume failed" : setRes.error]
+            }
+            details.append("volume=\(currentVol)->\(nextVol)")
+        }
+        return ["ok": true, "detail": "system_volume \(details.joined(separator: ", "))"]
     }
 
     private let keyCodeMap: [String: CGKeyCode] = [

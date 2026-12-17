@@ -1329,6 +1329,279 @@ def test_7_skydive_parity_and_self_healing() -> None:
                 pass
 
 
+def test_8_round1_system_fast_route_and_abort() -> None:
+    print("\n=== Test 8: Round 1 Blink-Style System Fast Route (<2ms, 0-VLM) & Atomic Abort Execution ===")
+    from turbo_engine import fast_system_shortcut_action
+    from vlm_brain import VLMBrain
+
+    dummy_img = "/tmp/skydive_test8.jpg"
+    skill_path = Path("/tmp/skydive_test8_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+    Image.new("RGB", (640, 360), color=(230, 235, 240)).save(dummy_img)
+
+    vlm_counter = {"calls": 0}
+
+    class Round1MockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_sse(self, txt: str) -> None:
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': txt}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_POST(self):
+            vlm_counter["calls"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload.get("messages", [])
+            full_text = "\n".join(
+                p["text"]
+                for m in msgs
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+            if payload.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if "测试原子中断指令" in full_text:
+                    self._send_sse('{"actions": [')
+                    for _ in range(30):
+                        try:
+                            time.sleep(0.2)
+                            self._send_sse(" ")
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                    return
+                self._send_sse('{"actions": [{"action": "done", "summary": "vlm_fallback"}]}')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            resp = {
+                "id": "mock-r1",
+                "choices": [{"message": {"role": "assistant", "content": '{"action":"done","summary":"vlm_fallback"}'}}],
+            }
+            body = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), Round1MockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    old_env = {k: os.environ.get(k) for k in ("SKYDIVE_VLM_BACKEND", "SKYDIVE_VLM_URL", "SKYDIVE_VLM_MODEL")}
+    proc: subprocess.Popen[str] | None = None
+    try:
+        os.environ["SKYDIVE_VLM_BACKEND"] = "vllm"
+        os.environ["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+        os.environ["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+
+        brain = VLMBrain()
+        screen_stub = {
+            "frontmost_app": "Google Chrome",
+            "window_title": "Test",
+            "capture_mode": "window",
+            "installed_apps": ["Google Chrome", "Antigravity"],
+            "ui_elements": [],
+        }
+
+        # 8A: 8 distinct categories via decide_next_actions & decide_next_actions_stream (< 2ms, 0 VLM)
+        cases = [
+            ("刷新页面", "hotkey", {"keys": ["cmd", "r"]}),
+            ("新建标签页", "hotkey", {"keys": ["cmd", "t"]}),
+            ("往下滚", "scroll", {"dy": -480}),
+            ("暂停播放", "hotkey", {"keys": ["space"]}),
+            ("调大音量", "system_volume", {"delta": 15}),
+            ("回到顶部", "hotkey", {"keys": ["cmd", "up"]}),
+            ("系统静音", "system_volume", {"mute": True}),
+            ("全屏", "hotkey", {"keys": ["ctrl", "cmd", "f"]}),
+        ]
+
+        async def _check_stream_routes() -> None:
+            for inst, exp_action, exp_fields in cases:
+                t0 = time.perf_counter()
+                acts, tag = brain.decide_next_actions(inst, 1, [], None, screen_stub)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                assert tag == "sys_fast_route", f"{inst} expected sys_fast_route, got {tag}"
+                assert dt_ms < 2.0, f"{inst} decide_next_actions too slow: {dt_ms:.3f}ms"
+                assert acts[0]["action"] == exp_action and acts[-1]["action"] == "done"
+                for k, v in exp_fields.items():
+                    assert acts[0].get(k) == v, f"{inst} mismatch for {k}: {acts[0]}"
+
+                t1 = time.perf_counter()
+                streamed: list[tuple[dict, str]] = []
+                async for a, s_tag in brain.decide_next_actions_stream(inst, 1, [], None, screen_stub):
+                    streamed.append((a, s_tag))
+                dt_stream_ms = (time.perf_counter() - t1) * 1000.0
+                assert dt_stream_ms < 2.0, f"{inst} stream route too slow: {dt_stream_ms:.3f}ms"
+                assert len(streamed) == 2 and all(t == "sys_fast_route" for _, t in streamed)
+                assert streamed[0][0]["action"] == exp_action and streamed[1][0]["action"] == "done"
+
+        asyncio.run(_check_stream_routes())
+        assert vlm_counter["calls"] == 0, f"Expected 0 VLM calls for sys_fast_route, got {vlm_counter['calls']}"
+        print(f"8A Tested {len(cases)} system fast-route categories (<2ms each, VLM calls=0)")
+
+        # 8B: Compound & Guide instructions must return None (not falsely intercepted)
+        for non_fast in ("刷新后点击导出", "导出按钮在哪", "刷新页面然后关闭", "如果往下滚会怎样", "取消"):
+            assert fast_system_shortcut_action(non_fast) is None, f"Should not intercept {non_fast!r}"
+        for fallback_inst in ("刷新后点击导出", "导出按钮在哪"):
+            _, tag_fb = brain.decide_next_actions(fallback_inst, 1, [], dummy_img, screen_stub)
+            assert tag_fb == "vlm", f"Expected {fallback_inst!r} to fall through to vlm, got {tag_fb}"
+        assert vlm_counter["calls"] == 2
+        print("8B Compound/guide guardrails verified (not falsely intercepted)")
+
+        # 8C: Orchestrator end-to-end sys_fast_route + /stop -> abort_execution
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(PY_DIR)
+        env["SKYDIVE_VLM_BACKEND"] = "vllm"
+        env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+        env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+        env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+        proc = subprocess.Popen(
+            [sys.executable, str(PY_DIR / "orchestrator.py")],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 8")
+
+        async def _run_orch_test8() -> None:
+            host_ws_ready = asyncio.Event()
+            abort_received = asyncio.Event()
+            executed_actions: list[dict] = []
+
+            async def mock_host() -> None:
+                async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                    await ws.send(json.dumps({"type": "hello", "installed_apps": ["Google Chrome", "Antigravity"]}))
+                    host_ws_ready.set()
+                    while True:
+                        raw = await ws.recv()
+                        msg = json.loads(raw)
+                        mtype = msg.get("type")
+                        if mtype == "abort_execution":
+                            abort_received.set()
+                        elif mtype == "observe_request":
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "observe_response",
+                                        "request_id": msg["request_id"],
+                                        "screenshot_path": dummy_img,
+                                        "raw_screenshot_path": dummy_img,
+                                        "screenshot_b64": "",
+                                        "stream_active": True,
+                                        "frontmost_app": "Google Chrome",
+                                        "window_title": "Test",
+                                        "installed_apps": ["Google Chrome", "Antigravity"],
+                                        "ui_elements": [],
+                                        "ocr_elements": [],
+                                    }
+                                )
+                            )
+                        elif mtype == "execute_action":
+                            act = msg.get("action") or {}
+                            executed_actions.append(act)
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "execute_result",
+                                        "request_id": msg["request_id"],
+                                        "result": {"ok": True, "settled": True},
+                                    }
+                                )
+                            )
+
+            host_task = asyncio.create_task(mock_host())
+            try:
+                await asyncio.wait_for(host_ws_ready.wait(), timeout=5.0)
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    # Run 1: sys_fast_route via orchestrator
+                    vlm_before = vlm_counter["calls"]
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "调大音量"})
+                    st1 = {}
+                    for _ in range(40):
+                        st1 = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if len(st1["completed_history"]) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    t_sys = st1["completed_history"][0]
+                    assert t_sys["status"] == "completed" and t_sys["vlm_calls"] == 0
+                    assert "sys_fast_route" in t_sys["accel_tags"]
+                    assert vlm_counter["calls"] == vlm_before
+                    assert any(a.get("action") == "system_volume" and a.get("delta") == 15 for a in executed_actions)
+
+                    # Run 2: /stop emits abort_execution to host WS and cancels quickly
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "测试原子中断指令"})
+                    await asyncio.sleep(0.20)
+                    t_stop0 = time.monotonic()
+                    await client.post("http://127.0.0.1:18762/stop", json={"clear_queue": False})
+                    await asyncio.wait_for(abort_received.wait(), timeout=1.0)
+                    cancelled_ok = False
+                    for _ in range(30):
+                        st2 = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if len(st2["completed_history"]) >= 2 and st2["completed_history"][1]["status"] == "cancelled":
+                            cancelled_ok = True
+                            break
+                        await asyncio.sleep(0.02)
+                    abort_ms = (time.monotonic() - t_stop0) * 1000.0
+                    assert cancelled_ok and abort_ms < 450.0, f"Abort too slow or missing: {abort_ms:.1f}ms"
+                    print(f"8C Orchestrator /stop sent abort_execution and cancelled in {abort_ms:.1f}ms")
+            finally:
+                host_task.cancel()
+                try:
+                    await host_task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(_run_orch_test8())
+        print("PASS: Test 8")
+    finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     test_1_swift_self_test()
     test_2_jev_worker()
@@ -1337,4 +1610,5 @@ if __name__ == "__main__":
     test_5_turbo_engine_100x()
     test_6_continuous_streaming_and_hardening()
     test_7_skydive_parity_and_self_healing()
-    print("\nALL 7 TESTS PASSED!")
+    test_8_round1_system_fast_route_and_abort()
+    print("\nALL 8 TESTS PASSED!")
