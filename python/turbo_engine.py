@@ -1,0 +1,402 @@
+import html
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def _resolve_app_name(raw_app: str, installed_apps: list[str]) -> str | None:
+    cleaned = raw_app.strip()
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+    installed_lower = {a.lower(): a for a in installed_apps}
+    aliases = {
+        "浏览器": installed_lower.get("google chrome", "Safari"),
+        "chrome": installed_lower.get("google chrome", "Google Chrome"),
+        "safari": "Safari",
+        "终端": "Terminal",
+    }
+    if lower in aliases:
+        return aliases[lower]
+    if lower in installed_lower:
+        return installed_lower[lower]
+    for app_name in sorted(installed_apps, key=len, reverse=True):
+        if len(app_name) >= 2 and lower == app_name.lower():
+            return app_name
+    for app_name in sorted(installed_apps, key=len, reverse=True):
+        if len(app_name) >= 3 and (lower in app_name.lower() or app_name.lower() in lower):
+            return app_name
+    return None
+
+
+def extract_command_template(
+    instruction: str,
+    installed_apps: list[str],
+    frontmost_app: str = "",
+) -> tuple[str, dict[str, str]] | None:
+    inst = instruction.strip().rstrip("。！!，,？? ")
+
+    # Pattern 1: Click target
+    m_click = re.match(r"^(?:请|帮我)?(?:点击|点一下|点选|双击|按一下)\s*[「“\"']?(.+?)[」”\"']?$", inst)
+    if m_click:
+        target = m_click.group(1).strip()
+        if target:
+            return "click_target", {
+                "target": target,
+                "count": "2" if "双击" in inst else "1",
+            }
+
+    # Pattern 2: Open/Focus <App> and type <Text>
+    m_app_type = re.match(
+        r"^(?:请|帮我)?(?:打开|启动|切到|切换到|在)\s*(.+?)\s*(?:里|中)?(?:\s*(?:并|然后|并且)\s*|\s+)(输入|打字|写|发送)\s*[:：]?\s*(.+)$",
+        inst,
+    )
+    if m_app_type:
+        raw_app = m_app_type.group(1).strip()
+        verb = m_app_type.group(2).strip()
+        payload = m_app_type.group(3).strip()
+        matched_app = _resolve_app_name(raw_app, installed_apps)
+        if matched_app is None and frontmost_app and raw_app.lower() == frontmost_app.lower():
+            matched_app = frontmost_app
+        if matched_app and payload:
+            return f"app_type:{matched_app.lower()}", {
+                "app": matched_app,
+                "text": payload,
+                "submit": "true" if verb in ("发送", "输入", "打字") else "false",
+            }
+
+    # Pattern 3: Type directly in current frontmost app
+    m_here = re.match(r"^(?:请|帮我)?(?:在这里|当前窗口)?(输入|打字|写|发送)\s*[:：]?\s*(.+)$", inst)
+    if m_here and frontmost_app:
+        verb = m_here.group(1).strip()
+        payload = m_here.group(2).strip()
+        if payload:
+            return f"app_type:{frontmost_app.lower()}", {
+                "app": frontmost_app,
+                "text": payload,
+                "submit": "true" if verb in ("发送", "输入", "打字") else "false",
+            }
+
+    return None
+
+
+def fast_ground_ui_action(
+    instruction: str,
+    step_idx: int,
+    screen_info: dict[str, Any],
+) -> list[dict[str, Any]] | None:
+    ui_elements = screen_info.get("ui_elements") or screen_info.get("ocr_elements") or []
+    if not ui_elements:
+        return None
+    installed = [str(a) for a in screen_info.get("installed_apps", [])]
+    frontmost = str(screen_info.get("frontmost_app", "")).strip()
+
+    parsed = extract_command_template(instruction, installed, frontmost_app=frontmost)
+    if not parsed:
+        return None
+    tpl_key, slots = parsed
+
+    # Rule A: Direct Click by Label
+    if tpl_key == "click_target":
+        target = slots["target"].lower()
+        count = int(slots.get("count", "1"))
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for el in ui_elements:
+            el_text = str(el.get("text", "")).strip()
+            if not el_text:
+                continue
+            low = el_text.lower()
+            score = 0
+            if low == target:
+                score = 100
+            elif target in low or (len(low) >= 2 and low in target):
+                score = 70
+            if score == 0:
+                continue
+            if el.get("role") in ("button", "link", "tab", "menu", "checkbox", "radio"):
+                score += 20
+            scored.append((score, el))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_score, best = scored[0]
+        if top_score < 70:
+            return None
+        # Reject ambiguous ties separated spatially
+        for sc, other in scored[1:]:
+            if sc == top_score:
+                if abs(int(other.get("x", 0)) - int(best.get("x", 0))) > 60 or abs(int(other.get("y", 0)) - int(best.get("y", 0))) > 60:
+                    return None
+        return [
+            {"action": "click_id", "id": best["id"], "count": count},
+            {"action": "done", "summary": f"已点击「{best.get('text', '')}」"},
+        ]
+
+    # Rule B: Direct Input when target app is already frontmost
+    if tpl_key.startswith("app_type:") and frontmost.lower() == slots["app"].lower():
+        input_els = [
+            el for el in ui_elements
+            if el.get("role") in ("input", "search") and el.get("source") == "ax"
+        ]
+        if not input_els:
+            input_els = [el for el in ui_elements if el.get("role") in ("input", "search")]
+        if not input_els:
+            return None
+
+        best_in: dict[str, Any] | None = None
+        if "搜索" in instruction or "search" in instruction.lower():
+            search_els = [
+                el for el in input_els
+                if el.get("role") == "search" or "搜" in str(el.get("text", "")) or "search" in str(el.get("text", "")).lower()
+            ]
+            if len(search_els) == 1:
+                best_in = search_els[0]
+        if best_in is None:
+            if len(input_els) == 1:
+                best_in = input_els[0]
+            else:
+                sorted_by_area = sorted(
+                    input_els,
+                    key=lambda e: int(e.get("w", 1)) * int(e.get("h", 1)),
+                    reverse=True,
+                )
+                area0 = int(sorted_by_area[0].get("w", 1)) * int(sorted_by_area[0].get("h", 1))
+                area1 = int(sorted_by_area[1].get("w", 1)) * int(sorted_by_area[1].get("h", 1))
+                if area0 >= area1 * 1.5:
+                    best_in = sorted_by_area[0]
+
+        if best_in is not None:
+            submit = slots.get("submit", "true") == "true"
+            return [
+                {"action": "type_text", "id": best_in["id"], "text": slots["text"], "submit": submit},
+                {"action": "done", "summary": f"已在 {frontmost} 输入内容"},
+            ]
+
+    return None
+
+
+class SkillCache:
+    def __init__(self, cache_path: Path | None = None) -> None:
+        env_path = os.environ.get("SKYDIVE_SKILL_CACHE_PATH", "").strip()
+        self.path = cache_path or (Path(env_path) if env_path else (ROOT_DIR / ".skill_cache.json"))
+        self.skills: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            self.skills = {}
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self.skills = data
+        except Exception:
+            self.skills = {}
+
+    def _save(self) -> None:
+        if len(self.skills) > 100:
+            items = sorted(self.skills.items(), key=lambda kv: kv[1].get("updated_at", 0.0), reverse=True)[:100]
+            self.skills = dict(items)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.skills, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def clear(self) -> None:
+        self.skills = {}
+        try:
+            if self.path.exists():
+                self.path.unlink()
+        except OSError:
+            pass
+
+    def invalidate(
+        self,
+        instruction: str,
+        installed_apps: list[str],
+        frontmost_app: str = "",
+    ) -> bool:
+        parsed = extract_command_template(instruction, installed_apps, frontmost_app=frontmost_app)
+        if not parsed:
+            return False
+        tpl_key, _ = parsed
+        if tpl_key in self.skills:
+            del self.skills[tpl_key]
+            self._save()
+            return True
+        return False
+
+    def try_replay(self, instruction: str, screen_info: dict[str, Any]) -> list[dict[str, Any]] | None:
+        installed = [str(a) for a in screen_info.get("installed_apps", [])]
+        frontmost = str(screen_info.get("frontmost_app", "")).strip()
+        ui_elements = screen_info.get("ui_elements") or screen_info.get("ocr_elements") or []
+        if not ui_elements or not frontmost:
+            return None
+
+        parsed = extract_command_template(instruction, installed, frontmost_app=frontmost)
+        if not parsed:
+            return None
+        tpl_key, slots = parsed
+        entry = self.skills.get(tpl_key)
+        if not entry:
+            return None
+        if frontmost.lower() != str(entry.get("app", "")).lower():
+            return None
+
+        target_role = str(entry.get("role", ""))
+        compat_roles = {"input", "search"} if target_role in ("input", "search") else {target_role}
+        hint = str(entry.get("text_hint", "")).strip().lower()
+        ax = int(entry.get("approx_x", 500))
+        ay = int(entry.get("approx_y", 500))
+
+        matched_el: dict[str, Any] | None = None
+        for el in ui_elements:
+            el_role = str(el.get("role", ""))
+            if el_role not in compat_roles:
+                continue
+            el_text = str(el.get("text", "")).strip().lower()
+            if hint and hint in el_text:
+                matched_el = el
+                break
+            if abs(int(el.get("x", 0)) - ax) <= 90 and abs(int(el.get("y", 0)) - ay) <= 90:
+                matched_el = el
+                break
+
+        if matched_el is None:
+            return None
+
+        entry["hits"] = int(entry.get("hits", 0)) + 1
+        entry["updated_at"] = time.time()
+        self._save()
+
+        act_type = entry.get("action_type")
+        if act_type == "type_text" and "text" in slots:
+            return [
+                {
+                    "action": "type_text",
+                    "id": matched_el["id"],
+                    "text": slots["text"],
+                    "submit": bool(entry.get("submit", True)),
+                },
+                {"action": "done", "summary": f"已完成 (技能缓存 #{matched_el['id']})"},
+            ]
+        if act_type == "click_id":
+            return [
+                {"action": "click_id", "id": matched_el["id"], "count": int(slots.get("count", "1"))},
+                {"action": "done", "summary": f"已完成点击 (技能缓存 #{matched_el['id']})"},
+            ]
+        return None
+
+    def record_success(
+        self,
+        instruction: str,
+        installed_apps: list[str],
+        frontmost_app: str,
+        history: list[dict[str, Any]],
+        fallback_ui_elements: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        parsed = extract_command_template(instruction, installed_apps, frontmost_app=frontmost_app)
+        if not parsed:
+            return False
+        tpl_key, slots = parsed
+        target_app = slots.get("app") or frontmost_app
+        if not target_app:
+            return False
+
+        for h in reversed(history):
+            act = h.get("action") or {}
+            res = h.get("result") or {}
+            if res.get("ok") is False:
+                continue
+            atype = act.get("action")
+            tid = act.get("id")
+            if atype in ("type_text", "click_id") and tid is not None:
+                elems = h.get("ui_elements") or fallback_ui_elements or []
+                el = next((e for e in elems if e.get("id") == tid), None)
+                if not el:
+                    continue
+                self.skills[tpl_key] = {
+                    "app": target_app,
+                    "role": str(el.get("role", "input")),
+                    "text_hint": str(el.get("text", "")).strip()[:32],
+                    "approx_x": int(el.get("x", 500)),
+                    "approx_y": int(el.get("y", 500)),
+                    "action_type": atype,
+                    "submit": bool(act.get("submit", True)),
+                    "hits": 1,
+                    "updated_at": time.time(),
+                }
+                self._save()
+                return True
+        return False
+
+
+def parse_compound_lookup_and_write(
+    instruction: str,
+    installed_apps: list[str],
+) -> tuple[str, str] | None:
+    inst = instruction.strip().rstrip("。！!，,？? ")
+    m = re.match(
+        r"^(?:请|帮我)?(?:先)?(?:去网页|上网|打开网页)?(?:查一下|搜索|搜一下|查询|查)\s*(.+?)\s*(?:然后|再|并|并且)\s*(?:把结果|把内容|把它|结果)?(?:输入|写进|写入|发到|粘贴到)\s*(.+)$",
+        inst,
+    )
+    if not m:
+        return None
+    query = m.group(1).strip(" ，,")
+    target_raw = m.group(2).strip(" ，,")
+    matched_app = _resolve_app_name(target_raw, installed_apps)
+    if query and matched_app:
+        return query, matched_app
+    return None
+
+
+async def headless_web_lookup(query: str) -> str | None:
+    q = query.strip()
+    if not q:
+        return None
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+
+    if "天气" in q:
+        city = re.sub(r"(?:今天|明天|后天|现在|的|天气|怎么样|如何)", "", q).strip()
+        if not city:
+            city = "Shanghai"
+        try:
+            async with httpx.AsyncClient(timeout=3.5, follow_redirects=True) as client:
+                r = await client.get(f"https://wttr.in/{quote(city)}?format=3&lang=zh", headers=headers)
+                if r.status_code == 200:
+                    line = r.text.strip()
+                    if line and "<html" not in line.lower():
+                        return line[:160]
+        except Exception:
+            pass
+
+    try:
+        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+            r = await client.get(f"https://cn.bing.com/search?q={quote(q)}", headers=headers)
+            if r.status_code == 200:
+                m_algo = re.search(r'<li class="b_algo"[^>]*>(.*?)</li>', r.text, flags=re.DOTALL)
+                if m_algo:
+                    block = m_algo.group(1)
+                    m_p = re.search(r"<p[^>]*>(.*?)</p>", block, flags=re.DOTALL)
+                    raw_txt = m_p.group(1) if m_p else block
+                    clean = re.sub(r"<[^>]+>", " ", raw_txt)
+                    clean = re.sub(r"\s+", " ", html.unescape(clean)).strip()
+                    if clean:
+                        return clean[:180]
+    except Exception:
+        pass
+
+    return None

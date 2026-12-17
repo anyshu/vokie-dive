@@ -1,0 +1,1091 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CoreImage
+import CoreMedia
+import Foundation
+import ScreenCaptureKit
+import Vision
+
+struct UIElement: Codable {
+    let id: Int          // 1-based SoM ID
+    let source: String   // "ax" or "ocr"
+    let role: String     // "button", "input", "link", "tab", "menu", "text", etc.
+    let text: String
+    let x: Int           // 0..1000 center X relative to captureRect
+    let y: Int           // 0..1000 center Y relative to captureRect
+    let w: Int           // 0..1000 width relative to captureRect
+    let h: Int           // 0..1000 height relative to captureRect
+}
+
+struct ObservationResult: Codable {
+    let screenshot_path: String
+    let raw_screenshot_path: String
+    let screenshot_b64: String
+    let roi_b64: String
+    let active_tiles: Int
+    let stream_active: Bool
+    let frame_age_ms: Int
+    let capture_mode: String
+    let capture_rect: [Int]
+    let frontmost_app: String
+    let window_title: String
+    let screen_width: Int
+    let screen_height: Int
+    let installed_apps: [String]
+    let ui_elements: [UIElement]
+    let ocr_elements: [UIElement]
+}
+
+private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    var onFrame: ((CGImage, CFAbsoluteTime) -> Void)?
+    var onError: ((Error) -> Void)?
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen,
+              sampleBuffer.isValid,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+        let ciImg = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let cgImg = ciContext.createCGImage(ciImg, from: ciImg.extent) else { return }
+        onFrame?(cgImg, CFAbsoluteTimeGetCurrent())
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onError?(error)
+    }
+}
+
+final class ScreenObserver {
+    static let shared = ScreenObserver()
+
+    private let lock = NSLock()
+    private var _latestUIElements: [UIElement] = []
+    private var _latestAXRefsByID: [Int: AXUIElement] = [:]
+    private var _latestCaptureRect: CGRect = CGDisplayBounds(CGMainDisplayID())
+    private var _latestFilter: SCContentFilter?
+    private var _axActivatedPIDs = Set<pid_t>()
+
+    // Persistent 6fps SCStream live ring buffer
+    private let streamQueue = DispatchQueue(label: "skydive.scstream", qos: .userInteractive)
+    private var _scStream: SCStream?
+    private var _streamOutput: StreamOutputHandler?
+    private var _isStreaming = false
+    private var _isStartingStream = false
+    private var _latestStreamCGImage: CGImage?
+    private var _latestFullResCGImage: CGImage?
+    private var _latestStreamTime: CFAbsoluteTime = 0
+    private var _latestStreamThumb: [UInt8]?
+    private var _latestActiveTiles: Int = 16
+    private var _latestGlobalDiff: Double = 1.0
+    private var _streamFrameSeq: UInt64 = 0
+    let installedApps: [String]
+
+    private init() {
+        self.installedApps = ScreenObserver.scanInstalledApps()
+    }
+
+    var latestUIElements: [UIElement] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _latestUIElements
+    }
+
+    var latestCaptureRect: CGRect {
+        lock.lock()
+        defer { lock.unlock() }
+        return _latestCaptureRect
+    }
+
+    var latestActiveTiles: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isStreaming ? _latestActiveTiles : 0
+    }
+
+    var latestGlobalDiff: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isStreaming ? _latestGlobalDiff : 0.0
+    }
+
+    func latestElement(for id: Int) -> UIElement? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _latestUIElements.first(where: { $0.id == id })
+    }
+
+    func latestAXRef(for id: Int) -> AXUIElement? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _latestAXRefsByID[id]
+    }
+
+    private func latestFilterSnapshot() -> SCContentFilter? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _latestFilter
+    }
+
+    private func updateLatestObservation(
+        elements: [UIElement],
+        captureRect: CGRect,
+        axRefs: [Int: AXUIElement] = [:],
+        filter: SCContentFilter? = nil
+    ) {
+        lock.lock()
+        _latestUIElements = elements
+        _latestCaptureRect = captureRect
+        _latestAXRefsByID = axRefs
+        if let f = filter {
+            _latestFilter = f
+        }
+        lock.unlock()
+    }
+
+    private static func scanInstalledApps() -> [String] {
+        var names = Set<String>()
+        let fm = FileManager.default
+        for dir in ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"] {
+            if let items = try? fm.contentsOfDirectory(atPath: dir) {
+                for item in items where item.hasSuffix(".app") {
+                    names.insert(String(item.dropLast(4)))
+                }
+            }
+        }
+        return names.sorted()
+    }
+
+    func hasScreenCapturePermission() -> Bool {
+        return CGPreflightScreenCaptureAccess()
+    }
+
+    @discardableResult
+    func requestScreenCapturePermission() -> Bool {
+        return CGRequestScreenCaptureAccess()
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    func startLiveStream() async {
+        guard hasScreenCapturePermission() else { return }
+        let shouldStart = withLock { () -> Bool in
+            if _isStreaming || _isStartingStream {
+                return false
+            }
+            _isStartingStream = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        defer {
+            withLock { _isStartingStream = false }
+        }
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let mainID = CGMainDisplayID()
+            guard let mainDisplay = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+                return
+            }
+            let mainBounds = CGDisplayBounds(mainID)
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let excludedApps = content.applications.filter { $0.processID == myPID }
+            let filter = SCContentFilter(display: mainDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+
+            let targetWidth = min(1440, max(1, Int(mainBounds.width.rounded())))
+            let scale = Double(targetWidth) / max(1.0, Double(mainBounds.width))
+            let targetHeight = max(1, Int((Double(mainBounds.height) * scale).rounded()))
+
+            let cfg = SCStreamConfiguration()
+            cfg.width = targetWidth
+            cfg.height = targetHeight
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 6)
+            cfg.queueDepth = 3
+            cfg.showsCursor = true
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+
+            let handler = StreamOutputHandler()
+            handler.onFrame = { [weak self] cgImg, ts in
+                self?.ingestStreamFrame(cgImg, timestamp: ts)
+            }
+            handler.onError = { [weak self] err in
+                fputs("[ScreenObserver] SCStream stopped with error: \(err.localizedDescription)\n", stderr)
+                self?.handleStreamStopped()
+            }
+
+            let stream = SCStream(filter: filter, configuration: cfg, delegate: handler)
+            try stream.addStreamOutput(handler, type: .screen, sampleHandlerQueue: streamQueue)
+            try await stream.startCapture()
+
+            withLock {
+                _scStream = stream
+                _streamOutput = handler
+                _isStreaming = true
+            }
+            fputs("[ScreenObserver] Live SCStream started (\(targetWidth)x\(targetHeight) @ 6fps)\n", stderr)
+        } catch {
+            fputs("[ScreenObserver] Failed to start SCStream: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    func stopLiveStream() {
+        lock.lock()
+        let stream = _scStream
+        _scStream = nil
+        _streamOutput = nil
+        _isStreaming = false
+        lock.unlock()
+        if let stream = stream {
+            Task {
+                try? await stream.stopCapture()
+            }
+        }
+    }
+
+    private func handleStreamStopped() {
+        lock.lock()
+        _isStreaming = false
+        _scStream = nil
+        _streamOutput = nil
+        lock.unlock()
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await self?.startLiveStream()
+        }
+    }
+
+    private func ingestStreamFrame(_ cgImg: CGImage, timestamp: CFAbsoluteTime) {
+        guard let thumb = grayscaleThumbBytes(cgImg) else { return }
+        lock.lock()
+        let prev = _latestStreamThumb
+        var activeTiles = 16
+        var globalDiff = 1.0
+        if let prev = prev, prev.count == thumb.count {
+            let stats = computeTileDiffStats(prev: prev, curr: thumb)
+            activeTiles = stats.activeTiles
+            globalDiff = stats.globalDiff
+        }
+        _latestStreamCGImage = cgImg
+        _latestStreamTime = timestamp
+        _latestStreamThumb = thumb
+        _latestActiveTiles = activeTiles
+        _latestGlobalDiff = globalDiff
+        _streamFrameSeq &+= 1
+        lock.unlock()
+    }
+
+    private func computeTileDiffStats(prev: [UInt8], curr: [UInt8], w: Int = 160, h: Int = 90) -> (activeTiles: Int, globalDiff: Double) {
+        guard prev.count == w * h, curr.count == w * h else { return (16, 1.0) }
+        var tileSums = [Int](repeating: 0, count: 16)
+        var tileCounts = [Int](repeating: 0, count: 16)
+        var totalSum = 0
+        for y in 0..<h {
+            let ty = min(3, (y * 4) / h)
+            let rowOff = y * w
+            for x in 0..<w {
+                let tx = min(3, (x * 4) / w)
+                let d = abs(Int(curr[rowOff + x]) - Int(prev[rowOff + x]))
+                totalSum += d
+                let tIdx = ty * 4 + tx
+                tileSums[tIdx] += d
+                tileCounts[tIdx] += 1
+            }
+        }
+        var active = 0
+        let tileThresh = 4.0 / 255.0
+        for i in 0..<16 {
+            let cnt = max(1, tileCounts[i])
+            let m = Double(tileSums[i]) / (Double(cnt) * 255.0)
+            if m >= tileThresh {
+                active += 1
+            }
+        }
+        let globalDiff = Double(totalSum) / (Double(curr.count) * 255.0)
+        return (active, globalDiff)
+    }
+
+    func runVisionOCROnImage(_ cgImage: CGImage, fast: Bool = false) -> [UIElement] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.recognitionLevel = fast ? .fast : .accurate
+        request.usesLanguageCorrection = false
+
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            fputs("[ScreenObserver] Vision OCR error: \(error)\n", stderr)
+            return []
+        }
+
+        guard let observations = request.results else {
+            return []
+        }
+
+        var rawItems: [(text: String, x: Int, y: Int, w: Int, h: Int)] = []
+        for obs in observations {
+            guard let candidate = obs.topCandidates(1).first else { continue }
+            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { continue }
+            let box = obs.boundingBox
+            // Vision boundingBox origin is bottom-left; convert to top-left 0..1000
+            let normX = max(0, min(1000, Int((box.midX * 1000.0).rounded())))
+            let normY = max(0, min(1000, Int(((1.0 - box.midY) * 1000.0).rounded())))
+            let normW = max(1, min(1000, Int((box.width * 1000.0).rounded())))
+            let normH = max(1, min(1000, Int((box.height * 1000.0).rounded())))
+            rawItems.append((text: text, x: normX, y: normY, w: normW, h: normH))
+        }
+
+        return rawItems.enumerated().map { idx, item in
+            UIElement(
+                id: idx + 1,
+                source: "ocr",
+                role: "text",
+                text: String(item.text.prefix(48)),
+                x: item.x,
+                y: item.y,
+                w: item.w,
+                h: item.h
+            )
+        }
+    }
+
+    private func axRoleShort(_ role: String) -> String? {
+        switch role {
+        case "AXButton": return "button"
+        case "AXTextField": return "input"
+        case "AXTextArea": return "input"
+        case "AXSearchField": return "search"
+        case "AXLink": return "link"
+        case "AXMenuItem": return "menu"
+        case "AXCheckBox": return "checkbox"
+        case "AXRadioButton": return "radio"
+        case "AXPopUpButton": return "select"
+        case "AXComboBox": return "combo"
+        case "AXTab": return "tab"
+        case "AXMenuButton": return "menu"
+        case "AXRadioGroup": return "radiogroup"
+        case "AXRow": return "row"
+        case "AXCell": return "cell"
+        case "AXStaticText": return "text"
+        default: return nil
+        }
+    }
+
+    private func axStringAttr(_ element: AXUIElement, _ attr: String) -> String? {
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attr as CFString, &ref)
+        guard err == .success, let value = ref else { return nil }
+        if let s = value as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
+    }
+
+    private func axPointAttr(_ element: AXUIElement, _ attr: String) -> CGPoint? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
+              let value = ref,
+              CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        if AXValueGetValue(value as! AXValue, .cgPoint, &pt) {
+            return pt
+        }
+        return nil
+    }
+
+    private func axSizeAttr(_ element: AXUIElement, _ attr: String) -> CGSize? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
+              let value = ref,
+              CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        var sz = CGSize.zero
+        if AXValueGetValue(value as! AXValue, .cgSize, &sz) {
+            return sz
+        }
+        return nil
+    }
+
+    func extractAXElements(pid: pid_t, captureRect: CGRect) -> [(element: UIElement, ref: AXUIElement)] {
+        guard pid > 0, AXIsProcessTrusted(), captureRect.width > 0, captureRect.height > 0 else {
+            return []
+        }
+
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.20)
+
+        var shouldActivateAX = false
+        lock.lock()
+        if !_axActivatedPIDs.contains(pid) {
+            _axActivatedPIDs.insert(pid)
+            shouldActivateAX = true
+        }
+        lock.unlock()
+        if shouldActivateAX {
+            _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+
+        var rootWindow: AXUIElement?
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+           let fw = focusedRef {
+            rootWindow = (fw as! AXUIElement)
+        } else {
+            var winsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+               let wins = winsRef as? [AXUIElement],
+               let first = wins.first {
+                rootWindow = first
+            }
+        }
+        guard let startEl = rootWindow else { return [] }
+
+        var queue: [(el: AXUIElement, depth: Int)] = [(startEl, 0)]
+        var head = 0
+        var visited = 0
+        let maxVisited = 450
+        let maxDepth = 13
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.32
+        var rawAX: [(element: UIElement, ref: AXUIElement)] = []
+
+        while head < queue.count && visited < maxVisited {
+            if CFAbsoluteTimeGetCurrent() > deadline {
+                break
+            }
+            let (current, depth) = queue[head]
+            head += 1
+            visited += 1
+
+            if let roleRaw = axStringAttr(current, kAXRoleAttribute),
+               let shortRole = axRoleShort(roleRaw),
+               let pos = axPointAttr(current, kAXPositionAttribute),
+               let size = axSizeAttr(current, kAXSizeAttribute),
+               size.width >= 10, size.height >= 10,
+               size.width <= captureRect.width * 0.96,
+               size.height <= captureRect.height * 0.88 {
+
+                let midX = pos.x + size.width / 2.0
+                let midY = pos.y + size.height / 2.0
+                if captureRect.contains(CGPoint(x: midX, y: midY)) {
+                    let normX = max(0, min(1000, Int(((midX - captureRect.origin.x) / captureRect.width * 1000.0).rounded())))
+                    let normY = max(0, min(1000, Int(((midY - captureRect.origin.y) / captureRect.height * 1000.0).rounded())))
+                    let normW = max(1, min(1000, Int((size.width / captureRect.width * 1000.0).rounded())))
+                    let normH = max(1, min(1000, Int((size.height / captureRect.height * 1000.0).rounded())))
+
+                    let label = axStringAttr(current, kAXTitleAttribute)
+                        ?? axStringAttr(current, kAXDescriptionAttribute)
+                        ?? axStringAttr(current, kAXPlaceholderValueAttribute)
+                        ?? axStringAttr(current, kAXValueAttribute)
+                        ?? ""
+                    let clipped = String(label.replacingOccurrences(of: "\n", with: " ").prefix(40))
+
+                    let skipStaticText = (shortRole == "text") && (clipped.isEmpty || clipped.count > 32 || size.height > 48)
+                    // Skip giant unlabeled rows & verbose non-interactive static blocks
+                    if !(shortRole == "row" && clipped.isEmpty) && !skipStaticText {
+                        let el = UIElement(
+                            id: 0,
+                            source: "ax",
+                            role: shortRole,
+                            text: clipped,
+                            x: normX,
+                            y: normY,
+                            w: normW,
+                            h: normH
+                        )
+                        rawAX.append((element: el, ref: current))
+                    }
+                }
+            }
+
+            if depth < maxDepth {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for child in children.prefix(55) {
+                        if queue.count >= maxVisited { break }
+                        queue.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+
+        return rawAX
+    }
+
+    func mergeElementsWithRefs(
+        ax: [(element: UIElement, ref: AXUIElement)],
+        ocr: [UIElement]
+    ) -> (elements: [UIElement], axRefs: [Int: AXUIElement]) {
+        var dedupAX: [(element: UIElement, ref: AXUIElement?)] = []
+        for item in ax {
+            let el = item.element
+            let duplicate = dedupAX.contains { existing in
+                abs(existing.element.x - el.x) < 18 && abs(existing.element.y - el.y) < 16
+            }
+            if !duplicate {
+                dedupAX.append((element: el, ref: item.ref))
+            }
+        }
+
+        var extraOCR: [(element: UIElement, ref: AXUIElement?)] = []
+        for ocrEl in ocr {
+            if let idx = dedupAX.firstIndex(where: { abs($0.element.x - ocrEl.x) < 30 && abs($0.element.y - ocrEl.y) < 22 }) {
+                if dedupAX[idx].element.text.isEmpty && !ocrEl.text.isEmpty {
+                    let old = dedupAX[idx].element
+                    dedupAX[idx].element = UIElement(
+                        id: 0,
+                        source: old.source,
+                        role: old.role,
+                        text: String(ocrEl.text.prefix(40)),
+                        x: old.x,
+                        y: old.y,
+                        w: old.w,
+                        h: old.h
+                    )
+                }
+            } else {
+                extraOCR.append((element: ocrEl, ref: nil))
+            }
+        }
+
+        var merged = dedupAX + extraOCR
+        merged.sort { a, b in
+            let ay = a.element.y / 16
+            let by = b.element.y / 16
+            if ay != by {
+                return ay < by
+            }
+            return a.element.x < b.element.x
+        }
+
+        var finalElements: [UIElement] = []
+        var finalRefs: [Int: AXUIElement] = [:]
+        for (idx, item) in merged.prefix(60).enumerated() {
+            let newID = idx + 1
+            let el = item.element
+            finalElements.append(UIElement(
+                id: newID,
+                source: el.source,
+                role: el.role,
+                text: el.text,
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h
+            ))
+            if let r = item.ref {
+                finalRefs[newID] = r
+            }
+        }
+        return (finalElements, finalRefs)
+    }
+
+    func mergeElements(ax: [UIElement], ocr: [UIElement]) -> [UIElement] {
+        var dedupAX: [UIElement] = []
+        for el in ax {
+            let duplicate = dedupAX.contains { existing in
+                abs(existing.x - el.x) < 18 && abs(existing.y - el.y) < 16
+            }
+            if !duplicate {
+                dedupAX.append(el)
+            }
+        }
+
+        var extraOCR: [UIElement] = []
+        for ocrEl in ocr {
+            if let idx = dedupAX.firstIndex(where: { abs($0.x - ocrEl.x) < 30 && abs($0.y - ocrEl.y) < 22 }) {
+                if dedupAX[idx].text.isEmpty && !ocrEl.text.isEmpty {
+                    let old = dedupAX[idx]
+                    dedupAX[idx] = UIElement(
+                        id: 0,
+                        source: old.source,
+                        role: old.role,
+                        text: String(ocrEl.text.prefix(40)),
+                        x: old.x,
+                        y: old.y,
+                        w: old.w,
+                        h: old.h
+                    )
+                }
+            } else {
+                extraOCR.append(ocrEl)
+            }
+        }
+
+        var merged = dedupAX + extraOCR
+        merged.sort { a, b in
+            let ay = a.y / 16
+            let by = b.y / 16
+            if ay != by {
+                return ay < by
+            }
+            return a.x < b.x
+        }
+
+        return merged.prefix(60).enumerated().map { idx, el in
+            UIElement(
+                id: idx + 1,
+                source: el.source,
+                role: el.role,
+                text: el.text,
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h
+            )
+        }
+    }
+
+    func renderSoMImage(_ image: CGImage, elements: [UIElement]) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        let badgeFont = NSFont.boldSystemFont(ofSize: 11)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: badgeFont,
+            .foregroundColor: NSColor.white
+        ]
+
+        for el in elements {
+            let boxW = max(12.0, CGFloat(el.w) / 1000.0 * CGFloat(width))
+            let boxH = max(12.0, CGFloat(el.h) / 1000.0 * CGFloat(height))
+            let topLeftX = max(0.0, min(CGFloat(width) - boxW, CGFloat(el.x) / 1000.0 * CGFloat(width) - boxW / 2.0))
+            let topLeftY = max(0.0, min(CGFloat(height) - boxH, CGFloat(el.y) / 1000.0 * CGFloat(height) - boxH / 2.0))
+
+            // CGContext origin is bottom-left
+            let cgY = CGFloat(height) - topLeftY - boxH
+            let boxRect = CGRect(x: topLeftX, y: cgY, width: boxW, height: boxH)
+
+            ctx.setStrokeColor(CGColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 0.85))
+            ctx.setLineWidth(1.5)
+            ctx.stroke(boxRect)
+
+            let labelStr = NSString(string: "\(el.id)")
+            let textSize = labelStr.size(withAttributes: textAttrs)
+            let pillW = textSize.width + 6.0
+            let pillH = textSize.height + 2.0
+            let pillX = max(0.0, min(CGFloat(width) - pillW, topLeftX))
+            let pillY = max(0.0, min(CGFloat(height) - pillH, cgY + boxH - pillH))
+            let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+
+            ctx.setFillColor(CGColor(red: 0.85, green: 0.18, blue: 0.13, alpha: 0.92))
+            ctx.fill(pillRect)
+            labelStr.draw(at: NSPoint(x: pillX + 3.0, y: pillY + 1.0), withAttributes: textAttrs)
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    private func findFrontmostWindowViaCG(pid: pid_t, frontName: String) -> (rect: CGRect, title: String)? {
+        guard pid > 0, frontName != "Finder" else { return nil }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
+            let layer = info[kCGWindowLayer as String] as? Int ?? -1
+            if layer != 0 { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.width >= 300, rect.height >= 200 else {
+                continue
+            }
+            let title = info[kCGWindowName as String] as? String ?? ""
+            return (rect, title)
+        }
+        return nil
+    }
+
+    func cropROI(normX: Double, normY: Double, patchPx: Int = 320) -> String? {
+        guard let img = withLock({ _latestFullResCGImage }) else { return nil }
+        let cx = max(0.0, min(Double(img.width), normX / 1000.0 * Double(img.width)))
+        let cy = max(0.0, min(Double(img.height), normY / 1000.0 * Double(img.height)))
+        let half = Double(patchPx) / 2.0
+        let x0 = max(0.0, min(Double(max(0, img.width - patchPx)), cx - half))
+        let y0 = max(0.0, min(Double(max(0, img.height - patchPx)), cy - half))
+        let cropW = min(Double(patchPx), Double(img.width) - x0)
+        let cropH = min(Double(patchPx), Double(img.height) - y0)
+        let rect = CGRect(x: x0, y: y0, width: cropW, height: cropH).integral
+        guard rect.width >= 32, rect.height >= 32, let cropped = img.cropping(to: rect) else {
+            return nil
+        }
+        let rep = NSBitmapImageRep(cgImage: cropped)
+        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) else {
+            return nil
+        }
+        return data.base64EncodedString()
+    }
+
+    func captureAndObserve(roiFocus: (x: Double, y: Double)? = nil) async throws -> ObservationResult {
+        let mainID = CGMainDisplayID()
+        let mainBounds = CGDisplayBounds(mainID)
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontName = frontApp?.localizedName ?? "Unknown"
+        let frontPID = frontApp?.processIdentifier ?? -1
+        let forceFullscreen = ProcessInfo.processInfo.environment["SKYDIVE_CAPTURE_FULLSCREEN"] == "1"
+
+        // Check live SCStream ring buffer first (0ms capture)
+        let streamSnap = withLock {
+            (running: _isStreaming, img: _latestStreamCGImage, ts: _latestStreamTime)
+        }
+        let streamRunning = streamSnap.running
+        let streamImg = streamSnap.img
+        let streamTs = streamSnap.ts
+
+        let nowTs = CFAbsoluteTimeGetCurrent()
+        let frameAgeSec = nowTs - streamTs
+
+        var cgImage: CGImage?
+        var captureRect = mainBounds
+        var captureMode = "display"
+        var windowTitle = ""
+        var activeFilter: SCContentFilter? = latestFilterSnapshot()
+        var usedStream = false
+        var frameAgeMs = streamRunning && streamTs > 0 ? max(0, Int((frameAgeSec * 1000.0).rounded())) : -1
+
+        if streamRunning, let liveImg = streamImg, frameAgeSec < 0.85 {
+            if !forceFullscreen, let winInfo = findFrontmostWindowViaCG(pid: frontPID, frontName: frontName) {
+                let winMid = CGPoint(x: winInfo.rect.midX, y: winInfo.rect.midY)
+                if mainBounds.contains(winMid) {
+                    usedStream = true
+                    captureRect = winInfo.rect
+                    windowTitle = winInfo.title
+                    captureMode = "window"
+                    let scaleX = Double(liveImg.width) / max(1.0, Double(mainBounds.width))
+                    let scaleY = Double(liveImg.height) / max(1.0, Double(mainBounds.height))
+                    let relX = (winInfo.rect.origin.x - mainBounds.origin.x) * scaleX
+                    let relY = (winInfo.rect.origin.y - mainBounds.origin.y) * scaleY
+                    let cropW = winInfo.rect.width * scaleX
+                    let cropH = winInfo.rect.height * scaleY
+                    let maxRect = CGRect(x: 0, y: 0, width: liveImg.width, height: liveImg.height)
+                    let clamped = CGRect(x: relX, y: relY, width: cropW, height: cropH).intersection(maxRect).integral
+                    if !clamped.isNull && clamped.width >= 60 && clamped.height >= 60,
+                       let cropped = liveImg.cropping(to: clamped) {
+                        cgImage = cropped
+                    } else {
+                        captureRect = mainBounds
+                        captureMode = "display"
+                        cgImage = liveImg
+                    }
+                }
+            } else {
+                usedStream = true
+                cgImage = liveImg
+            }
+        }
+
+        if cgImage == nil {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let mainDisplay = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+                throw NSError(domain: "ScreenObserver", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display found"])
+            }
+            let candidateWindow = (!forceFullscreen && frontName != "Finder")
+                ? content.windows.first(where: {
+                    $0.owningApplication?.processID == frontPID
+                        && $0.isOnScreen
+                        && $0.windowLayer == 0
+                        && $0.frame.width >= 300
+                        && $0.frame.height >= 200
+                })
+                : nil
+
+            let filter: SCContentFilter
+            if let win = candidateWindow {
+                filter = SCContentFilter(desktopIndependentWindow: win)
+                captureRect = win.frame
+                captureMode = "window"
+                windowTitle = win.title ?? ""
+            } else {
+                let myPID = ProcessInfo.processInfo.processIdentifier
+                let excludedApps = content.applications.filter { $0.processID == myPID }
+                filter = SCContentFilter(display: mainDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+                captureRect = mainBounds
+                captureMode = "display"
+                windowTitle = content.windows.first(where: {
+                    $0.owningApplication?.processID == frontPID && $0.isOnScreen && ($0.title?.isEmpty == false)
+                })?.title ?? ""
+            }
+            activeFilter = filter
+
+            let sourceW = max(1.0, Double(captureRect.width))
+            let sourceH = max(1.0, Double(captureRect.height))
+            let targetWidth = min(1280, max(1, Int(sourceW.rounded())))
+            let scale = Double(targetWidth) / sourceW
+            let targetHeight = max(1, Int((sourceH * scale).rounded()))
+
+            let config = SCStreamConfiguration()
+            config.width = targetWidth
+            config.height = targetHeight
+            config.showsCursor = true
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+
+            cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            frameAgeMs = 0
+        }
+
+        guard let capturedCG = cgImage else {
+            throw NSError(domain: "ScreenObserver", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to capture image"])
+        }
+        withLock { _latestFullResCGImage = capturedCG }
+
+        let backend = ProcessInfo.processInfo.environment["SKYDIVE_VLM_BACKEND"]?.lowercased() ?? "mlx"
+        let defaultVlmWidth = (backend == "vllm" || backend == "openai") ? 960 : 768
+        let vlmMaxWidth = Int(ProcessInfo.processInfo.environment["SKYDIVE_VLM_IMAGE_WIDTH"] ?? "") ?? defaultVlmWidth
+        let rawDownscaled = downscaleImage(capturedCG, maxWidth: vlmMaxWidth) ?? capturedCG
+
+        let rawPath = "/tmp/skydive_raw_latest.jpg"
+        let rawRep = NSBitmapImageRep(cgImage: rawDownscaled)
+        if let rawData = rawRep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) {
+            try? rawData.write(to: URL(fileURLWithPath: rawPath))
+        }
+
+        let axElements = extractAXElements(pid: frontPID, captureRect: captureRect)
+        let useFastOCR = (axElements.count >= 18) && (ProcessInfo.processInfo.environment["SKYDIVE_OCR_ACCURATE"] != "1")
+        let ocrElements = runVisionOCROnImage(capturedCG, fast: useFastOCR)
+        let mergedResult = mergeElementsWithRefs(ax: axElements, ocr: ocrElements)
+        let merged = mergedResult.elements
+        updateLatestObservation(elements: merged, captureRect: captureRect, axRefs: mergedResult.axRefs, filter: activeFilter)
+
+        let somPath = "/tmp/skydive_som_debug.jpg"
+        let somImage = renderSoMImage(rawDownscaled, elements: merged) ?? rawDownscaled
+        let somRep = NSBitmapImageRep(cgImage: somImage)
+        var somB64 = ""
+        if var somData = somRep.representation(using: .jpeg, properties: [.compressionFactor: 0.76]) {
+            if somData.count > 100_000,
+               let slimData = somRep.representation(using: .jpeg, properties: [.compressionFactor: 0.56]) {
+                somData = slimData
+            }
+            somB64 = somData.base64EncodedString()
+            try? somData.write(to: URL(fileURLWithPath: somPath))
+        }
+
+        let roiB64 = roiFocus.flatMap { cropROI(normX: $0.x, normY: $0.y) } ?? ""
+        let curTiles = withLock { _isStreaming ? _latestActiveTiles : 0 }
+
+        return ObservationResult(
+            screenshot_path: somPath,
+            raw_screenshot_path: rawPath,
+            screenshot_b64: somB64,
+            roi_b64: roiB64,
+            active_tiles: curTiles,
+            stream_active: usedStream,
+            frame_age_ms: frameAgeMs,
+            capture_mode: captureMode,
+            capture_rect: [
+                Int(captureRect.origin.x.rounded()),
+                Int(captureRect.origin.y.rounded()),
+                Int(captureRect.width.rounded()),
+                Int(captureRect.height.rounded())
+            ],
+            frontmost_app: frontName,
+            window_title: windowTitle,
+            screen_width: Int(mainBounds.width),
+            screen_height: Int(mainBounds.height),
+            installed_apps: installedApps,
+            ui_elements: merged,
+            ocr_elements: merged
+        )
+    }
+
+    private func downscaleImage(_ image: CGImage, maxWidth: Int) -> CGImage? {
+        guard image.width > maxWidth, maxWidth > 0 else { return image }
+        let ratio = Double(maxWidth) / Double(image.width)
+        let newHeight = max(1, Int((Double(image.height) * ratio).rounded()))
+        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: maxWidth,
+            height: newHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: maxWidth, height: newHeight))
+        return ctx.makeImage()
+    }
+
+    private func grayscaleThumbBytes(_ image: CGImage, w: Int = 160, h: Int = 90) -> [UInt8]? {
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        var buf = [UInt8](repeating: 0, count: w * h)
+        let ok = buf.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: w,
+                      height: h,
+                      bitsPerComponent: 8,
+                      bytesPerRow: w,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? buf : nil
+    }
+
+    func waitForScreenSettle(minWaitMs: Int, maxWaitMs: Int) async -> Bool {
+        let start = Date()
+        if minWaitMs > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(minWaitMs) * 1_000_000)
+        }
+        guard hasScreenCapturePermission() else {
+            return false
+        }
+
+        let streamSnap = withLock {
+            (active: _isStreaming, age: CFAbsoluteTimeGetCurrent() - _latestStreamTime)
+        }
+
+        if streamSnap.active && streamSnap.age < 0.8 {
+            while Int(Date().timeIntervalSince(start) * 1000.0) < maxWaitMs {
+                let stats = withLock {
+                    (tiles: _latestActiveTiles, diff: _latestGlobalDiff, seq: _streamFrameSeq)
+                }
+                if stats.seq >= 2 && (stats.tiles <= 2 || stats.diff < (2.5 / 255.0)) {
+                    return true
+                }
+                try? await Task.sleep(nanoseconds: 70_000_000)
+            }
+            return false
+        }
+
+        let filter: SCContentFilter
+        if let cached = latestFilterSnapshot() {
+            filter = cached
+        } else {
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let mainDisplay = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
+                return false
+            }
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let excludedApps = content.applications.filter { $0.processID == myPID }
+            filter = SCContentFilter(display: mainDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+        }
+
+        let cfg = SCStreamConfiguration()
+        cfg.width = 160
+        cfg.height = 90
+        cfg.showsCursor = false
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+
+        var prevThumb: [UInt8]? = nil
+        while Int(Date().timeIntervalSince(start) * 1000.0) < maxWaitMs {
+            if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg),
+               let curr = grayscaleThumbBytes(img) {
+                if let prev = prevThumb, prev.count == curr.count {
+                    let stats = computeTileDiffStats(prev: prev, curr: curr)
+                    if stats.activeTiles <= 2 || stats.globalDiff < (2.5 / 255.0) {
+                        return true
+                    }
+                }
+                prevThumb = curr
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+        return false
+    }
+
+    func testSyntheticSoM() -> (passed: Bool, elements: [UIElement], somImagePath: String, windowCoordPassed: Bool) {
+        let width = 800
+        let height = 400
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let somTestPath = "/tmp/skydive_som_self_test.jpg"
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return (false, [], somTestPath, false)
+        }
+
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 32, weight: .bold),
+            .foregroundColor: NSColor.black
+        ]
+        NSString(string: "TOP LEFT BUTTON").draw(at: NSPoint(x: 40, y: 320), withAttributes: attrs)
+        NSString(string: "BOTTOM RIGHT").draw(at: NSPoint(x: 480, y: 40), withAttributes: attrs)
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let cgImg = ctx.makeImage() else {
+            return (false, [], somTestPath, false)
+        }
+
+        let ocr = runVisionOCROnImage(cgImg)
+        let syntheticAX = [
+            UIElement(id: 0, source: "ax", role: "input", text: "Ask anything", x: 500, y: 500, w: 320, h: 90)
+        ]
+        let merged = mergeElements(ax: syntheticAX, ocr: ocr)
+
+        var wroteSom = false
+        if let somImg = renderSoMImage(cgImg, elements: merged) {
+            let rep = NSBitmapImageRep(cgImage: somImg)
+            if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) {
+                try? data.write(to: URL(fileURLWithPath: somTestPath))
+                wroteSom = FileManager.default.fileExists(atPath: somTestPath)
+            }
+        }
+
+        // Verify window-offset coordinate mapping: captureRect (100, 50, 800, 400) -> (500, 500) => (500, 250)
+        let testRect = CGRect(x: 100, y: 50, width: 800, height: 400)
+        updateLatestObservation(elements: merged, captureRect: testRect)
+        let mapped = ActionExecutor.shared.normalizedToScreenPoint(x: 500, y: 500)
+        let windowCoordPassed = abs(mapped.x - 500.0) < 1.0 && abs(mapped.y - 250.0) < 1.0
+
+        let topEl = merged.first(where: { $0.text.uppercased().contains("TOP") })
+        let botEl = merged.first(where: { $0.text.uppercased().contains("BOTTOM") })
+        let ok = wroteSom && merged.count >= 3 && topEl != nil && botEl != nil && topEl!.y < 350 && botEl!.y > 650
+        return (ok, merged, somTestPath, windowCoordPassed)
+    }
+}

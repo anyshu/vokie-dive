@@ -1,0 +1,1216 @@
+import asyncio
+import contextlib
+import json
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+import uvicorn
+import websockets
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+import httpx
+import numpy as np
+from PIL import Image
+from pydantic import BaseModel
+
+from turbo_engine import (
+    SkillCache,
+    _resolve_app_name,
+    headless_web_lookup,
+    parse_compound_lookup_and_write,
+)
+from vlm_brain import VLMBrain
+
+app = FastAPI(title="Skydive MVP Orchestrator")
+brain = VLMBrain()
+skill_cache = SkillCache()
+
+FILLER_WORDS = {"嗯", "啊", "呃", "哦", "哎", "额", "um", "uh"}
+STOP_COMMANDS = {"停", "停下", "停止", "取消", "别动", "停一下", "停止执行", "全部取消", "全部停止"}
+CONFIRM_YES = {"确认", "确定", "执行", "可以", "好的", "继续", "同意"}
+CONFIRM_NO = {"取消", "不要", "算了", "拒绝", "不执行"}
+HIGH_RISK_KEYWORDS = (
+    "删除", "移除", "清空废纸篓", "格式化", "支付", "付款", "转账",
+    "确认购买", "提交订单", "注销", "rm -rf", "sudo rm",
+)
+
+
+def jev_http_base() -> str:
+    return os.environ.get("JEV_HTTP_URL", "http://127.0.0.1:18761").rstrip("/")
+
+
+@dataclass
+class TaskItem:
+    id: str
+    instruction: str
+    source: str
+    status: str = "queued"
+    current_step: int = 0
+    step_text: str = ""
+    summary: str = ""
+    vlm_calls: int = 0
+    fast_hits: int = 0
+    elapsed_ms: int = 0
+    accel_tags: list[str] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "instruction": self.instruction,
+            "source": self.source,
+            "status": self.status,
+            "current_step": self.current_step,
+            "step_text": self.step_text,
+            "summary": self.summary,
+            "vlm_calls": self.vlm_calls,
+            "fast_hits": self.fast_hits,
+            "elapsed_ms": self.elapsed_ms,
+            "accel_tags": self.accel_tags,
+            "created_at": self.created_at,
+        }
+
+
+class OrchestratorState:
+    def __init__(self) -> None:
+        self.jev_ws: Any = None
+        self.host_ws: WebSocket | None = None
+        self.installed_apps: list[str] = []
+
+        self.speech_prob: float = 0.0
+        self.in_speech: bool = False
+        self.current_utterance_text: str = ""
+        self.last_asr_is_final: bool = False
+        self.last_asr_change_ts: float = 0.0
+
+        self.task_queue: asyncio.Queue[TaskItem] = asyncio.Queue()
+        self.queued_items: list[TaskItem] = []
+        self.running_task: TaskItem | None = None
+        self.completed_history: list[TaskItem] = []
+        self.cancel_current_event = asyncio.Event()
+
+        self.pending_requests: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.utterance_lock = asyncio.Lock()
+        self._last_hud_push_ts: float = 0.0
+
+        self.voiceprint_enrolled: bool = False
+        self.voiceprint_armed: bool = False
+        self.last_speaker_verified: bool | None = None
+        self.last_speaker_prob: float | None = None
+
+        self.session_memory: list[dict[str, Any]] = []
+        self.scratchpad: str = ""
+        self.pending_confirmation: dict[str, Any] | None = None
+        self.confirmation_future: asyncio.Future[bool] | None = None
+
+        self.prefetched_obs: dict[str, Any] | None = None
+        self.prefetched_ts: float = 0.0
+        self.last_prewarm_app: str = ""
+        self.last_prewarm_ts: float = 0.0
+        self.prewarm_lock = asyncio.Lock()
+
+        # Full-duplex speech pause & mid-flight steering
+        self.speech_onset_ts: float = 0.0
+        self.steer_instruction: str | None = None
+        self.steer_event = asyncio.Event()
+
+
+state = OrchestratorState()
+
+
+def snapshot_dict() -> dict[str, Any]:
+    return {
+        "jev_connected": state.jev_ws is not None,
+        "host_connected": state.host_ws is not None,
+        "vlm_backend": brain.backend,
+        "speech_prob": state.speech_prob,
+        "in_speech": state.in_speech,
+        "live_transcript": state.current_utterance_text,
+        "voiceprint_enrolled": state.voiceprint_enrolled,
+        "voiceprint_armed": state.voiceprint_armed,
+        "pending_confirmation": state.pending_confirmation,
+        "scratchpad": state.scratchpad,
+        "recent_memory_count": len(state.session_memory),
+        "skill_cache_count": len(skill_cache.skills),
+        "prefetched_app": (
+            state.prefetched_obs.get("frontmost_app")
+            if state.prefetched_obs and (time.monotonic() - state.prefetched_ts) <= 3.5
+            else None
+        ),
+        "running_task": state.running_task.to_dict() if state.running_task else None,
+        "queued_tasks": [t.to_dict() for t in state.queued_items],
+        "completed_history": [t.to_dict() for t in state.completed_history[-10:]],
+    }
+
+
+async def send_host_json(payload: dict[str, Any]) -> bool:
+    ws = state.host_ws
+    if ws is None:
+        return False
+    try:
+        await ws.send_text(json.dumps(payload, ensure_ascii=False))
+        return True
+    except Exception:
+        return False
+
+
+async def broadcast_hud_state(force: bool = False) -> None:
+    now = time.monotonic()
+    if not force and (now - state._last_hud_push_ts) < 0.15:
+        return
+    state._last_hud_push_ts = now
+    running = state.running_task
+    await send_host_json(
+        {
+            "type": "hud_state",
+            "speech_prob": state.speech_prob,
+            "in_speech": state.in_speech,
+            "running_task": running.instruction if running else None,
+            "step_text": running.step_text if running else None,
+            "queued_count": len(state.queued_items),
+            "queued_preview": [t.instruction for t in state.queued_items[:3]],
+            "voiceprint_enrolled": state.voiceprint_enrolled,
+            "voiceprint_armed": state.voiceprint_armed,
+            "pending_confirmation": state.pending_confirmation.get("description") if state.pending_confirmation else None,
+        }
+    )
+
+
+async def sync_voiceprint_status() -> None:
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.get(f"{jev_http_base()}/voiceprint")
+            if r.status_code == 200:
+                data = r.json()
+                state.voiceprint_enrolled = bool(data.get("enrolled", False))
+                state.voiceprint_armed = bool(data.get("enroll_armed", False))
+    except Exception:
+        pass
+
+
+async def enqueue_task(instruction: str, source: str = "voice") -> TaskItem:
+    item = TaskItem(
+        id=uuid.uuid4().hex[:8],
+        instruction=instruction.strip(),
+        source=source,
+    )
+    state.queued_items.append(item)
+    await state.task_queue.put(item)
+    print(f"[orchestrator] Enqueued task {item.id} ({source}): {item.instruction}", flush=True)
+    await send_host_json({"type": "feedback_sound", "kind": "enqueued"})
+    await broadcast_hud_state(force=True)
+    return item
+
+
+async def trigger_stop(clear_queue: bool = False, reason: str = "stop") -> None:
+    print(f"[orchestrator] STOP triggered (clear_queue={clear_queue}, reason={reason})", flush=True)
+    if state.confirmation_future is not None and not state.confirmation_future.done():
+        state.confirmation_future.set_result(False)
+    if state.running_task is not None:
+        state.running_task.status = "cancelled"
+        if reason == "human_mouse_takeover":
+            state.running_task.summary = "已手动接管鼠标 (human_mouse_takeover)"
+        else:
+            state.running_task.summary = f"Stopped ({reason})"
+        state.cancel_current_event.set()
+    if clear_queue:
+        for item in state.queued_items:
+            item.status = "cancelled"
+        state.queued_items.clear()
+        while not state.task_queue.empty():
+            try:
+                state.task_queue.get_nowait()
+                state.task_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+    await broadcast_hud_state(force=True)
+
+
+def normalize_command(text: str) -> str:
+    return text.strip().rstrip("。！!，,？? ")
+
+
+COMMAND_VERBS = (
+    "打开", "启动", "切到", "切换", "关闭", "退出",
+    "输入", "打字", "写", "发送", "搜索", "搜", "查找", "查一下", "查询",
+    "网页", "浏览器", "百度", "谷歌", "必应", "哔哩", "b站", "网易", "音乐",
+    "播放", "放一首", "听", "暂停", "点击", "点一下", "双击",
+    "滚动", "往下", "往上", "回车", "复制", "粘贴", "刷新", "返回", "新建", "保存",
+    "第", "首", "个", "条", "换", "再", "继续", "确认", "取消", "大声", "小声", "全屏", "最大化", "最小化",
+)
+BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击", "打开网页", "打开浏览器"}
+
+
+def is_actionable_voice_command(
+    text: str,
+    installed_apps: list[str] | None = None,
+    speaker_verified: bool = False,
+    has_recent_context: bool = False,
+) -> tuple[bool, str]:
+    cleaned = normalize_command(text)
+    cleaned = re.sub(r"^(?:哈喽|哈罗|hello|你好|嗨|喂)[，,\s]*", "", cleaned, flags=re.IGNORECASE).strip()
+    while cleaned and any(cleaned.startswith(g) for g in ("哈喽", "哈罗", "你好", "喂")):
+        for g in ("哈喽", "哈罗", "你好", "喂"):
+            if cleaned.startswith(g):
+                cleaned = cleaned[len(g):].lstrip("，, ")
+    if len(cleaned) <= 1:
+        return False, "内容过短"
+    if cleaned in BARE_INCOMPLETE_TAILS:
+        return False, "指令不完整"
+    if speaker_verified and len(cleaned) <= 75:
+        return True, cleaned
+    lower = cleaned.lower()
+    starts_with_verb = any(lower.startswith(v) for v in ("打开", "启动", "切到", "切换", "搜索", "搜", "查找", "查", "播放", "点击", "输入", "帮我", "请", "把", "换", "点"))
+    if len(cleaned) > 55 and not starts_with_verb:
+        return False, "疑似环境闲聊（过长且非指令开头）"
+    has_keyword = any(k in lower for k in COMMAND_VERBS)
+    has_app = any(len(a) >= 3 and a.lower() in lower for a in (installed_apps or []))
+    if has_recent_context and len(cleaned) <= 24 and any(p in cleaned for p in ("这", "那", "刚才", "上面", "下")):
+        return True, cleaned
+    if not (has_keyword or has_app):
+        return False, "未识别到桌面操控指令关键词"
+    return True, cleaned
+
+
+def is_midflight_steering_command(text: str) -> tuple[bool, str]:
+    cleaned = normalize_command(text)
+    if not cleaned or len(cleaned) <= 1:
+        return False, cleaned
+    steer_markers = (
+        "不对", "不是", "错了", "换成", "改成", "改为",
+        "不要这个", "别点这个", "点第", "选第", "下面那", "上面那", "旁边那",
+    )
+    if any(m in cleaned for m in steer_markers):
+        return True, cleaned
+    return False, cleaned
+
+
+async def commit_utterance(reason: str) -> None:
+    async with state.utterance_lock:
+        raw = state.current_utterance_text.strip()
+        if not raw:
+            return
+        state.current_utterance_text = ""
+        state.last_asr_is_final = False
+        state.last_asr_change_ts = 0.0
+
+    await send_host_json({"type": "commit_utterance"})
+
+    cleaned = normalize_command(raw)
+    spk_verified = state.last_speaker_verified
+    spk_prob = state.last_speaker_prob
+    state.last_speaker_verified = None
+    state.last_speaker_prob = None
+
+    if not cleaned or cleaned in FILLER_WORDS or len(cleaned) <= 1:
+        print(f"[orchestrator] Ignored filler utterance ({reason}): {raw!r}", flush=True)
+        return
+
+    if state.pending_confirmation is not None and state.confirmation_future is not None and not state.confirmation_future.done():
+        if cleaned in CONFIRM_YES:
+            state.confirmation_future.set_result(True)
+            return
+        if cleaned in CONFIRM_NO or cleaned in STOP_COMMANDS:
+            state.confirmation_future.set_result(False)
+            return
+
+    if cleaned in STOP_COMMANDS:
+        await trigger_stop(clear_queue=("全部" in cleaned), reason=f"voice:{cleaned}")
+        return
+
+    if state.voiceprint_enrolled and reason == "jev_turn" and spk_verified is False:
+        print(f"[orchestrator] Rejected non-owner voice (prob={spk_prob}): {cleaned!r}", flush=True)
+        return
+
+    if state.running_task is not None and state.pending_confirmation is None:
+        is_steer, steer_text = is_midflight_steering_command(cleaned)
+        if is_steer:
+            state.steer_instruction = steer_text
+            state.steer_event.set()
+            print(f"[orchestrator] Mid-flight voice steer ({reason}): {steer_text}", flush=True)
+            await send_host_json({"type": "feedback_sound", "kind": "enqueued"})
+            await broadcast_hud_state(force=True)
+            return
+
+    if os.environ.get("SKYDIVE_STRICT_VOICE_FILTER", "1") != "0":
+        ok, result_or_reason = is_actionable_voice_command(
+            cleaned,
+            state.installed_apps,
+            speaker_verified=bool(spk_verified is True),
+            has_recent_context=bool(state.session_memory or state.scratchpad),
+        )
+        if not ok:
+            print(f"[orchestrator] Ignored background chatter ({reason}, {result_or_reason}): {cleaned!r}", flush=True)
+            return
+        cleaned = result_or_reason
+
+    await enqueue_task(cleaned, source=f"voice:{reason}")
+
+
+async def host_rpc(msg_type: str, extra: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
+    if state.host_ws is None:
+        raise RuntimeError("No macOS host connected on WS /host")
+    req_id = uuid.uuid4().hex[:10]
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+    state.pending_requests[req_id] = fut
+
+    payload = {"type": msg_type, "request_id": req_id}
+    if extra:
+        payload.update(extra)
+
+    ok = await send_host_json(payload)
+    if not ok:
+        state.pending_requests.pop(req_id, None)
+        raise RuntimeError("Failed to send RPC to host")
+
+    try:
+        return await asyncio.wait_for(fut, timeout=timeout)
+    finally:
+        state.pending_requests.pop(req_id, None)
+
+
+def format_step_label(step_idx: int, action_obj: dict[str, Any]) -> str:
+    act = action_obj.get("action", "?")
+    if act == "open_app":
+        return f"Step {step_idx}: 打开 {action_obj.get('name', '')}"
+    if act == "open_url":
+        return f"Step {step_idx}: 打开网页"
+    if act == "click_id":
+        return f"Step {step_idx}: 点击 #{action_obj.get('id', '?')}"
+    if act == "hover":
+        if action_obj.get("id") is not None:
+            return f"Step {step_idx}: 悬停 #{action_obj.get('id')}"
+        return f"Step {step_idx}: 悬停 ({action_obj.get('x')}, {action_obj.get('y')})"
+    if act == "right_click":
+        return f"Step {step_idx}: 右键 #{action_obj.get('id', '?')}"
+    if act == "drag":
+        return f"Step {step_idx}: 拖拽"
+    if act == "annotate":
+        return f"Step {step_idx}: 指引标注「{action_obj.get('label', '这里')}」"
+    if act == "click_text":
+        return f"Step {step_idx}: 点击「{action_obj.get('text', '')}」"
+    if act == "click":
+        return f"Step {step_idx}: 点击 ({action_obj.get('x')}, {action_obj.get('y')})"
+    if act == "type_text":
+        if action_obj.get("id") is not None:
+            return f"Step {step_idx}: 在 #{action_obj.get('id')} 输入文本"
+        return f"Step {step_idx}: 输入文本"
+    if act == "save_note":
+        return f"Step {step_idx}: 暂存信息"
+    if act == "done":
+        return f"Step {step_idx}: 完成"
+    return f"Step {step_idx}: {act}"
+
+
+def requires_safety_confirmation(
+    action_obj: dict[str, Any],
+    ui_elements: list[dict[str, Any]],
+    instruction: str,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    if os.environ.get("SKYDIVE_SAFETY_GATE", "1") == "0":
+        return False, "", None
+
+    act = action_obj.get("action")
+    if act == "type_text" and action_obj.get("submit"):
+        txt = str(action_obj.get("text", "")).lower()
+        for kw in ("rm -rf", "sudo rm"):
+            if kw in txt:
+                return True, f"执行高危命令: {txt[:30]}", None
+
+    target_el: dict[str, Any] | None = None
+    target_text = ""
+    if act == "click_id":
+        tid = action_obj.get("id")
+        target_el = next((el for el in ui_elements if el.get("id") == tid), None)
+        if target_el:
+            target_text = str(target_el.get("text", ""))
+    elif act == "click_text":
+        target_text = str(action_obj.get("text", ""))
+        target_el = next((el for el in ui_elements if target_text.lower() in str(el.get("text", "")).lower()), None)
+    elif act == "click":
+        cx = float(action_obj.get("x", -1000))
+        cy = float(action_obj.get("y", -1000))
+        for el in ui_elements:
+            if abs(float(el.get("x", 0)) - cx) < 35 and abs(float(el.get("y", 0)) - cy) < 25:
+                target_el = el
+                target_text = str(el.get("text", ""))
+                break
+
+    if target_text:
+        for kw in HIGH_RISK_KEYWORDS:
+            if kw in target_text.lower():
+                if f"确认{kw}" in instruction:
+                    return False, "", None
+                return True, f"点击高危控件「{target_text[:24]}」", target_el
+    return False, "", None
+
+
+def compute_frame_diff(prev_arr: np.ndarray | None, img_path: str | None) -> tuple[float | None, np.ndarray | None]:
+    if not img_path or not os.path.exists(img_path):
+        return None, prev_arr
+    try:
+        with Image.open(img_path) as im:
+            curr = np.asarray(im.convert("L").resize((160, 90)), dtype=np.float32)
+    except Exception:
+        return None, prev_arr
+    if prev_arr is None or prev_arr.shape != curr.shape:
+        return None, curr
+    diff = float(np.mean(np.abs(curr - prev_arr)) / 255.0)
+    return diff, curr
+
+
+async def interruptible_sleep(seconds: float) -> bool:
+    try:
+        await asyncio.wait_for(state.cancel_current_event.wait(), timeout=seconds)
+        return True  # interrupted
+    except asyncio.TimeoutError:
+        return False
+
+
+async def maybe_speculative_prewarm(partial_text: str) -> None:
+    if os.environ.get("SKYDIVE_SPECULATIVE_PREWARM", "1") == "0":
+        return
+    if (
+        state.host_ws is None
+        or state.running_task is not None
+        or not state.task_queue.empty()
+        or state.pending_confirmation is not None
+        or state.voiceprint_armed
+    ):
+        return
+
+    raw_stripped = partial_text.strip()
+    if any(k in raw_stripped for k in ("打开网易", "网易云")):
+        has_netease_app = any("netease" in a.lower() or "网易" in a for a in state.installed_apps)
+        now = time.monotonic()
+        if not has_netease_app and (state.last_prewarm_app != "__netease_web__" or (now - state.last_prewarm_ts) >= 15.0):
+            if not state.prewarm_lock.locked():
+                async with state.prewarm_lock:
+                    if state.running_task is not None or state.host_ws is None:
+                        return
+                    state.last_prewarm_app = "__netease_web__"
+                    state.last_prewarm_ts = time.monotonic()
+                    print("[turbo] Speculative prewarm: opening NetEase Cloud Music web...", flush=True)
+                    with contextlib.suppress(Exception):
+                        await host_rpc(
+                            "execute_action",
+                            {"action": {"action": "open_url", "url": "https://music.163.com", "wait_settle": False}},
+                            timeout=5.0,
+                        )
+            return
+
+    m = re.match(r"^(?:哈喽|哈罗|你好|请|帮我|[，,\s])*(?:打开|启动|切到|切换到)\s*(.+)$", raw_stripped)
+    if not m:
+        return
+    rest = m.group(1).strip()
+    if len(rest) < 3:
+        return
+
+    matched_app: str | None = None
+    matched_token_len = 0
+    installed_lower = {a.lower(): a for a in state.installed_apps}
+    aliases = {
+        "浏览器": installed_lower.get("google chrome", "Safari"),
+        "chrome": installed_lower.get("google chrome", "Google Chrome"),
+        "safari": "Safari",
+        "终端": "Terminal",
+    }
+    for alias, target in aliases.items():
+        if rest.lower().startswith(alias) and len(rest) > len(alias):
+            matched_app = target
+            matched_token_len = len(alias)
+            break
+
+    if matched_app is None:
+        for app_name in sorted(state.installed_apps, key=len, reverse=True):
+            if len(app_name) >= 2 and rest.lower().startswith(app_name.lower()) and len(rest) > len(app_name):
+                matched_app = app_name
+                matched_token_len = len(app_name)
+                break
+
+    if not matched_app or matched_token_len == 0:
+        return
+
+    now = time.monotonic()
+    if state.last_prewarm_app.lower() == matched_app.lower() and (now - state.last_prewarm_ts) < 8.0:
+        return
+    if state.prewarm_lock.locked():
+        return
+
+    async with state.prewarm_lock:
+        if state.running_task is not None or state.host_ws is None:
+            return
+        state.last_prewarm_app = matched_app
+        state.last_prewarm_ts = time.monotonic()
+        print(f"[turbo] Speculative prewarm: focusing {matched_app} while user is speaking...", flush=True)
+        try:
+            await host_rpc(
+                "execute_action",
+                {"action": {"action": "open_app", "name": matched_app, "wait_settle": True}},
+                timeout=6.0,
+            )
+            if state.running_task is not None or state.host_ws is None:
+                return
+            obs = await host_rpc("observe_request", timeout=6.0)
+            state.prefetched_obs = obs
+            state.prefetched_ts = time.monotonic()
+            print(f"[turbo] Speculative prewarm ready for {matched_app}", flush=True)
+            asyncio.create_task(brain.prewarm_visual_kv(obs, raw_stripped))
+        except Exception as exc:
+            print(f"[turbo] Speculative prewarm skipped ({exc})", flush=True)
+
+
+async def pause_briefly_if_user_speaking() -> None:
+    if not state.in_speech or state.speech_onset_ts <= 0:
+        return
+    age = time.monotonic() - state.speech_onset_ts
+    if age > 0.9:
+        return
+    deadline = time.monotonic() + 0.55
+    while state.in_speech and not state.cancel_current_event.is_set() and not state.steer_event.is_set():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        await asyncio.sleep(min(0.05, rem))
+
+
+async def task_runner_loop() -> None:
+    base_max_steps = int(os.environ.get("SKYDIVE_MAX_STEPS", "6"))
+    while True:
+        task = await state.task_queue.get()
+        try:
+            if task in state.queued_items:
+                state.queued_items.remove(task)
+            if task.status == "cancelled":
+                continue
+
+            t_task_start = time.monotonic()
+            state.cancel_current_event.clear()
+            state.steer_event.clear()
+            state.steer_instruction = None
+            task.status = "running"
+            task.step_text = "准备观察屏幕..."
+            state.running_task = task
+            await broadcast_hud_state(force=True)
+
+            working_instruction = task.instruction
+            if os.environ.get("SKYDIVE_HEADLESS_WEB", "1") != "0":
+                compound = parse_compound_lookup_and_write(working_instruction, state.installed_apps)
+                if compound:
+                    q_text, target_app = compound
+                    task.step_text = f"⚡ 后台极速查询: {q_text[:16]}..."
+                    await broadcast_hud_state(force=True)
+                    ans = await headless_web_lookup(q_text)
+                    if ans:
+                        state.scratchpad = ans
+                        task.accel_tags.append("headless_web")
+                        working_instruction = f"打开 {target_app} 并输入 {ans}"
+                        print(f"[turbo] Headless lookup resolved '{q_text}' -> {ans!r}", flush=True)
+
+            history: list[dict[str, Any]] = []
+            vlm_turns: list[dict[str, Any]] = []
+            consecutive_waits = 0
+            prev_raw_frame: np.ndarray | None = None
+            last_frontmost_app = ""
+            last_ui_elements: list[dict[str, Any]] = []
+            finished = False
+            max_steps = base_max_steps
+            step_idx = 1
+
+            while step_idx <= max_steps:
+                if state.cancel_current_event.is_set() or finished:
+                    if state.cancel_current_event.is_set():
+                        task.status = "cancelled"
+                    break
+
+                if state.steer_event.is_set():
+                    steer_txt = (state.steer_instruction or "").strip()
+                    state.steer_event.clear()
+                    state.steer_instruction = None
+                    if steer_txt:
+                        working_instruction = f"{task.instruction}（实时纠偏：{steer_txt}）"
+                        task.step_text = f"⚡ 实时纠偏: {steer_txt}"
+                        if "live_steer" not in task.accel_tags:
+                            task.accel_tags.append("live_steer")
+                        max_steps = max(max_steps, step_idx + 2)
+                        await broadcast_hud_state(force=True)
+
+                if step_idx == 1 and state.prewarm_lock.locked():
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(state.prewarm_lock.acquire(), timeout=2.5)
+                        state.prewarm_lock.release()
+
+                obs_extra: dict[str, Any] = {}
+                if step_idx > 1 and history:
+                    last_h = history[-1]
+                    last_res = last_h.get("result") or {}
+                    last_act = last_h.get("action") or {}
+                    if isinstance(last_res, dict) and last_res.get("screen_changed") is False:
+                        if last_act.get("action") == "click":
+                            obs_extra["roi_focus"] = [int(last_act.get("x", 500)), int(last_act.get("y", 500))]
+                        elif last_act.get("action") == "click_id":
+                            tid = last_act.get("id")
+                            el = next((e for e in last_ui_elements if e.get("id") == tid), None)
+                            if el:
+                                obs_extra["roi_focus"] = [int(el.get("x", 500)), int(el.get("y", 500))]
+
+                obs: dict[str, Any]
+                if step_idx == 1 and state.prefetched_obs is not None and (time.monotonic() - state.prefetched_ts) <= 3.5:
+                    obs = state.prefetched_obs
+                    state.prefetched_obs = None
+                    if "speculative_prewarm" not in task.accel_tags:
+                        task.accel_tags.append("speculative_prewarm")
+                else:
+                    state.prefetched_obs = None
+                    try:
+                        obs = await host_rpc("observe_request", extra=obs_extra or None, timeout=15.0)
+                    except Exception as exc:
+                        task.status = "failed"
+                        task.summary = f"Observe failed: {exc}"
+                        break
+
+                if state.cancel_current_event.is_set():
+                    task.status = "cancelled"
+                    break
+
+                if obs.get("installed_apps") and not state.installed_apps:
+                    state.installed_apps = list(obs["installed_apps"])
+
+                last_frontmost_app = str(obs.get("frontmost_app", "Unknown"))
+                screenshot_path = obs.get("screenshot_path")
+                screenshot_b64 = obs.get("screenshot_b64")
+                roi_b64 = obs.get("roi_b64")
+                stream_active = bool(obs.get("stream_active", False))
+                raw_path = obs.get("raw_screenshot_path") or screenshot_path
+                diff_score, prev_raw_frame = compute_frame_diff(prev_raw_frame, raw_path)
+                if (
+                    step_idx > 1
+                    and history
+                    and history[-1]["action"].get("action") != "wait"
+                    and diff_score is not None
+                    and diff_score < 0.008
+                ):
+                    res = history[-1].setdefault("result", {})
+                    if isinstance(res, dict):
+                        res["screen_changed"] = False
+                        res["note"] = (
+                            f"Screen barely changed (diff={diff_score:.4f}); "
+                            "try a different element id/text or coordinates."
+                        )
+
+                ui_elements = obs.get("ui_elements") or obs.get("ocr_elements") or []
+                last_ui_elements = ui_elements
+                screen_info = {
+                    "frontmost_app": last_frontmost_app,
+                    "window_title": obs.get("window_title", ""),
+                    "capture_mode": obs.get("capture_mode", "display"),
+                    "installed_apps": obs.get("installed_apps", state.installed_apps),
+                    "ui_elements": ui_elements,
+                    "ocr_elements": ui_elements,
+                    "screenshot_b64": screenshot_b64,
+                    "roi_b64": roi_b64,
+                }
+                session_context = {
+                    "recent_tasks": state.session_memory[-3:],
+                    "scratchpad": state.scratchpad,
+                    "vlm_turns": vlm_turns,
+                }
+
+                task.current_step = step_idx
+                task.step_text = f"Step {step_idx}: 思考决策中..."
+                await broadcast_hud_state(force=True)
+
+                last_result_settled = False
+                vlm_counted_this_step = False
+                skill_cache_for_attempt: Any = skill_cache
+
+                try:
+                    for attempt in range(2):
+                        executed_in_step = 0
+                        prev_exec_result: dict[str, Any] | None = None
+                        need_skill_fallback = False
+
+                        async for action_obj, source_tag in brain.decide_next_actions_stream(
+                            working_instruction,
+                            step_idx,
+                            history,
+                            screenshot_path,
+                            screen_info,
+                            session_context=session_context,
+                            skill_cache=skill_cache_for_attempt,
+                            cancel_event=state.cancel_current_event,
+                        ):
+                            if state.cancel_current_event.is_set():
+                                task.status = "cancelled"
+                                finished = True
+                                break
+
+                            if state.steer_event.is_set():
+                                break
+
+                            act_name = action_obj.get("action")
+                            if (
+                                executed_in_step >= 1
+                                and act_name in ("click_id", "click", "click_text", "right_click")
+                                and isinstance(prev_exec_result, dict)
+                            ):
+                                changed_tiles = int(prev_exec_result.get("active_tiles", 0) or 0)
+                                new_front = str(prev_exec_result.get("frontmost_app", "") or "")
+                                app_switched = bool(new_front and last_frontmost_app and new_front != last_frontmost_app)
+                                if changed_tiles >= 6 or app_switched:
+                                    if "visual_guard" not in task.accel_tags:
+                                        task.accel_tags.append("visual_guard")
+                                    print(
+                                        f"[task {task.id}] Visual guard aborted stale batch before {act_name} "
+                                        f"(active_tiles={changed_tiles}, app_switched={app_switched})",
+                                        flush=True,
+                                    )
+                                    break
+
+                            if source_tag in ("vlm", "vlm_stream"):
+                                if not vlm_counted_this_step:
+                                    task.vlm_calls += 1
+                                    vlm_counted_this_step = True
+                                if source_tag not in task.accel_tags:
+                                    task.accel_tags.append(source_tag)
+                            else:
+                                task.fast_hits += 1
+                                if source_tag not in task.accel_tags:
+                                    task.accel_tags.append(source_tag)
+
+                            task.step_text = format_step_label(step_idx, action_obj)
+                            await broadcast_hud_state(force=True)
+                            print(
+                                f"[task {task.id}] ({source_tag}) {task.step_text} -> {json.dumps(action_obj, ensure_ascii=False)}",
+                                flush=True,
+                            )
+
+                            if act_name == "save_note":
+                                note_txt = str(action_obj.get("text", "")).strip()
+                                if note_txt:
+                                    state.scratchpad = note_txt
+                                history.append(
+                                    {
+                                        "step": step_idx,
+                                        "action": action_obj,
+                                        "result": {"ok": True, "detail": "saved to scratchpad"},
+                                        "ui_elements": ui_elements,
+                                    }
+                                )
+                                continue
+
+                            if act_name == "done":
+                                task.status = "completed"
+                                task.summary = str(action_obj.get("summary", "done"))
+                                task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                                task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×{task.vlm_calls})"
+                                if action_obj.get("note"):
+                                    state.scratchpad = str(action_obj["note"]).strip()
+                                state.session_memory.append(
+                                    {
+                                        "instruction": task.instruction,
+                                        "frontmost_app": last_frontmost_app,
+                                        "summary": task.summary,
+                                    }
+                                )
+                                if len(state.session_memory) > 5:
+                                    del state.session_memory[:-5]
+                                if task.vlm_calls > 0 and os.environ.get("SKYDIVE_SKILL_CACHE", "1") != "0":
+                                    skill_cache.record_success(
+                                        working_instruction,
+                                        state.installed_apps,
+                                        last_frontmost_app,
+                                        history,
+                                        last_ui_elements,
+                                    )
+                                await send_host_json({"type": "feedback_sound", "kind": "done"})
+                                finished = True
+                                break
+
+                            if act_name == "wait":
+                                consecutive_waits += 1
+                                if step_idx == 1 or consecutive_waits >= 2:
+                                    task.status = "completed"
+                                    task.summary = "无需额外操作"
+                                    task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                                    finished = True
+                                    break
+                            else:
+                                consecutive_waits = 0
+
+                            await pause_briefly_if_user_speaking()
+                            if state.cancel_current_event.is_set():
+                                task.status = "cancelled"
+                                finished = True
+                                break
+                            if state.steer_event.is_set():
+                                break
+
+                            need_confirm, confirm_desc, target_el = requires_safety_confirmation(
+                                action_obj, ui_elements, task.instruction
+                            )
+                            if need_confirm:
+                                loop = asyncio.get_running_loop()
+                                state.confirmation_future = loop.create_future()
+                                state.pending_confirmation = {
+                                    "task_id": task.id,
+                                    "description": confirm_desc,
+                                    "action": action_obj,
+                                }
+                                task.step_text = f"⚠️ 待确认: {confirm_desc}（说「确认」或「取消」）"
+                                await send_host_json({"type": "feedback_sound", "kind": "confirm"})
+                                await send_host_json({"type": "voice_say", "text": f"{confirm_desc}，请确认"})
+                                if target_el is not None:
+                                    await send_host_json({"type": "preview_box", "element": target_el, "color": "red", "duration": 1.2})
+                                await broadcast_hud_state(force=True)
+                                approved = False
+                                try:
+                                    approved = await asyncio.wait_for(state.confirmation_future, timeout=15.0)
+                                except asyncio.TimeoutError:
+                                    approved = False
+                                finally:
+                                    state.pending_confirmation = None
+                                    state.confirmation_future = None
+                                if not approved or state.cancel_current_event.is_set():
+                                    task.status = "cancelled"
+                                    task.summary = f"高危操作未确认，已安全中止 ({confirm_desc})"
+                                    await send_host_json({"type": "feedback_sound", "kind": "stopped"})
+                                    finished = True
+                                    break
+
+                            try:
+                                exec_payload = dict(action_obj)
+                                exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
+                                if act_name == "type_text" and "live_steer" in task.accel_tags and "replace" not in exec_payload:
+                                    exec_payload["replace"] = True
+                                exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=20.0)
+                                result_obj = exec_resp.get("result", exec_resp)
+                            except Exception as exc:
+                                result_obj = {"ok": False, "error": str(exc)}
+
+                            executed_in_step += 1
+                            prev_exec_result = result_obj if isinstance(result_obj, dict) else None
+                            history.append(
+                                {
+                                    "step": step_idx,
+                                    "action": action_obj,
+                                    "result": result_obj,
+                                    "ui_elements": ui_elements,
+                                }
+                            )
+                            last_result_settled = bool(isinstance(result_obj, dict) and result_obj.get("settled"))
+
+                            if act_name == "annotate" and isinstance(result_obj, dict) and result_obj.get("ok") is not False:
+                                await send_host_json(
+                                    {"type": "voice_say", "text": str(action_obj.get("label", "在这里"))[:18]}
+                                )
+
+                            if isinstance(result_obj, dict) and result_obj.get("ok") is False:
+                                if source_tag == "skill_cache" and attempt == 0:
+                                    skill_cache.invalidate(working_instruction, state.installed_apps, last_frontmost_app)
+                                    if "skill_evicted" not in task.accel_tags:
+                                        task.accel_tags.append("skill_evicted")
+                                    skill_cache_for_attempt = None
+                                    need_skill_fallback = True
+                                break
+
+                        if not need_skill_fallback or finished or state.cancel_current_event.is_set() or state.steer_event.is_set():
+                            break
+                except Exception as exc:
+                    if state.cancel_current_event.is_set():
+                        task.status = "cancelled"
+                        finished = True
+                    else:
+                        task.status = "failed"
+                        task.summary = f"Brain error: {exc}"
+                        finished = True
+
+                if finished:
+                    break
+
+                if state.steer_event.is_set():
+                    step_idx += 1
+                    continue
+
+                if step_idx == max_steps:
+                    task.status = "completed"
+                    task.summary = f"Reached max steps ({max_steps})"
+                    task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                    state.session_memory.append(
+                        {
+                            "instruction": task.instruction,
+                            "frontmost_app": last_frontmost_app,
+                            "summary": task.summary,
+                        }
+                    )
+                    if len(state.session_memory) > 5:
+                        del state.session_memory[:-5]
+                    break
+
+                step_idx += 1
+                sleep_dur = 0.02 if (last_result_settled or stream_active) else 0.15
+                if await interruptible_sleep(sleep_dur):
+                    task.status = "cancelled"
+                    break
+        finally:
+            if task.elapsed_ms == 0:
+                task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+            if state.running_task is task:
+                state.running_task = None
+            state.completed_history.append(task)
+            if len(state.completed_history) > 20:
+                del state.completed_history[:-20]
+            await broadcast_hud_state(force=True)
+            state.task_queue.task_done()
+
+
+async def jev_client_loop() -> None:
+    jev_ws_url = os.environ.get("JEV_WS_URL", "ws://127.0.0.1:18761/stream")
+    while True:
+        try:
+            async with websockets.connect(jev_ws_url, max_size=4 * 1024 * 1024) as ws:
+                state.jev_ws = ws
+                print(f"[orchestrator] Connected to Jev worker at {jev_ws_url}", flush=True)
+                await sync_voiceprint_status()
+                await broadcast_hud_state(force=True)
+                async for raw in ws:
+                    if not isinstance(raw, str):
+                        continue
+                    try:
+                        evt = json.loads(raw)
+                    except Exception:
+                        continue
+                    etype = evt.get("event")
+                    if etype == "vad":
+                        prev_in = state.in_speech
+                        state.speech_prob = float(evt.get("speech_prob", 0.0))
+                        state.in_speech = bool(evt.get("in_speech", False))
+                        if evt.get("speech_onset") or (not prev_in and state.in_speech):
+                            state.speech_onset_ts = time.monotonic()
+                            await send_host_json({"type": "voice_stop"})
+                            if state.running_task is not None and state.pending_confirmation is None:
+                                state.running_task.step_text = "👂 检测到开口，准备实时调整..."
+                        await broadcast_hud_state(force=(prev_in != state.in_speech))
+                    elif etype == "voiceprint_enrolled":
+                        state.voiceprint_enrolled = True
+                        state.voiceprint_armed = False
+                        async with state.utterance_lock:
+                            state.current_utterance_text = ""
+                        await send_host_json({"type": "commit_utterance"})
+                        await send_host_json({"type": "feedback_sound", "kind": "enrolled"})
+                        await broadcast_hud_state(force=True)
+                    elif etype == "voiceprint_too_short":
+                        await send_host_json({"type": "commit_utterance"})
+                    elif etype == "turn_eval":
+                        if evt.get("turn_complete") is True:
+                            state.last_speaker_prob = evt.get("speaker_prob")
+                            state.last_speaker_verified = evt.get("speaker_verified")
+                            await commit_utterance("jev_turn")
+        except Exception as exc:
+            state.jev_ws = None
+            state.speech_prob = 0.0
+            state.in_speech = False
+            await broadcast_hud_state(force=True)
+            print(f"[orchestrator] Jev WS disconnected ({exc}); retrying in 1.5s...", flush=True)
+            await asyncio.sleep(1.5)
+
+
+async def asr_watchdog_loop() -> None:
+    while True:
+        await asyncio.sleep(0.25)
+        text = state.current_utterance_text.strip()
+        if not text or state.last_asr_change_ts <= 0:
+            continue
+        elapsed = time.monotonic() - state.last_asr_change_ts
+        if state.last_asr_is_final and elapsed >= 1.2:
+            await commit_utterance("asr_final_timeout")
+        elif elapsed >= 2.2 and not state.in_speech:
+            await commit_utterance("asr_idle_timeout")
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    if brain.is_remote:
+        print(
+            f"[orchestrator] Using external VLM backend ({brain.backend}) — skipping local MLX VLM preload.",
+            flush=True,
+        )
+    elif os.environ.get("SKYDIVE_PRELOAD_VLM", "1") == "1":
+        await asyncio.to_thread(brain.ensure_loaded)
+    app.state.bg_tasks = [
+        asyncio.create_task(jev_client_loop()),
+        asyncio.create_task(task_runner_loop()),
+        asyncio.create_task(asr_watchdog_loop()),
+    ]
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    for t in getattr(app.state, "bg_tasks", []):
+        t.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+
+
+@app.get("/status")
+async def get_status() -> dict[str, Any]:
+    return snapshot_dict()
+
+
+class EnqueueBody(BaseModel):
+    instruction: str
+    source: str = "api"
+
+
+@app.post("/enqueue")
+async def post_enqueue(body: EnqueueBody) -> dict[str, Any]:
+    if not body.instruction.strip():
+        raise HTTPException(status_code=400, detail="instruction cannot be empty")
+    item = await enqueue_task(body.instruction, source=body.source)
+    return {"ok": True, "task": item.to_dict()}
+
+
+class StopBody(BaseModel):
+    clear_queue: bool = False
+    reason: str = "api_stop"
+
+
+@app.post("/stop")
+async def post_stop(body: StopBody) -> dict[str, Any]:
+    await trigger_stop(clear_queue=body.clear_queue, reason=body.reason)
+    return {"ok": True}
+
+
+class ConfirmBody(BaseModel):
+    approve: bool
+
+
+@app.post("/confirm")
+async def post_confirm(body: ConfirmBody) -> dict[str, Any]:
+    if state.confirmation_future is not None and not state.confirmation_future.done():
+        state.confirmation_future.set_result(body.approve)
+        return {"ok": True, "approved": body.approve}
+    return {"ok": False, "detail": "No pending confirmation"}
+
+
+@app.get("/voiceprint")
+async def get_voiceprint() -> dict[str, Any]:
+    await sync_voiceprint_status()
+    return {"enrolled": state.voiceprint_enrolled, "enroll_armed": state.voiceprint_armed}
+
+
+@app.post("/voiceprint/arm")
+async def post_voiceprint_arm() -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        r = await client.post(f"{jev_http_base()}/voiceprint/arm")
+        r.raise_for_status()
+    state.voiceprint_armed = True
+    await broadcast_hud_state(force=True)
+    return {"ok": True, "enroll_armed": True}
+
+
+@app.delete("/voiceprint")
+async def delete_voiceprint() -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        r = await client.delete(f"{jev_http_base()}/voiceprint")
+        r.raise_for_status()
+    state.voiceprint_enrolled = False
+    state.voiceprint_armed = False
+    await broadcast_hud_state(force=True)
+    return {"ok": True, "enrolled": False}
+
+
+@app.get("/skills")
+async def get_skills() -> dict[str, Any]:
+    return {"count": len(skill_cache.skills), "skills": skill_cache.skills}
+
+
+@app.delete("/skills")
+async def delete_skills() -> dict[str, Any]:
+    skill_cache.clear()
+    return {"ok": True, "count": 0}
+
+
+@app.websocket("/host")
+async def host_ws(ws: WebSocket) -> None:
+    await ws.accept()
+    state.host_ws = ws
+    print("[orchestrator] macOS SkydiveHost connected.", flush=True)
+    await broadcast_hud_state(force=True)
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            if msg.get("bytes") is not None:
+                if state.jev_ws is not None:
+                    with contextlib.suppress(Exception):
+                        await state.jev_ws.send(msg["bytes"])
+            elif msg.get("text") is not None:
+                try:
+                    data = json.loads(msg["text"])
+                except Exception:
+                    continue
+                mtype = data.get("type")
+                if mtype == "hello":
+                    apps = data.get("installed_apps")
+                    if isinstance(apps, list):
+                        state.installed_apps = [str(a) for a in apps]
+                    await broadcast_hud_state(force=True)
+                elif mtype == "asr":
+                    text = str(data.get("text", ""))
+                    is_final = bool(data.get("is_final", False))
+                    state.current_utterance_text = text
+                    state.last_asr_is_final = is_final
+                    state.last_asr_change_ts = time.monotonic()
+                    cleaned = normalize_command(text)
+                    if state.running_task is not None and cleaned in STOP_COMMANDS:
+                        await commit_utterance("instant_stop")
+                    elif not is_final and text.strip():
+                        asyncio.create_task(maybe_speculative_prewarm(text))
+                elif mtype == "manual_instruction":
+                    text = str(data.get("text", "")).strip()
+                    if text:
+                        cleaned = normalize_command(text)
+                        if state.pending_confirmation is not None and state.confirmation_future is not None and not state.confirmation_future.done():
+                            if cleaned in CONFIRM_YES:
+                                state.confirmation_future.set_result(True)
+                                continue
+                            if cleaned in CONFIRM_NO or cleaned in STOP_COMMANDS:
+                                state.confirmation_future.set_result(False)
+                                continue
+                        await enqueue_task(text, source="hud")
+                elif mtype == "toggle_voiceprint":
+                    try:
+                        if state.voiceprint_enrolled:
+                            await delete_voiceprint()
+                        else:
+                            await post_voiceprint_arm()
+                    except Exception as exc:
+                        print(f"[orchestrator] toggle_voiceprint failed: {exc}", flush=True)
+                elif mtype == "emergency_stop":
+                    await trigger_stop(clear_queue=False, reason=str(data.get("reason", "hud_or_esc")))
+                elif mtype in ("observe_response", "execute_result"):
+                    req_id = str(data.get("request_id", ""))
+                    fut = state.pending_requests.get(req_id)
+                    if fut is not None and not fut.done():
+                        fut.set_result(data)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if state.host_ws is ws:
+            state.host_ws = None
+        for fut in list(state.pending_requests.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError("Host disconnected"))
+        state.pending_requests.clear()
+        print("[orchestrator] macOS SkydiveHost disconnected.", flush=True)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("SKYDIVE_ORCHESTRATOR_PORT", "18762"))
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")

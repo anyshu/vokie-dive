@@ -1,0 +1,379 @@
+import AppKit
+import AVFoundation
+import CoreGraphics
+import Foundation
+
+final class HostAppController: NSObject, NSApplicationDelegate {
+    private let wsURL: URL
+    private let speechEngine = SpeechEngine()
+    private var webSocketTask: URLSessionWebSocketTask?
+    private let urlSession = URLSession(configuration: .default)
+    private var isConnected = false
+    private var reconnectScheduled = false
+
+    init(wsURL: URL) {
+        self.wsURL = wsURL
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { @MainActor in
+            OverlayHUD.shared.show()
+            setupHUDCallbacks()
+            await refreshPermissionsAndStartSpeech()
+            connectWebSocket()
+        }
+    }
+
+    @MainActor
+    private func setupHUDCallbacks() {
+        OverlayHUD.shared.onEmergencyStop = { [weak self] in
+            self?.sendJSON(["type": "emergency_stop", "reason": "hud_or_esc"])
+            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 已发送中断")
+        }
+        OverlayHUD.shared.onPhysicalMouseTakeover = { [weak self] in
+            self?.sendJSON(["type": "emergency_stop", "reason": "human_mouse_takeover"])
+            OverlayHUD.shared.hideCursorPill()
+            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · ✋ 已手动接管鼠标")
+            OverlayHUD.shared.playFeedbackSound("stopped")
+        }
+        OverlayHUD.shared.onToggleMute = { [weak self] muted in
+            self?.speechEngine.setMuted(muted)
+            OverlayHUD.shared.updateVAD(speechProb: 0.0, inSpeech: false)
+            if muted {
+                OverlayHUD.shared.updateTranscript("")
+            }
+        }
+        OverlayHUD.shared.onToggleVoiceprint = { [weak self] in
+            self?.sendJSON(["type": "toggle_voiceprint"])
+        }
+        OverlayHUD.shared.onSubmitInstruction = { [weak self] text in
+            self?.sendJSON(["type": "manual_instruction", "text": text])
+        }
+    }
+
+    private func refreshPermissionsAndStartSpeech() async {
+        let micOK = await speechEngine.requestMicrophonePermission()
+        var screenOK = ScreenObserver.shared.hasScreenCapturePermission()
+        if !screenOK {
+            ScreenObserver.shared.requestScreenCapturePermission()
+            screenOK = ScreenObserver.shared.hasScreenCapturePermission()
+        }
+        var axOK = ActionExecutor.shared.hasAccessibilityPermission()
+        if !axOK {
+            ActionExecutor.shared.requestAccessibilityPermission()
+            axOK = ActionExecutor.shared.hasAccessibilityPermission()
+        }
+
+        let finalScreenOK = screenOK
+        let finalAxOK = axOK
+
+        await MainActor.run {
+            OverlayHUD.shared.updatePermissions(mic: micOK, screen: finalScreenOK, ax: finalAxOK)
+        }
+
+        if finalScreenOK {
+            Task {
+                await ScreenObserver.shared.startLiveStream()
+            }
+        }
+
+        speechEngine.onTranscript = { text, isFinal in
+            Task { @MainActor in
+                OverlayHUD.shared.updateTranscript(text)
+            }
+            self.sendJSON([
+                "type": "asr",
+                "text": text,
+                "is_final": isFinal
+            ])
+        }
+
+        speechEngine.onAudioPacket160ms = { [weak self] chunk in
+            self?.sendBinary(chunk)
+        }
+
+        speechEngine.onStatusChange = { msg in
+            Task { @MainActor in
+                OverlayHUD.shared.updateConnectionStatus("Skydive MVP · \(msg)")
+            }
+        }
+
+        if micOK {
+            do {
+                try await speechEngine.start()
+            } catch {
+                fputs("[SkydiveHost] SpeechEngine start failed: \(error)\n", stderr)
+                await MainActor.run {
+                    OverlayHUD.shared.updateTranscript("语音引擎启动失败: \(error.localizedDescription)")
+                }
+            }
+        } else {
+            await MainActor.run {
+                OverlayHUD.shared.updateTranscript("未授予麦克风权限（可在系统设置开启，或用下方输入框测试）")
+            }
+        }
+    }
+
+    private func connectWebSocket() {
+        reconnectScheduled = false
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        let task = urlSession.webSocketTask(with: wsURL)
+        self.webSocketTask = task
+        task.resume()
+        isConnected = true
+
+        Task { @MainActor in
+            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 已连接")
+        }
+        sendJSON([
+            "type": "hello",
+            "installed_apps": ScreenObserver.shared.installedApps
+        ])
+        receiveLoop(for: task)
+    }
+
+    private func scheduleReconnect() {
+        guard !reconnectScheduled else { return }
+        reconnectScheduled = true
+        isConnected = false
+        Task { @MainActor in
+            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 重连中...")
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.connectWebSocket()
+        }
+    }
+
+    private func receiveLoop(for task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .failure(let err):
+                fputs("[SkydiveHost] WS receive error: \(err.localizedDescription)\n", stderr)
+                self.scheduleReconnect()
+            case .success(let message):
+                switch message {
+                case .string(let text):
+                    self.handleIncomingText(text)
+                case .data(let data):
+                    if let text = String(data: data, encoding: .utf8) {
+                        self.handleIncomingText(text)
+                    }
+                @unknown default:
+                    break
+                }
+                self.receiveLoop(for: task)
+            }
+        }
+    }
+
+    private func handleIncomingText(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = json["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "commit_utterance":
+            speechEngine.commitUtterance()
+            Task { @MainActor in
+                OverlayHUD.shared.updateTranscript("")
+            }
+
+        case "hud_state":
+            let speechProb = json["speech_prob"] as? Double ?? 0.0
+            let inSpeech = json["in_speech"] as? Bool ?? false
+            let running = json["running_task"] as? String
+            let stepText = json["step_text"] as? String
+            let queuedCount = json["queued_count"] as? Int ?? 0
+            let queuedPreview = json["queued_preview"] as? [String] ?? []
+            let vpEnrolled = json["voiceprint_enrolled"] as? Bool ?? false
+            let vpArmed = json["voiceprint_armed"] as? Bool ?? false
+            let pendingConfirm = json["pending_confirmation"] as? String
+            let micOK = speechEngine.hasMicrophonePermission()
+            let screenOK = ScreenObserver.shared.hasScreenCapturePermission()
+            let axOK = ActionExecutor.shared.hasAccessibilityPermission()
+
+            Task { @MainActor in
+                OverlayHUD.shared.updatePermissions(mic: micOK, screen: screenOK, ax: axOK)
+                OverlayHUD.shared.updateVAD(speechProb: speechProb, inSpeech: inSpeech)
+                OverlayHUD.shared.updateVoiceprint(enrolled: vpEnrolled, armed: vpArmed)
+                OverlayHUD.shared.updateTasks(
+                    running: running,
+                    stepText: stepText,
+                    queuedCount: queuedCount,
+                    queuedPreview: queuedPreview,
+                    pendingConfirmation: pendingConfirm
+                )
+            }
+
+        case "feedback_sound":
+            let kind = json["kind"] as? String ?? "enqueued"
+            Task { @MainActor in
+                OverlayHUD.shared.playFeedbackSound(kind)
+            }
+
+        case "voice_say":
+            let sayText = json["text"] as? String ?? ""
+            Task { @MainActor in
+                OverlayHUD.shared.speakShort(sayText)
+            }
+
+        case "voice_stop":
+            Task { @MainActor in
+                OverlayHUD.shared.stopSpeakingImmediate()
+            }
+
+        case "preview_box":
+            let duration = json["duration"] as? Double ?? 0.5
+            let isWarn = (json["color"] as? String ?? "") == "red"
+            let capRect = ScreenObserver.shared.latestCaptureRect
+            if let elDict = json["element"] as? [String: Any],
+               let x = elDict["x"] as? Int,
+               let y = elDict["y"] as? Int {
+                let el = UIElement(
+                    id: elDict["id"] as? Int ?? 0,
+                    source: elDict["source"] as? String ?? "ax",
+                    role: elDict["role"] as? String ?? "button",
+                    text: elDict["text"] as? String ?? "",
+                    x: x,
+                    y: y,
+                    w: elDict["w"] as? Int ?? 40,
+                    h: elDict["h"] as? Int ?? 30
+                )
+                Task { @MainActor in
+                    OverlayHUD.shared.flashElementBox(el, captureRect: capRect, isWarning: isWarn, duration: duration)
+                }
+            }
+
+        case "observe_request":
+            let reqId = json["request_id"] as? String ?? ""
+            var roiTuple: (x: Double, y: Double)? = nil
+            if let roiArr = json["roi_focus"] as? [Any], roiArr.count >= 2,
+               let rx = (roiArr[0] as? NSNumber)?.doubleValue,
+               let ry = (roiArr[1] as? NSNumber)?.doubleValue {
+                roiTuple = (rx, ry)
+            }
+            let capturedRoi = roiTuple
+            Task {
+                do {
+                    let obs = try await ScreenObserver.shared.captureAndObserve(roiFocus: capturedRoi)
+                    let encoded = try JSONEncoder().encode(obs)
+                    var payload = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
+                    payload["type"] = "observe_response"
+                    payload["request_id"] = reqId
+                    self.sendJSON(payload)
+                } catch {
+                    self.sendJSON([
+                        "type": "observe_response",
+                        "request_id": reqId,
+                        "error": error.localizedDescription,
+                        "frontmost_app": NSWorkspace.shared.frontmostApplication?.localizedName ?? "Unknown",
+                        "window_title": "",
+                        "installed_apps": ScreenObserver.shared.installedApps,
+                        "ui_elements": [],
+                        "ocr_elements": []
+                    ])
+                }
+            }
+
+        case "execute_action":
+            let reqId = json["request_id"] as? String ?? ""
+            let actionObj = json["action"] as? [String: Any] ?? [:]
+            Task {
+                var res = await ActionExecutor.shared.execute(actionObj)
+                res["active_tiles"] = ScreenObserver.shared.latestActiveTiles
+                res["frontmost_app"] = await MainActor.run {
+                    NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+                }
+                self.sendJSON([
+                    "type": "execute_result",
+                    "request_id": reqId,
+                    "result": res
+                ])
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func sendJSON(_ dict: [String: Any]) {
+        guard isConnected, let task = webSocketTask,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: data, encoding: .utf8) else {
+            return
+        }
+        task.send(.string(str)) { _ in }
+    }
+
+    private func sendBinary(_ data: Data) {
+        guard isConnected, let task = webSocketTask else { return }
+        task.send(.data(data)) { _ in }
+    }
+}
+
+func runSelfTest() -> Never {
+    let sem = DispatchSemaphore(value: 0)
+    var exitCode: Int32 = 1
+
+    Task {
+        let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let screenOK = ScreenObserver.shared.hasScreenCapturePermission()
+        let axOK = ActionExecutor.shared.hasAccessibilityPermission()
+        let speechInfo = await SpeechEngine.checkAvailability()
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let somTest = ScreenObserver.shared.testSyntheticSoM()
+
+        let report: [String: Any] = [
+            "permissions": [
+                "microphone": micOK,
+                "screenCapture": screenOK,
+                "accessibility": axOK
+            ],
+            "speechTranscriberAvailable": speechInfo.available,
+            "speechLocale": speechInfo.localeID,
+            "speechAssetStatus": speechInfo.assetStatus,
+            "mainDisplayBounds": [
+                "width": Int(bounds.width),
+                "height": Int(bounds.height)
+            ],
+            "installedAppsSample": Array(ScreenObserver.shared.installedApps.prefix(15)),
+            "syntheticSoMPassed": somTest.passed,
+            "windowCoordMappingPassed": somTest.windowCoordPassed,
+            "somDebugImagePath": somTest.somImagePath,
+            "syntheticElements": somTest.elements.map {
+                ["id": $0.id, "source": $0.source, "role": $0.role, "text": $0.text, "x": $0.x, "y": $0.y]
+            }
+        ]
+
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),
+           let jsonStr = String(data: data, encoding: .utf8) {
+            print(jsonStr)
+        }
+        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed) ? 0 : 1
+        sem.signal()
+    }
+
+    sem.wait()
+    exit(exitCode)
+}
+
+let args = CommandLine.arguments
+if args.contains("--self-test") {
+    runSelfTest()
+}
+
+let wsEndpoint = ProcessInfo.processInfo.environment["SKYDIVE_ORCHESTRATOR_WS"] ?? "ws://127.0.0.1:18762/host"
+guard let url = URL(string: wsEndpoint) else {
+    fputs("Invalid WS URL: \(wsEndpoint)\n", stderr)
+    exit(1)
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let controller = HostAppController(wsURL: url)
+app.delegate = controller
+app.run()

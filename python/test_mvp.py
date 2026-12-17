@@ -1,0 +1,1340 @@
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from pathlib import Path
+
+import httpx
+import numpy as np
+import websockets
+from PIL import Image, ImageDraw
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+PY_DIR = ROOT_DIR / "python"
+HOST_BIN = ROOT_DIR / "macos-host" / ".build" / "release" / "SkydiveHost"
+
+sys.path.insert(0, str(PY_DIR))
+
+
+def test_1_swift_self_test() -> None:
+    print("\n=== Test 1: SkydiveHost --self-test (Speech + SoM + Window Coords) ===")
+    res = subprocess.run([str(HOST_BIN), "--self-test"], capture_output=True, text=True, check=True)
+    data = json.loads(res.stdout)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    assert data["speechTranscriberAvailable"] is True, "SpeechTranscriber not available"
+    assert data["syntheticSoMPassed"] is True, "Synthetic SoM test failed"
+    assert data["windowCoordMappingPassed"] is True, "Window coordinate mapping test failed"
+    assert Path(data["somDebugImagePath"]).exists(), "SoM debug image missing"
+    print("PASS: Test 1")
+
+
+async def _run_jev_streaming_test(wav_path: str) -> list[dict]:
+    async with websockets.connect("ws://127.0.0.1:18761/stream", max_size=4 * 1024 * 1024) as ws:
+        vad_probs: list[float] = []
+        turn_evals: list[dict] = []
+
+        async def receiver() -> None:
+            try:
+                async for raw in ws:
+                    evt = json.loads(raw)
+                    if evt.get("event") == "vad":
+                        vad_probs.append(float(evt["speech_prob"]))
+                    elif evt.get("event") == "turn_eval":
+                        turn_evals.append(evt)
+            except websockets.ConnectionClosed:
+                pass
+
+        recv_task = asyncio.create_task(receiver())
+
+        with wave.open(wav_path, "rb") as wf:
+            assert (wf.getnchannels(), wf.getframerate(), wf.getsampwidth()) == (1, 16000, 2)
+            while True:
+                chunk = wf.readframes(2560)  # 160 ms
+                if not chunk:
+                    break
+                if len(chunk) < 5120:
+                    chunk = chunk + b"\x00" * (5120 - len(chunk))
+                await ws.send(chunk)
+                await asyncio.sleep(0.015)
+
+        # Send 1.28s trailing silence (8 x 160ms)
+        silence = b"\x00" * 5120
+        for _ in range(8):
+            await ws.send(silence)
+            await asyncio.sleep(0.015)
+
+        await ws.send(json.dumps({"type": "finish"}))
+        await asyncio.sleep(1.0)
+        await ws.close()
+        await recv_task
+
+        print(f"Jev VAD steps: {len(vad_probs)}, max_prob={max(vad_probs):.4f}, min_prob={min(vad_probs):.4f}")
+        print(f"Jev turn_evals: {turn_evals}")
+        assert len(vad_probs) >= 8, "Too few VAD steps"
+        assert max(vad_probs) > 0.50, f"Expected speech detection > 0.50, got {max(vad_probs)}"
+        assert min(vad_probs) < 0.45, f"Expected silence < 0.45, got {min(vad_probs)}"
+        assert any(t.get("turn_complete") is True for t in turn_evals), "Expected turn_complete=True"
+        return turn_evals
+
+
+def test_2_jev_worker() -> None:
+    print("\n=== Test 2: jev_worker.py 160ms Streaming VAD, Turn Completion & Speaker Verification ===")
+    aiff_path = "/tmp/jev_test_speech.aiff"
+    wav_path = "/tmp/jev_test_speech.wav"
+    ref_aiff = "/tmp/jev_ref_owner.aiff"
+    ref_wav = "/tmp/jev_ref_owner.wav"
+    other_aiff = "/tmp/jev_other_spk.aiff"
+    other_wav = "/tmp/jev_other_spk.wav"
+
+    for voice, txt, ap, wp in [
+        ("Tingting", "打开网易云音乐播放刘德华的歌", aiff_path, wav_path),
+        ("Tingting", "你好我是电脑的主人请只听我的语音指令", ref_aiff, ref_wav),
+        ("Daniel", "Could you please open the browser and check the weather", other_aiff, other_wav),
+    ]:
+        subprocess.run(["/usr/bin/say", "-v", voice, "-o", ap, txt], check=True)
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", ap, "-ac", "1", "-ar", "16000", wp], check=True)
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "jev_worker.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18761/health", timeout=2.0)
+                if r.status_code == 200 and r.json().get("status") == "ok":
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("jev_worker failed to become healthy")
+
+        # 2A: Base streaming VAD + turn completion
+        httpx.delete("http://127.0.0.1:18761/voiceprint", timeout=5.0)
+        asyncio.run(_run_jev_streaming_test(wav_path))
+
+        # 2B: Owner voiceprint verification
+        r_en = httpx.post("http://127.0.0.1:18761/voiceprint/enroll_wav", json={"audio_path": ref_wav}, timeout=10.0)
+        assert r_en.status_code == 200 and r_en.json()["enrolled"] is True
+
+        owner_evals = [e for e in asyncio.run(_run_jev_streaming_test(wav_path)) if e.get("turn_complete")]
+        other_evals = [e for e in asyncio.run(_run_jev_streaming_test(other_wav)) if e.get("turn_complete")]
+        print("Owner speaker check:", owner_evals[-1])
+        print("Other speaker check:", other_evals[-1])
+        assert owner_evals[-1]["speaker_verified"] is True and owner_evals[-1]["speaker_prob"] > 0.85
+        assert other_evals[-1]["speaker_verified"] is False and other_evals[-1]["speaker_prob"] < 0.35
+
+        r_del = httpx.delete("http://127.0.0.1:18761/voiceprint", timeout=5.0)
+        assert r_del.status_code == 200 and r_del.json()["enrolled"] is False
+        print("PASS: Test 2")
+    finally:
+        httpx.delete("http://127.0.0.1:18761/voiceprint", timeout=2.0) if False else None
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        for p in (aiff_path, wav_path, ref_aiff, ref_wav, other_aiff, other_wav):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def test_3_vlm_brain() -> None:
+    print("\n=== Test 3: vlm_brain.py (SoM + Remote RTX 5090 vLLM Mock + Local MLX) ===")
+    from orchestrator import is_actionable_voice_command
+    from vlm_brain import VLMBrain
+
+    # Voice command filter checks
+    bad1 = is_actionable_voice_command("哈喽哈喽打开", ["Antigravity", "Google Chrome"])
+    bad2 = is_actionable_voice_command("于涛是不是白天在家宅晚上对啊", ["Antigravity", "Google Chrome"])
+    good1 = is_actionable_voice_command("打开 Antigravity 并输入你好世界", ["Antigravity", "Google Chrome"])
+    good2 = is_actionable_voice_command("打开网页查找今天天气", ["Antigravity", "Google Chrome"])
+    good3 = is_actionable_voice_command("打开网易播放刘德华的歌曲", ["Antigravity", "Google Chrome"])
+    assert not bad1[0] and not bad2[0], "Expected chatter/incomplete utterances rejected"
+    assert good1[0] and good2[0] and good3[0], "Expected valid commands accepted"
+
+    img_path = "/tmp/skydive_som_self_test.jpg"
+    if not Path(img_path).exists():
+        img = Image.new("RGB", (768, 432), color=(245, 246, 250))
+        img.save(img_path, quality=75)
+
+    # 3A: Test external vLLM backend (auto /v1/models discovery + SoM ui_elements payload)
+    captured_requests: list[dict] = []
+
+    class MockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.endswith("/models"):
+                body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            captured_requests.append(json.loads(raw))
+            resp = {
+                "id": "chatcmpl-mock",
+                "choices": [
+                    {"message": {"role": "assistant", "content": '{"action":"type_text","id":12,"text":"你好世界","submit":true}'}}
+                ],
+            }
+            body = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockVLLMHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    old_env = {k: os.environ.get(k) for k in ("SKYDIVE_VLM_BACKEND", "SKYDIVE_VLM_URL", "SKYDIVE_VLM_MODEL")}
+    try:
+        os.environ["SKYDIVE_VLM_BACKEND"] = "vllm"
+        os.environ["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{port}/v1"
+        os.environ["SKYDIVE_VLM_MODEL"] = "auto"
+
+        remote_brain = VLMBrain()
+        assert remote_brain.is_remote is True
+        remote_brain.ensure_loaded()  # should be no-op
+
+        front_screen = {
+            "frontmost_app": "Antigravity",
+            "window_title": "Antigravity",
+            "capture_mode": "window",
+            "installed_apps": ["Antigravity", "Google Chrome", "Safari"],
+            "ui_elements": [
+                {"id": 12, "source": "ax", "role": "input", "text": "Ask anything...", "x": 380, "y": 810, "w": 300, "h": 60},
+            ],
+        }
+        session_ctx = {
+            "recent_tasks": [
+                {"instruction": "查一下今天上海天气", "frontmost_app": "Google Chrome", "summary": "上海晴 22度"}
+            ],
+            "scratchpad": "上海晴 22度",
+        }
+        act_remote = remote_brain.decide_next_action(
+            "把刚才查到的天气写进 Antigravity",
+            2,
+            [{"step": 1, "action": {"action": "open_app", "name": "Antigravity"}, "result": {"ok": True}}],
+            img_path,
+            front_screen,
+            session_context=session_ctx,
+        )
+        print("Remote vLLM mock result:", json.dumps(act_remote, ensure_ascii=False))
+        assert act_remote == {"action": "type_text", "id": 12, "text": "你好世界", "submit": True}
+        assert len(captured_requests) == 1
+        assert captured_requests[0]["model"] == "holo4-27b", "Expected auto-discovered holo4-27b"
+        user_parts = captured_requests[0]["messages"][1]["content"]
+        assert any(p.get("type") == "image_url" for p in user_parts), "Expected base64 image_url in vLLM request"
+        assert "[12] (input/ax)" in user_parts[0]["text"], "Expected SoM ui_elements in prompt"
+        assert "上海晴 22度" in user_parts[0]["text"], "Expected Scratchpad / Session Memory in prompt"
+    finally:
+        server.shutdown()
+        server.server_close()
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # 3B: Test local MLX fallback & fast router
+    brain = VLMBrain()
+    brain.ensure_loaded()
+    screen_info = {
+        "frontmost_app": "Finder",
+        "window_title": "Desktop",
+        "capture_mode": "display",
+        "installed_apps": ["Antigravity", "Google Chrome", "Safari", "Calculator"],
+        "ui_elements": [
+            {"id": 1, "source": "ocr", "role": "text", "text": "Finder", "x": 40, "y": 25, "w": 40, "h": 18},
+        ],
+    }
+
+    t0 = time.monotonic()
+    act1 = brain.decide_next_action("打开 Antigravity 并输入你好世界", 1, [], img_path, screen_info)
+    dt1 = time.monotonic() - t0
+    print(f"Fast-routed Action 1 ({dt1:.4f}s):", json.dumps(act1, ensure_ascii=False))
+    assert dt1 < 0.05 and act1.get("action") == "open_app"
+
+    t1 = time.monotonic()
+    act2 = brain.decide_next_action("打开网易播放刘德华的歌曲", 1, [], img_path, screen_info)
+    dt2 = time.monotonic() - t1
+    print(f"Fast-routed Action 2 ({dt2:.4f}s):", json.dumps(act2, ensure_ascii=False))
+    assert dt2 < 0.05 and act2.get("action") == "open_url" and "music.163.com" in act2.get("url", "")
+
+    t2 = time.monotonic()
+    act_vlm = brain.decide_next_action(
+        "打开 Antigravity 并输入你好世界",
+        2,
+        [{"step": 1, "action": {"action": "open_app", "name": "Antigravity"}, "result": {"ok": True}}],
+        img_path,
+        front_screen,
+    )
+    dt_vlm = time.monotonic() - t2
+    print(f"Local MLX fallback step ({dt_vlm:.2f}s):", json.dumps(act_vlm, ensure_ascii=False))
+    assert "action" in act_vlm
+    assert dt_vlm < 6.0, f"Expected MLX VLM step <6.0s, got {dt_vlm:.2f}s"
+    print("PASS: Test 3")
+
+
+async def _run_orchestrator_queue_and_stop_test() -> None:
+    dummy_img = "/tmp/skydive_orch_test.jpg"
+    Image.new("RGB", (640, 360), color=(240, 240, 240)).save(dummy_img)
+
+    stop_trigger = asyncio.Event()
+
+    async def mock_host() -> None:
+        async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+            await ws.send(json.dumps({"type": "hello", "installed_apps": ["Antigravity", "Google Chrome", "Safari"]}))
+
+            async def reader() -> None:
+                while True:
+                    raw = await ws.recv()
+                    msg = json.loads(raw)
+                    mtype = msg.get("type")
+                    if mtype == "observe_request":
+                        await asyncio.sleep(0.25)
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "observe_response",
+                                    "request_id": msg["request_id"],
+                                    "screenshot_path": dummy_img,
+                                    "raw_screenshot_path": dummy_img,
+                                    "frontmost_app": "Finder",
+                                    "window_title": "Desktop",
+                                    "installed_apps": ["Antigravity", "Google Chrome", "Safari"],
+                                    "ui_elements": [
+                                        {"id": 5, "source": "ax", "role": "button", "text": "确认删除", "x": 500, "y": 500, "w": 80, "h": 30},
+                                    ],
+                                    "ocr_elements": [],
+                                }
+                            )
+                        )
+                    elif mtype == "execute_action":
+                        await asyncio.sleep(0.25)
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "execute_result",
+                                    "request_id": msg["request_id"],
+                                    "result": {"ok": True, "settled": True},
+                                }
+                            )
+                        )
+
+            async def stopper() -> None:
+                await stop_trigger.wait()
+                await ws.send(json.dumps({"type": "asr", "text": "停下", "is_final": True}))
+
+            await asyncio.gather(reader(), stopper())
+
+    host_task = asyncio.create_task(mock_host())
+    try:
+        await asyncio.sleep(0.4)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r1 = await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "打开 Antigravity 并输入你好世界"})
+            r2 = await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "打开网页查找今天天气"})
+            assert r1.status_code == 200 and r2.status_code == 200
+
+            await asyncio.sleep(0.15)
+            st = (await client.get("http://127.0.0.1:18762/status")).json()
+            print("Status while running Task #1:", json.dumps({
+                "running": st["running_task"]["instruction"] if st["running_task"] else None,
+                "queued": [q["instruction"] for q in st["queued_tasks"]],
+            }, ensure_ascii=False))
+            assert st["running_task"] is not None, "Expected Task #1 running"
+            assert len(st["queued_tasks"]) >= 1, "Expected Task #2 queued concurrently"
+
+            # Trigger stop via the connected host's voice ASR ("停下")
+            stop_trigger.set()
+            await asyncio.sleep(0.8)
+
+            st_after = (await client.get("http://127.0.0.1:18762/status")).json()
+            hist = st_after["completed_history"]
+            print("Completed history after stop:", json.dumps(hist, ensure_ascii=False))
+            assert any(h["status"] == "cancelled" for h in hist), "Expected Task #1 to be cancelled by voice stop"
+            await client.post("http://127.0.0.1:18762/stop", json={"clear_queue": True})
+            await asyncio.sleep(0.5)
+
+            # Test 4B: Safety Confirmation Gate on high-risk element ("确认删除")
+            await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "清理测试项"})
+            pending = None
+            for _ in range(30):
+                st_conf = (await client.get("http://127.0.0.1:18762/status")).json()
+                if st_conf.get("pending_confirmation"):
+                    pending = st_conf["pending_confirmation"]
+                    break
+                await asyncio.sleep(0.15)
+            print("Pending confirmation:", pending)
+            assert pending is not None and "确认删除" in pending["description"], "Expected safety gate prompt"
+
+            # Reject via /confirm {"approve": false}
+            rc = await client.post("http://127.0.0.1:18762/confirm", json={"approve": False})
+            assert rc.status_code == 200 and rc.json()["approved"] is False
+            await asyncio.sleep(0.4)
+            st_final = (await client.get("http://127.0.0.1:18762/status")).json()
+            assert any(
+                h["instruction"] == "清理测试项" and h["status"] == "cancelled"
+                for h in st_final["completed_history"]
+            ), "Expected rejected high-risk task to be cancelled"
+    finally:
+        host_task.cancel()
+        try:
+            await host_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            os.unlink(dummy_img)
+        except OSError:
+            pass
+
+
+def test_4_orchestrator_queue_and_stop() -> None:
+    print("\n=== Test 4: orchestrator.py Frame Diff, Continuous Multi-Task Queue & Voice Stop ===")
+    from orchestrator import compute_frame_diff
+
+    img_a = "/tmp/skydive_diff_a.jpg"
+    img_b = "/tmp/skydive_diff_b.jpg"
+    Image.new("RGB", (320, 180), color=(240, 240, 240)).save(img_a)
+    im_b = Image.new("RGB", (320, 180), color=(30, 80, 200))
+    im_b.save(img_b)
+    try:
+        d0, arr0 = compute_frame_diff(None, img_a)
+        d_same, arr1 = compute_frame_diff(arr0, img_a)
+        d_changed, _ = compute_frame_diff(arr1, img_b)
+        print(f"Frame diff checks: same={d_same:.5f}, changed={d_changed:.5f}")
+        assert d0 is None and d_same is not None and d_same < 0.008
+        assert d_changed is not None and d_changed > 0.05
+    finally:
+        for p in (img_a, img_b):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    # Start local mock vLLM so Test 4 deterministically tests safety gate + queue without waiting on MLX
+    class MockOrchVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            user_txt = payload["messages"][1]["content"][0]["text"]
+            if "清理测试项" in user_txt:
+                content = '{"action":"click_id","id":5}'
+            else:
+                content = '{"action":"wait","seconds":1.0}'
+            resp = {"id": "mock", "choices": [{"message": {"role": "assistant", "content": content}}]}
+            body = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockOrchVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("orchestrator failed to start")
+
+        asyncio.run(_run_orchestrator_queue_and_stop_test())
+        print("PASS: Test 4")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+
+def test_5_turbo_engine_100x() -> None:
+    print("\n=== Test 5: 100x Turbo Engine (AX Fast Ground, Micro-Batch Skill Replay & Speculative Prewarm) ===")
+    from turbo_engine import parse_compound_lookup_and_write
+    from vlm_brain import VLMBrain
+
+    # 5A: Zero-VLM AX Fast Grounding (< 5ms) + compound lookup parser
+    brain = VLMBrain()
+    t0 = time.monotonic()
+    actions, tag = brain.decide_next_actions(
+        "点击播放",
+        1,
+        [],
+        None,
+        {
+            "frontmost_app": "Google Chrome",
+            "installed_apps": ["Antigravity", "Google Chrome"],
+            "ui_elements": [
+                {"id": 6, "source": "ocr", "role": "text", "text": "刘德华", "x": 200, "y": 300, "w": 80, "h": 24},
+                {"id": 7, "source": "ax", "role": "button", "text": "播放", "x": 350, "y": 300, "w": 44, "h": 26},
+            ],
+        },
+    )
+    dt_ax = (time.monotonic() - t0) * 1000.0
+    print(f"5A Zero-VLM AX ground ({dt_ax:.2f}ms, tag={tag}):", actions)
+    assert tag == "ax_fast_ground" and dt_ax < 20.0
+    assert actions[0]["action"] == "click_id" and actions[0]["id"] == 7
+
+    parsed_compound = parse_compound_lookup_and_write(
+        "查一下今天上海天气然后写进 Antigravity",
+        ["Antigravity", "Google Chrome"],
+    )
+    assert parsed_compound == ("今天上海天气", "Antigravity"), f"Unexpected compound parse: {parsed_compound}"
+
+    # 5B & 5C: Micro-batch learning -> 100x skill cache replay + speculative prewarm
+    skill_path = Path("/tmp/skydive_test_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+
+    dummy_img = "/tmp/skydive_turbo_test.jpg"
+    Image.new("RGB", (640, 360), color=(240, 240, 240)).save(dummy_img)
+
+    class SlowMockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            time.sleep(1.0)  # Simulate 1.0s remote VLM GPU call
+            content = json.dumps(
+                {
+                    "actions": [
+                        {"action": "type_text", "id": 12, "text": "第一次慢学习", "submit": True},
+                        {"action": "done", "summary": "已通过微批次输入"},
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            resp = {"id": "mock", "choices": [{"message": {"role": "assistant", "content": content}}]}
+            body = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowMockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"  # Force Run #1 to learn via VLM micro-batch, then Run #2 replays from SkillCache
+    env["SKYDIVE_SKILL_CACHE"] = "1"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    async def _run_turbo() -> None:
+        observed_prewarm_open = False
+        typed_texts: list[str] = []
+
+        async def mock_host() -> None:
+            nonlocal observed_prewarm_open
+            async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                await ws.send(json.dumps({"type": "hello", "installed_apps": ["Antigravity", "Google Chrome"]}))
+                # Store WS on outer scope via attribute
+                mock_host.ws = ws  # type: ignore[attr-defined]
+                while True:
+                    raw = await ws.recv()
+                    msg = json.loads(raw)
+                    mtype = msg.get("type")
+                    if mtype == "observe_request":
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "observe_response",
+                                    "request_id": msg["request_id"],
+                                    "screenshot_path": dummy_img,
+                                    "raw_screenshot_path": dummy_img,
+                                    "frontmost_app": "Antigravity",
+                                    "window_title": "Antigravity",
+                                    "installed_apps": ["Antigravity", "Google Chrome"],
+                                    "ui_elements": [
+                                        {"id": 12, "source": "ax", "role": "input", "text": "Ask anything", "x": 400, "y": 820, "w": 300, "h": 50},
+                                    ],
+                                    "ocr_elements": [],
+                                }
+                            )
+                        )
+                    elif mtype == "execute_action":
+                        act = msg.get("action") or {}
+                        if act.get("action") == "open_app" and act.get("name") == "Antigravity":
+                            observed_prewarm_open = True
+                        if act.get("action") == "type_text":
+                            typed_texts.append(str(act.get("text", "")))
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "execute_result",
+                                    "request_id": msg["request_id"],
+                                    "result": {"ok": True, "settled": True},
+                                }
+                            )
+                        )
+
+        mock_host.ws = None  # type: ignore[attr-defined]
+        host_task = asyncio.create_task(mock_host())
+        try:
+            for _ in range(30):
+                if mock_host.ws is not None:  # type: ignore[attr-defined]
+                    break
+                await asyncio.sleep(0.05)
+
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                # 5B Run #1: Slow VLM micro-batch (learns skill)
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "在 Antigravity 输入第一次慢学习"})
+                for _ in range(40):
+                    st = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st["completed_history"]) >= 1:
+                        break
+                    await asyncio.sleep(0.1)
+                t1 = st["completed_history"][0]
+                print(f"5B Run #1 (VLM learn): elapsed={t1['elapsed_ms']}ms, vlm_calls={t1['vlm_calls']}, skills={st['skill_cache_count']}")
+                assert t1["vlm_calls"] == 1 and t1["elapsed_ms"] >= 950
+                assert st["skill_cache_count"] >= 1
+
+                # 5B Run #2: Instant SkillCache replay (0 VLM calls)
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "在 Antigravity 输入第二次极速回放"})
+                for _ in range(30):
+                    st2 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st2["completed_history"]) >= 2:
+                        break
+                    await asyncio.sleep(0.05)
+                t2 = st2["completed_history"][1]
+                print(f"5B Run #2 (SkillCache replay): elapsed={t2['elapsed_ms']}ms, vlm_calls={t2['vlm_calls']}, tags={t2['accel_tags']}")
+                assert t2["vlm_calls"] == 0 and "skill_cache" in t2["accel_tags"]
+                assert t2["elapsed_ms"] < 200, f"Expected replay <200ms, got {t2['elapsed_ms']}ms"
+                assert "第二次极速回放" in typed_texts
+
+                # 5C: Speculative pre-execution while user is still speaking (volatile ASR)
+                await mock_host.ws.send(json.dumps({"type": "asr", "text": "打开 Antigravity 并输入", "is_final": False}))  # type: ignore[attr-defined]
+                prefetched = None
+                for _ in range(20):
+                    st3 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if st3.get("prefetched_app"):
+                        prefetched = st3["prefetched_app"]
+                        break
+                    await asyncio.sleep(0.05)
+                print(f"5C Speculative prewarm: open_app_sent={observed_prewarm_open}, prefetched_app={prefetched}")
+                assert observed_prewarm_open is True and prefetched == "Antigravity"
+        finally:
+            host_task.cancel()
+            try:
+                await host_task
+            except asyncio.CancelledError:
+                pass
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 5")
+
+        asyncio.run(_run_turbo())
+        print("PASS: Test 5")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def test_6_continuous_streaming_and_hardening() -> None:
+    print("\n=== Test 6: Continuous SSE Action Streaming, Instant Cancel (<400ms) & Live Steering ===")
+    skill_path = Path("/tmp/skydive_test6_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+
+    dummy_img = "/tmp/skydive_stream_test.jpg"
+    Image.new("RGB", (640, 360), color=(235, 235, 235)).save(dummy_img)
+
+    sse_mode = {"mode": "stream", "hover_time": None, "stream_end_time": None}
+    typed_texts: list[str] = []
+    executed_actions: list[dict[str, Any]] = []
+
+    class StreamMockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_sse_delta(self, text_piece: str) -> None:
+            chunk = {"choices": [{"delta": {"content": text_piece}}]}
+            line = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            user_txt = payload["messages"][1]["content"][0]["text"]
+            mode = sse_mode["mode"]
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            if mode == "hang_cancel":
+                # Simulate an 8s hanging stream to test instant async HTTP cancellation
+                self._send_sse_delta('{"actions": [')
+                for _ in range(40):
+                    try:
+                        time.sleep(0.2)
+                        self._send_sse_delta(" ")
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                return
+
+            if "实时变轨成功" in user_txt:
+                self._send_sse_delta('{"actions": [{"action": "type_text", "id": 12, "text": "实时变轨成功", "submit": true}, {"action": "done", "summary": "实时纠偏完成"}]}')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if "旧内容" in user_txt:
+                # Slow enough for user to steer mid-flight during hover/wait
+                self._send_sse_delta('{"actions": [{"action": "hover", "id": 12, "duration_ms": 600}, ')
+                time.sleep(1.5)
+                try:
+                    self._send_sse_delta('{"action": "type_text", "id": 12, "text": "旧内容"}, {"action": "done", "summary": "done"}]}')
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+
+            # Mode 6A: True pipelined streaming (emit action 1, pause 500ms, emit actions 2 & 3)
+            self._send_sse_delta('{"actions": [{"action": "hover", "id": 12}, ')
+            time.sleep(0.55)
+            self._send_sse_delta('{"action": "type_text", "id": 12, "text": "流式边吐边做", "submit": true}, ')
+            self._send_sse_delta('{"action": "done", "summary": "流式完成"}]}')
+            sse_mode["stream_end_time"] = time.monotonic()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), StreamMockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "0"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    async def _run_test6() -> None:
+        host_ws_ref: dict[str, Any] = {"ws": None}
+
+        async def mock_host() -> None:
+            async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                host_ws_ref["ws"] = ws
+                await ws.send(json.dumps({"type": "hello", "installed_apps": ["Antigravity", "Google Chrome"]}))
+                while True:
+                    raw = await ws.recv()
+                    msg = json.loads(raw)
+                    mtype = msg.get("type")
+                    if mtype == "observe_request":
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "observe_response",
+                                    "request_id": msg["request_id"],
+                                    "screenshot_path": dummy_img,
+                                    "raw_screenshot_path": dummy_img,
+                                    "screenshot_b64": "",
+                                    "stream_active": True,
+                                    "frame_age_ms": 12,
+                                    "frontmost_app": "Antigravity",
+                                    "window_title": "Antigravity",
+                                    "installed_apps": ["Antigravity", "Google Chrome"],
+                                    "ui_elements": [
+                                        {"id": 12, "source": "ax", "role": "input", "text": "Ask anything", "x": 400, "y": 820, "w": 300, "h": 50},
+                                    ],
+                                    "ocr_elements": [],
+                                }
+                            )
+                        )
+                    elif mtype == "execute_action":
+                        act = msg.get("action") or {}
+                        executed_actions.append(act)
+                        if act.get("action") == "hover" and sse_mode["hover_time"] is None:
+                            sse_mode["hover_time"] = time.monotonic()
+                        if act.get("action") == "type_text":
+                            typed_texts.append(str(act.get("text", "")))
+                        await asyncio.sleep(0.03)
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "execute_result",
+                                    "request_id": msg["request_id"],
+                                    "result": {"ok": True, "settled": True},
+                                }
+                            )
+                        )
+
+        host_task = asyncio.create_task(mock_host())
+        try:
+            for _ in range(40):
+                if host_ws_ref["ws"] is not None:
+                    break
+                await asyncio.sleep(0.05)
+
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                # 6A: Pipelined SSE streaming (action 1 executes BEFORE stream completes)
+                sse_mode["mode"] = "stream"
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "在 Antigravity 演示流式边吐边做"})
+                for _ in range(40):
+                    st = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st["completed_history"]) >= 1:
+                        break
+                    await asyncio.sleep(0.08)
+                t_stream = st["completed_history"][0]
+                assert t_stream["status"] == "completed", f"6A failed: {t_stream}"
+                assert "vlm_stream" in t_stream["accel_tags"], f"Expected vlm_stream tag, got {t_stream['accel_tags']}"
+                assert "流式边吐边做" in typed_texts
+                hover_t = sse_mode["hover_time"]
+                end_t = sse_mode["stream_end_time"]
+                assert hover_t is not None and end_t is not None
+                lead_ms = (end_t - hover_t) * 1000.0
+                print(f"6A SSE pipelined lead time: hover executed {lead_ms:.1f}ms BEFORE SSE stream ended!")
+                assert lead_ms >= 200.0, f"Expected hover to execute >=200ms before stream end, got {lead_ms:.1f}ms"
+
+                # 6B: Instant Async HTTP Cancellation (<400ms even while server hangs 8s)
+                sse_mode["mode"] = "hang_cancel"
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "测试挂起瞬间打断"})
+                await asyncio.sleep(0.20)
+                t_stop0 = time.monotonic()
+                await client.post("http://127.0.0.1:18762/stop", json={"clear_queue": False})
+                cancelled_ok = False
+                for _ in range(25):
+                    st_c = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st_c["completed_history"]) >= 2 and st_c["completed_history"][1]["status"] == "cancelled":
+                        cancelled_ok = True
+                        break
+                    await asyncio.sleep(0.02)
+                cancel_ms = (time.monotonic() - t_stop0) * 1000.0
+                print(f"6B Async HTTP stream cancelled in {cancel_ms:.1f}ms")
+                assert cancelled_ok and cancel_ms < 450.0, f"Cancel too slow or missing: {cancel_ms:.1f}ms"
+
+                # 6C: Mid-Flight Voice Steering (live_steer without queuing a second task)
+                sse_mode["mode"] = "steer"
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "在 Antigravity 输入旧内容"})
+                await asyncio.sleep(0.25)
+                ws = host_ws_ref["ws"]
+                await ws.send(json.dumps({"type": "asr", "text": "不对，改成输入实时变轨成功", "is_final": True}))
+                # Wait for asr_final_timeout (1.2s) to commit utterance while task is still in-flight
+                steered_done = False
+                for _ in range(45):
+                    st_s = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st_s["completed_history"]) >= 3:
+                        steered_done = True
+                        break
+                    await asyncio.sleep(0.1)
+                assert steered_done, "Steered task did not finish"
+                t_steer = st_s["completed_history"][2]
+                print(f"6C Mid-flight steer result: status={t_steer['status']}, tags={t_steer['accel_tags']}, queued={len(st_s['queued_tasks'])}")
+                assert "live_steer" in t_steer["accel_tags"], f"Expected live_steer tag, got {t_steer['accel_tags']}"
+                assert len(st_s["queued_tasks"]) == 0, "Steer should modify running task instead of queuing a second task"
+                assert "实时变轨成功" in typed_texts and "旧内容" not in typed_texts
+        finally:
+            host_task.cancel()
+            try:
+                await host_task
+            except asyncio.CancelledError:
+                pass
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 6")
+
+        asyncio.run(_run_test6())
+        print("PASS: Test 6")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def test_7_skydive_parity_and_self_healing() -> None:
+    print("\n=== Test 7: Multi-Turn Prefix KV Cache, Visual Guard, Skill Self-Healing, Annotate & Mouse Takeover ===")
+    from turbo_engine import SkillCache
+    from vlm_brain import VLMBrain
+
+    # 7A: Multi-Turn Prefix KV Cache & 2-Image Limit
+    dummy_img = "/tmp/skydive_test7.jpg"
+    Image.new("RGB", (640, 360), color=(220, 230, 240)).save(dummy_img)
+
+    captured_payloads: list[dict[str, Any]] = []
+
+    class MultiTurnMockVLLM(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            captured_payloads.append(payload)
+            idx = len(captured_payloads)
+            if idx < 3:
+                content = json.dumps({"action": "click_id", "id": idx})
+            else:
+                content = json.dumps({"action": "done", "summary": "3步完成"})
+            resp = {"id": f"m-{idx}", "choices": [{"message": {"role": "assistant", "content": content}}]}
+            body = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv_a = ThreadingHTTPServer(("127.0.0.1", 0), MultiTurnMockVLLM)
+    port_a = srv_a.server_address[1]
+    threading.Thread(target=srv_a.serve_forever, daemon=True).start()
+
+    old_env = {k: os.environ.get(k) for k in ("SKYDIVE_VLM_BACKEND", "SKYDIVE_VLM_URL", "SKYDIVE_VLM_MODEL", "SKYDIVE_FAST_GROUND")}
+    try:
+        os.environ["SKYDIVE_VLM_BACKEND"] = "vllm"
+        os.environ["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{port_a}/v1"
+        os.environ["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+        os.environ["SKYDIVE_FAST_GROUND"] = "0"
+
+        brain = VLMBrain()
+        vlm_turns: list[dict[str, Any]] = []
+        screen_7a = {
+            "frontmost_app": "Google Chrome",
+            "window_title": "Music",
+            "capture_mode": "window",
+            "installed_apps": ["Antigravity", "Google Chrome"],
+            "ui_elements": [{"id": 1, "source": "ax", "role": "button", "text": "Play", "x": 100, "y": 200}],
+        }
+        hist_7a: list[dict[str, Any]] = []
+        for step in (1, 2, 3):
+            acts, _ = brain.decide_next_actions(
+                "在网页上依次点击播放按钮",
+                step,
+                hist_7a,
+                dummy_img,
+                screen_7a,
+                session_context={"vlm_turns": vlm_turns},
+                skill_cache=None,
+            )
+            hist_7a.append({"step": step, "action": acts[0], "result": {"ok": True}})
+
+        assert len(captured_payloads) == 3
+        m1, m2, m3 = [p["messages"] for p in captured_payloads]
+        assert m2[0] == m1[0] and m2[1] == m1[1], "Expected byte-identical prefix in Call #2 for vLLM prefix cache"
+        assert len(m2) == 4 and len(m3) == 6
+        img_count_m3 = sum(
+            1
+            for msg in m3
+            if isinstance(msg.get("content"), list)
+            for part in msg["content"]
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        )
+        assert img_count_m3 == 2, f"Expected <=2 images in Call #3, got {img_count_m3}"
+        print(f"7A Multi-turn KV prefix match=True, Call#3 messages={len(m3)}, images={img_count_m3}")
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # 7B, 7C, 7D: Visual Guard + Poisoned SkillCache Self-Healing + Annotate + Mouse Takeover
+    skill_path = Path("/tmp/skydive_test7_skills.json")
+    sc = SkillCache(cache_path=skill_path)
+    sc.skills["app_type:antigravity"] = {
+        "app": "Antigravity",
+        "role": "input",
+        "text_hint": "已失效的输入框",
+        "approx_x": 111,
+        "approx_y": 222,
+        "action_type": "type_text",
+        "submit": True,
+        "hits": 1,
+        "updated_at": time.time(),
+    }
+    sc._save()
+
+    executed_log: list[dict[str, Any]] = []
+    voice_events: list[str] = []
+
+    class ParityMockVLLM(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_sse(self, txt: str) -> None:
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': txt}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload["messages"]
+            last_text = msgs[-1]["content"][0]["text"]
+            full_text = "\n".join(
+                p["text"]
+                for m in msgs
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            if "User Task: 弹窗突变" in full_text:
+                if "Current Step: 1" in last_text:
+                    # Emit click #3 -> stale click #99; modal popup after #3 should guard and abort #99!
+                    self._send_sse('{"actions": [{"action": "click_id", "id": 3}, {"action": "click_id", "id": 99}, {"action": "done", "summary": "done"}]}')
+                else:
+                    self._send_sse('{"actions": [{"action": "done", "summary": "弹窗突变后重新观察完成"}]}')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if "User Task: 导出按钮在哪" in full_text:
+                self._send_sse('{"actions": [{"action": "annotate", "id": 12, "label": "点这里导出"}, {"action": "done", "summary": "已标出导出按钮"}]}')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if "User Task: 慢慢接管测试" in full_text:
+                self._send_sse('{"actions": [')
+                for _ in range(30):
+                    try:
+                        time.sleep(0.2)
+                        self._send_sse(" ")
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                return
+
+            # Fallback for 7C evicted SkillCache -> succeeds with id 12
+            self._send_sse('{"actions": [{"action": "type_text", "id": 12, "text": "自愈输入成功", "submit": true}, {"action": "done", "summary": "自愈完成"}]}')
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv_b = ThreadingHTTPServer(("127.0.0.1", 0), ParityMockVLLM)
+    port_b = srv_b.server_address[1]
+    threading.Thread(target=srv_b.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{port_b}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "1"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    async def _run_test7() -> None:
+        host_ws_ref: dict[str, Any] = {"ws": None}
+        step_mode = {"fail_888": True}
+
+        async def mock_host() -> None:
+            async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                host_ws_ref["ws"] = ws
+                await ws.send(json.dumps({"type": "hello", "installed_apps": ["Antigravity", "Google Chrome"]}))
+                while True:
+                    raw = await ws.recv()
+                    msg = json.loads(raw)
+                    mtype = msg.get("type")
+                    if mtype == "voice_say":
+                        voice_events.append(str(msg.get("text", "")))
+                    elif mtype == "observe_request":
+                        elems = [
+                            {"id": 3, "source": "ax", "role": "button", "text": "打开弹窗", "x": 200, "y": 200, "w": 80, "h": 30},
+                            {"id": 12, "source": "ax", "role": "input", "text": "Ask anything", "x": 400, "y": 820, "w": 300, "h": 50},
+                        ]
+                        if step_mode["fail_888"]:
+                            elems.insert(0, {"id": 888, "source": "ax", "role": "input", "text": "已失效的输入框", "x": 111, "y": 222, "w": 80, "h": 30})
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "observe_response",
+                                    "request_id": msg["request_id"],
+                                    "screenshot_path": dummy_img,
+                                    "raw_screenshot_path": dummy_img,
+                                    "screenshot_b64": "",
+                                    "stream_active": True,
+                                    "frontmost_app": "Antigravity",
+                                    "window_title": "Antigravity",
+                                    "installed_apps": ["Antigravity", "Google Chrome"],
+                                    "ui_elements": elems,
+                                    "ocr_elements": [],
+                                }
+                            )
+                        )
+                    elif mtype == "execute_action":
+                        act = msg.get("action") or {}
+                        executed_log.append(act)
+                        if act.get("action") == "type_text" and act.get("id") == 888:
+                            res = {"ok": False, "error": "UI element id 888 not found", "active_tiles": 0}
+                        elif act.get("action") == "click_id" and act.get("id") == 3:
+                            res = {"ok": True, "settled": True, "active_tiles": 10}
+                        else:
+                            res = {"ok": True, "settled": True, "active_tiles": 1}
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "execute_result",
+                                    "request_id": msg["request_id"],
+                                    "result": res,
+                                }
+                            )
+                        )
+
+        host_task = asyncio.create_task(mock_host())
+        try:
+            for _ in range(40):
+                if host_ws_ref["ws"] is not None:
+                    break
+                await asyncio.sleep(0.05)
+
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                # 7B: Visual Guard aborts stale click #99 after popup active_tiles=10
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "弹窗突变测试"})
+                for _ in range(40):
+                    st = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st["completed_history"]) >= 1:
+                        break
+                    await asyncio.sleep(0.06)
+                t_7b = st["completed_history"][0]
+                assert t_7b["status"] == "completed" and "visual_guard" in t_7b["accel_tags"], f"7B failed: {t_7b}"
+                assert not any(a.get("action") == "click_id" and a.get("id") == 99 for a in executed_log), "Stale #99 should be guarded!"
+                print(f"7B Visual guard aborted stale batch: tags={t_7b['accel_tags']}")
+
+                # 7C: Poisoned SkillCache self-heals via invalidation & VLM fallback
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "在 Antigravity 输入自愈输入成功"})
+                for _ in range(40):
+                    st_c = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st_c["completed_history"]) >= 2:
+                        break
+                    await asyncio.sleep(0.06)
+                t_7c = st_c["completed_history"][1]
+                assert t_7c["status"] == "completed" and "skill_evicted" in t_7c["accel_tags"], f"7C failed: {t_7c}"
+                assert any(a.get("action") == "type_text" and a.get("id") == 12 for a in executed_log)
+                print(f"7C SkillCache self-healing succeeded: tags={t_7c['accel_tags']}")
+
+                # 7D: Guide Annotate Mode + Human Physical Mouse Takeover
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "导出按钮在哪"})
+                for _ in range(40):
+                    st_d1 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st_d1["completed_history"]) >= 3:
+                        break
+                    await asyncio.sleep(0.06)
+                t_ann = st_d1["completed_history"][2]
+                assert t_ann["status"] == "completed" and any(a.get("action") == "annotate" for a in executed_log)
+                assert any("导出" in v for v in voice_events), f"Expected voice backchannel for annotate, got {voice_events}"
+
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "慢慢接管测试"})
+                await asyncio.sleep(0.20)
+                t0_take = time.monotonic()
+                await host_ws_ref["ws"].send(json.dumps({"type": "emergency_stop", "reason": "human_mouse_takeover"}))
+                takeover_ok = False
+                for _ in range(25):
+                    st_d2 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st_d2["completed_history"]) >= 4 and st_d2["completed_history"][3]["status"] == "cancelled":
+                        takeover_ok = True
+                        break
+                    await asyncio.sleep(0.02)
+                dt_take = (time.monotonic() - t0_take) * 1000.0
+                t_take = st_d2["completed_history"][3]
+                assert takeover_ok and "human_mouse_takeover" in t_take["summary"] and dt_take < 300.0
+                print(f"7D Guide annotate + Mouse takeover cancelled in {dt_take:.1f}ms: {t_take['summary']}")
+        finally:
+            host_task.cancel()
+            try:
+                await host_task
+            except asyncio.CancelledError:
+                pass
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 7")
+
+        asyncio.run(_run_test7())
+        print("PASS: Test 7")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        srv_b.shutdown()
+        srv_b.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    test_1_swift_self_test()
+    test_2_jev_worker()
+    test_3_vlm_brain()
+    test_4_orchestrator_queue_and_stop()
+    test_5_turbo_engine_100x()
+    test_6_continuous_streaming_and_hardening()
+    test_7_skydive_parity_and_self_healing()
+    print("\nALL 7 TESTS PASSED!")

@@ -1,0 +1,37 @@
+services:
+  holo4-vlm:
+    image: vllm/vllm-openai:latest
+    container_name: skydive-holo4-vlm
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ~/.cache/huggingface:/root/.cache/huggingface
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+    command:
+      - Hcompany/Holo4-27B-NVFP4
+      - --served-model-name
+      - holo4-27b
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --max-model-len
+      - "32768"
+      - --gpu-memory-utilization
+      - "0.92"
+      - --kv-cache-dtype
+      - fp8
+      - --enable-prefix-caching
+      - --limit-mm-per-prompt
+      - '{"image": 2}'
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
