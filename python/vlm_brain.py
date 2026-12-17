@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import quote
@@ -84,6 +85,15 @@ class VLMBrain:
         self._http_client: httpx.Client | None = None
         self._async_http_client: httpx.AsyncClient | None = None
         self._cached_remote_model: str | None = None
+        self._remote_cooldown_until: float = 0.0
+
+    @staticmethod
+    def _is_remote_fallback_error(exc: Exception) -> bool:
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError)):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+            return exc.response.status_code in (502, 503, 504)
+        return False
 
     @property
     def is_remote(self) -> bool:
@@ -417,20 +427,32 @@ class VLMBrain:
         vlm_turns = session_context.get("vlm_turns") if isinstance(session_context, dict) else None
 
         if self.is_remote:
-            acts, curr_user_content, raw_assistant = self._decide_remote_batch(
-                instruction,
-                step_idx,
-                history,
-                user_prompt,
-                screenshot_path,
-                screenshot_b64=screenshot_b64,
-                roi_b64=roi_b64,
-                screen_info=screen_info,
-                vlm_turns=vlm_turns,
-            )
-            if isinstance(vlm_turns, list):
-                vlm_turns.append({"user_content": curr_user_content, "assistant": raw_assistant})
-            return acts, "vlm"
+            auto_fallback = os.environ.get("SKYDIVE_AUTO_FALLBACK_MLX", "1") != "0"
+            if auto_fallback and time.monotonic() < self._remote_cooldown_until:
+                return self._decide_mlx_batch(user_prompt, screenshot_path), "mlx_fallback"
+            try:
+                acts, curr_user_content, raw_assistant = self._decide_remote_batch(
+                    instruction,
+                    step_idx,
+                    history,
+                    user_prompt,
+                    screenshot_path,
+                    screenshot_b64=screenshot_b64,
+                    roi_b64=roi_b64,
+                    screen_info=screen_info,
+                    vlm_turns=vlm_turns,
+                )
+                self._remote_cooldown_until = 0.0
+                if isinstance(vlm_turns, list):
+                    vlm_turns.append({"user_content": curr_user_content, "assistant": raw_assistant})
+                return acts, "vlm"
+            except Exception as exc:
+                if not auto_fallback or not self._is_remote_fallback_error(exc):
+                    raise
+                retry_sec = float(os.environ.get("SKYDIVE_REMOTE_RETRY_SEC", "15.0"))
+                self._remote_cooldown_until = time.monotonic() + retry_sec
+                print(f"[vlm_brain] Remote VLM unreachable; hot-falling back to local MLX ({exc})", flush=True)
+                return self._decide_mlx_batch(user_prompt, screenshot_path), "mlx_fallback"
         return self._decide_mlx_batch(user_prompt, screenshot_path), "vlm"
 
     async def decide_next_actions_stream(
@@ -476,21 +498,38 @@ class VLMBrain:
         roi_b64 = str(screen_info.get("roi_b64") or "").strip() or None
         vlm_turns = session_context.get("vlm_turns") if isinstance(session_context, dict) else None
 
+        mlx_tag = "vlm"
         if self.is_remote:
-            async for act, tag in self._decide_remote_stream(
-                instruction,
-                step_idx,
-                history,
-                user_prompt,
-                screenshot_path,
-                screenshot_b64=screenshot_b64,
-                roi_b64=roi_b64,
-                screen_info=screen_info,
-                vlm_turns=vlm_turns,
-                cancel_event=cancel_event,
-            ):
-                yield act, tag
-            return
+            auto_fallback = os.environ.get("SKYDIVE_AUTO_FALLBACK_MLX", "1") != "0"
+            if auto_fallback and time.monotonic() < self._remote_cooldown_until:
+                mlx_tag = "mlx_fallback"
+            else:
+                yielded_any = False
+                try:
+                    async for act, tag in self._decide_remote_stream(
+                        instruction,
+                        step_idx,
+                        history,
+                        user_prompt,
+                        screenshot_path,
+                        screenshot_b64=screenshot_b64,
+                        roi_b64=roi_b64,
+                        screen_info=screen_info,
+                        vlm_turns=vlm_turns,
+                        cancel_event=cancel_event,
+                    ):
+                        yielded_any = True
+                        self._remote_cooldown_until = 0.0
+                        yield act, tag
+                    self._remote_cooldown_until = 0.0
+                    return
+                except Exception as exc:
+                    if yielded_any or not auto_fallback or not self._is_remote_fallback_error(exc):
+                        raise
+                    retry_sec = float(os.environ.get("SKYDIVE_REMOTE_RETRY_SEC", "15.0"))
+                    self._remote_cooldown_until = time.monotonic() + retry_sec
+                    print(f"[vlm_brain] Remote VLM unreachable; hot-falling back to local MLX ({exc})", flush=True)
+                    mlx_tag = "mlx_fallback"
 
         mlx_task = asyncio.create_task(asyncio.to_thread(self._decide_mlx_batch, user_prompt, screenshot_path))
         if cancel_event is not None:
@@ -502,7 +541,7 @@ class VLMBrain:
                 return
         acts = await mlx_task
         for act in acts:
-            yield act, "vlm"
+            yield act, mlx_tag
 
     def decide_next_action(
         self,
@@ -678,7 +717,11 @@ class VLMBrain:
         return self._extract_actions(raw), curr_content, str(raw)
 
     async def prewarm_visual_kv(self, obs: dict[str, Any], partial_text: str) -> None:
-        if not self.is_remote or os.environ.get("SKYDIVE_SPECULATIVE_KV", "1") == "0":
+        if (
+            not self.is_remote
+            or os.environ.get("SKYDIVE_SPECULATIVE_KV", "1") == "0"
+            or time.monotonic() < self._remote_cooldown_until
+        ):
             return
         img_b64 = str(obs.get("screenshot_b64") or "").strip()
         if not img_b64:

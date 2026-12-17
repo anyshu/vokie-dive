@@ -21,6 +21,7 @@ from turbo_engine import (
     _resolve_app_name,
     headless_web_lookup,
     parse_compound_lookup_and_write,
+    try_zero_observe_preflight,
 )
 from vlm_brain import VLMBrain
 
@@ -166,6 +167,7 @@ def snapshot_dict() -> dict[str, Any]:
 DRY_RUN_INTERCEPTED_ACTIONS = (
     "click_id", "click", "click_text", "right_click", "drag", "hover",
     "type_text", "hotkey", "open_app", "open_url", "system_volume", "scroll",
+    "window_tile",
 )
 
 
@@ -343,6 +345,7 @@ COMMAND_VERBS = (
     "滚动", "往下", "往上", "回车", "复制", "粘贴", "刷新", "返回", "新建", "保存",
     "后退", "前进", "撤销", "撤回", "顶部", "底部", "音量", "静音", "标签页",
     "第", "首", "个", "条", "换", "再", "继续", "确认", "取消", "大声", "小声", "全屏", "最大化", "最小化",
+    "分屏", "左半屏", "右半屏", "居中",
 )
 BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击", "打开网页", "打开浏览器"}
 
@@ -520,6 +523,15 @@ def format_step_label(step_idx: int, action_obj: dict[str, Any]) -> str:
         return f"Step {step_idx}: 滚动"
     if act == "system_volume":
         return f"Step {step_idx}: 调节系统音量"
+    if act == "window_tile":
+        layout_labels = {
+            "left_half": "左半屏",
+            "right_half": "右半屏",
+            "maximize": "最大化",
+            "center": "居中",
+        }
+        layout = str(action_obj.get("layout", "maximize"))
+        return f"Step {step_idx}: 窗口{layout_labels.get(layout, layout)}"
     if act == "save_note":
         return f"Step {step_idx}: 暂存信息"
     if act == "done":
@@ -780,7 +792,77 @@ async def task_runner_loop() -> None:
             max_steps = base_max_steps
             step_idx = 1
 
-            while step_idx <= max_steps:
+            is_deixis_followup = bool(
+                state.last_annotated_target is not None
+                and (time.monotonic() - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
+                and _normalize_deixis_phrase(working_instruction) in DEIXIS_ACT_PHRASES
+            )
+            preflight = (
+                try_zero_observe_preflight(working_instruction, state.installed_apps)
+                if (not state.dry_run and not is_deixis_followup)
+                else None
+            )
+            if preflight is not None:
+                state.prefetched_obs = None
+                preflight_actions, preflight_tag = preflight
+                for tag in ("zero_observe", preflight_tag):
+                    if tag not in task.accel_tags:
+                        task.accel_tags.append(tag)
+                task.current_step = 1
+                task.observe_ms = 0
+                for action_obj in preflight_actions:
+                    if state.cancel_current_event.is_set():
+                        task.status = "cancelled"
+                        break
+                    act_name = action_obj.get("action")
+                    task.fast_hits += 1
+                    task.step_text = format_step_label(1, action_obj)
+                    await broadcast_hud_state(force=True)
+                    print(
+                        f"[task {task.id}] ({preflight_tag}+zero_observe) {task.step_text} -> {json.dumps(action_obj, ensure_ascii=False)}",
+                        flush=True,
+                    )
+                    if act_name == "done":
+                        task.status = "completed"
+                        task.summary = str(action_obj.get("summary", "done"))
+                        task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                        task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×0)"
+                        state.session_memory.append(
+                            {
+                                "instruction": task.instruction,
+                                "frontmost_app": last_frontmost_app,
+                                "summary": task.summary,
+                            }
+                        )
+                        if len(state.session_memory) > 5:
+                            del state.session_memory[:-5]
+                        await send_host_json({"type": "feedback_sound", "kind": "done"})
+                        finished = True
+                        break
+
+                    if not ttfa_recorded:
+                        task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
+                        ttfa_recorded = True
+                    exec_payload = dict(action_obj)
+                    exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
+                    t_exec0 = time.monotonic()
+                    try:
+                        exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=20.0)
+                        result_obj = exec_resp.get("result", exec_resp)
+                    except Exception as exc:
+                        result_obj = {"ok": False, "error": str(exc)}
+                    finally:
+                        task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+                    if isinstance(result_obj, dict) and result_obj.get("ok") is False:
+                        task.status = "failed"
+                        task.summary = str(result_obj.get("error", "Preflight execute failed"))
+                        finished = True
+                        break
+                if task.status == "running":
+                    task.status = "cancelled" if state.cancel_current_event.is_set() else "completed"
+                finished = True
+
+            while step_idx <= max_steps and not finished:
                 if state.cancel_current_event.is_set() or finished:
                     if state.cancel_current_event.is_set():
                         task.status = "cancelled"
@@ -952,7 +1034,7 @@ async def task_runner_loop() -> None:
                                     )
                                     break
 
-                            if source_tag in ("vlm", "vlm_stream"):
+                            if source_tag in ("vlm", "vlm_stream", "mlx_fallback"):
                                 if not vlm_counted_this_step:
                                     task.vlm_calls += 1
                                     vlm_counted_this_step = True

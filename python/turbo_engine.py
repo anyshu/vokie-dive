@@ -110,6 +110,41 @@ _SYS_SHORTCUT_RULES: list[tuple[frozenset[str], dict[str, Any], str]] = [
         {"action": "system_volume", "mute": False},
         "已取消系统静音",
     ),
+    (
+        frozenset({"窗口放左边", "左半屏", "分屏到左边", "靠左分屏"}),
+        {"action": "window_tile", "layout": "left_half"},
+        "已将窗口分屏到左半屏",
+    ),
+    (
+        frozenset({"窗口放右边", "右半屏", "分屏到右边", "靠右分屏"}),
+        {"action": "window_tile", "layout": "right_half"},
+        "已将窗口分屏到右半屏",
+    ),
+    (
+        frozenset({"最大化窗口", "窗口铺满", "铺满屏幕", "窗口最大化"}),
+        {"action": "window_tile", "layout": "maximize"},
+        "已最大化窗口",
+    ),
+    (
+        frozenset({"窗口居中", "居中窗口"}),
+        {"action": "window_tile", "layout": "center"},
+        "已将窗口居中",
+    ),
+    (
+        frozenset({"下一个标签页", "切到下一个标签"}),
+        {"action": "hotkey", "keys": ["ctrl", "tab"]},
+        "已切换到下一个标签页",
+    ),
+    (
+        frozenset({"上一个标签页", "切到上一个标签"}),
+        {"action": "hotkey", "keys": ["ctrl", "shift", "tab"]},
+        "已切换到上一个标签页",
+    ),
+    (
+        frozenset({"恢复关闭的标签页", "恢复刚关的网页"}),
+        {"action": "hotkey", "keys": ["cmd", "shift", "t"]},
+        "已恢复关闭的标签页",
+    ),
 ]
 
 _SYS_SHORTCUT_LOOKUP: dict[str, tuple[dict[str, Any], str]] = {
@@ -136,6 +171,98 @@ def fast_system_shortcut_action(instruction: str) -> list[dict[str, Any]] | None
     action_tpl, summary = hit
     act = {k: (list(v) if isinstance(v, list) else v) for k, v in action_tpl.items()}
     return [act, {"action": "done", "summary": summary}]
+
+
+def try_zero_observe_preflight(
+    instruction: str,
+    installed_apps: list[str],
+) -> tuple[list[dict[str, Any]], str] | None:
+    """Zero-observe preflight for screen-independent shortcuts, web/Bilibili searches, and single app launches."""
+    sys_fast = fast_system_shortcut_action(instruction)
+    if sys_fast is not None:
+        return sys_fast, "sys_fast_route"
+
+    inst = instruction.strip()
+    if not inst:
+        return None
+    if any(k in inst for k in ("刚才", "上面", "查到的", "复制的", "记下的")):
+        return None
+    if "网易" in inst or ("播放" in inst and ("歌" in inst or "音乐" in inst)):
+        return None
+    if any(m in inst for m in _SYS_COMPOUND_OR_GUIDE_MARKERS):
+        return None
+    if any(v in inst for v in ("输入", "写进", "写入", "发到", "粘贴", "点击", "点一下", "双击", "打字", "发送", "播放")):
+        return None
+
+    # Single-intent Bilibili search
+    if "哔哩" in inst or "b站" in inst.lower():
+        m_bili = re.match(
+            r"^(?:请|帮我)?(?:打开(?:网页|浏览器)?去?)?(?:哔哩哔哩|哔哩|B站|b站)(?:搜索|搜一下|搜一搜|搜|查找|查一下|查|看|找)\s*(.+)$",
+            inst,
+            flags=re.IGNORECASE,
+        )
+        if m_bili:
+            q = m_bili.group(1).strip(" ，,。？！?!")
+            if q:
+                return (
+                    [
+                        {"action": "open_url", "url": f"https://search.bilibili.com/all?keyword={quote(q)}"},
+                        {"action": "done", "summary": f"已在 B 站打开搜索: {q}"},
+                    ],
+                    "zero_obs_launch",
+                )
+
+    # Single-intent Web search
+    m_web = re.match(
+        r"^(?:请|帮我)?(?:打开(?:网页|浏览器)去?)?(?:搜索|搜一下|搜一搜|查找|查一下|查询|百度一下)\s*(.+)$",
+        inst,
+    )
+    if m_web:
+        query = m_web.group(1).strip(" ，,。？！?!")
+        if query:
+            return (
+                [
+                    {"action": "open_url", "url": f"https://www.bing.com/search?q={quote(query)}"},
+                    {"action": "done", "summary": f"已打开网页搜索: {query}"},
+                ],
+                "zero_obs_launch",
+            )
+
+    # Single-step standalone app launch (no trailing sub-task)
+    if not installed_apps or "写" in inst:
+        return None
+    cleaned_app_inst = inst.rstrip("。！! ")
+    m_app = re.match(r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(.+)$", cleaned_app_inst)
+    if m_app:
+        target_raw = m_app.group(1).strip()
+        installed_lower = {str(a).lower(): str(a) for a in installed_apps}
+        aliases = {
+            "浏览器": installed_lower.get("google chrome", "Safari"),
+            "chrome": installed_lower.get("google chrome", "Google Chrome"),
+            "safari": "Safari",
+            "终端": "Terminal",
+        }
+        matched_app: str | None = None
+        t_low = target_raw.lower()
+        if t_low in aliases:
+            matched_app = aliases[t_low]
+        elif t_low in installed_lower:
+            matched_app = installed_lower[t_low]
+        else:
+            for app_name in sorted((str(a) for a in installed_apps), key=len, reverse=True):
+                if len(app_name) >= 2 and t_low == app_name.lower():
+                    matched_app = app_name
+                    break
+        if matched_app:
+            return (
+                [
+                    {"action": "open_app", "name": matched_app},
+                    {"action": "done", "summary": f"已打开 {matched_app}"},
+                ],
+                "zero_obs_launch",
+            )
+
+    return None
 
 
 def _resolve_app_name(raw_app: str, installed_apps: list[str]) -> str | None:

@@ -102,21 +102,22 @@ final class ActionExecutor {
         }
 
         let waitSettle = (actionDict["wait_settle"] as? Bool) ?? false
+        let result: [String: Any]
 
         switch action {
         case "open_app":
             let rawName = (actionDict["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return await openApp(name: rawName, waitSettle: waitSettle)
+            result = await openApp(name: rawName, waitSettle: waitSettle)
 
         case "open_url":
             let url = (actionDict["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return await openURL(url, waitSettle: waitSettle)
+            result = await openURL(url, waitSettle: waitSettle)
 
         case "click":
             let x = numberValue(actionDict["x"]) ?? 500.0
             let y = numberValue(actionDict["y"]) ?? 500.0
             let count = Int(numberValue(actionDict["count"]) ?? 1.0)
-            return await clickNormalized(x: x, y: y, count: max(1, min(3, count)), waitSettle: waitSettle, pillText: "点击")
+            result = await clickNormalized(x: x, y: y, count: max(1, min(3, count)), waitSettle: waitSettle, pillText: "点击")
 
         case "click_id":
             guard let idVal = numberValue(actionDict["id"]) else {
@@ -125,32 +126,32 @@ final class ActionExecutor {
             let count = Int(numberValue(actionDict["count"]) ?? 1.0)
             let cursorless = (actionDict["cursorless"] as? Bool) ?? false
             let preferAX = (actionDict["prefer_ax"] as? Bool) ?? (ProcessInfo.processInfo.environment["SKYDIVE_PREFER_AX_PRESS"] == "1")
-            return await clickByID(Int(idVal), count: max(1, min(3, count)), waitSettle: waitSettle, preferAX: preferAX, cursorless: cursorless)
+            result = await clickByID(Int(idVal), count: max(1, min(3, count)), waitSettle: waitSettle, preferAX: preferAX, cursorless: cursorless)
 
         case "click_text":
             let query = (actionDict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let index = Int(numberValue(actionDict["index"]) ?? 0.0)
-            return await clickText(query: query, index: max(0, index), waitSettle: waitSettle)
+            result = await clickText(query: query, index: max(0, index), waitSettle: waitSettle)
 
         case "hover":
             let targetID = numberValue(actionDict["id"]).map { Int($0) }
             let x = numberValue(actionDict["x"])
             let y = numberValue(actionDict["y"])
             let durationMs = Int(numberValue(actionDict["duration_ms"]) ?? 220.0)
-            return await hoverTarget(targetID: targetID, x: x, y: y, durationMs: max(60, min(1500, durationMs)), waitSettle: waitSettle)
+            result = await hoverTarget(targetID: targetID, x: x, y: y, durationMs: max(60, min(1500, durationMs)), waitSettle: waitSettle)
 
         case "right_click":
             let targetID = numberValue(actionDict["id"]).map { Int($0) }
             let x = numberValue(actionDict["x"])
             let y = numberValue(actionDict["y"])
-            return await rightClickTarget(targetID: targetID, x: x, y: y, waitSettle: waitSettle)
+            result = await rightClickTarget(targetID: targetID, x: x, y: y, waitSettle: waitSettle)
 
         case "drag":
             let x1 = numberValue(actionDict["x1"]) ?? 500.0
             let y1 = numberValue(actionDict["y1"]) ?? 500.0
             let x2 = numberValue(actionDict["x2"]) ?? 500.0
             let y2 = numberValue(actionDict["y2"]) ?? 500.0
-            return await dragNormalized(x1: x1, y1: y1, x2: x2, y2: y2, waitSettle: waitSettle)
+            result = await dragNormalized(x1: x1, y1: y1, x2: x2, y2: y2, waitSettle: waitSettle)
 
         case "annotate":
             let targetID = numberValue(actionDict["id"]).map { Int($0) }
@@ -159,7 +160,7 @@ final class ActionExecutor {
             let label = (actionDict["label"] as? String ?? "在这里").trimmingCharacters(in: .whitespacesAndNewlines)
             let style = (actionDict["style"] as? String ?? "circle").trimmingCharacters(in: .whitespacesAndNewlines)
             let duration = numberValue(actionDict["duration"]) ?? 4.5
-            return await annotateTarget(targetID: targetID, x: x, y: y, label: label, style: style, duration: duration)
+            result = await annotateTarget(targetID: targetID, x: x, y: y, label: label, style: style, duration: duration)
 
         case "type_text":
             let text = actionDict["text"] as? String ?? ""
@@ -167,33 +168,47 @@ final class ActionExecutor {
             let targetID = numberValue(actionDict["id"]).map { Int($0) }
             let replaceExplicit = actionDict["replace"] as? Bool
             let cursorless = (actionDict["cursorless"] as? Bool) ?? false
-            return await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless)
+            result = await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless)
 
         case "hotkey":
             let keys = actionDict["keys"] as? [String] ?? []
-            return await sendHotkey(keys: keys, waitSettle: waitSettle)
+            result = await sendHotkey(keys: keys, waitSettle: waitSettle)
 
         case "scroll":
             let dy = Int32(numberValue(actionDict["dy"]) ?? -300.0)
             let dx = Int32(numberValue(actionDict["dx"]) ?? 0.0)
-            return scroll(dx: dx, dy: dy)
+            result = scroll(dx: dx, dy: dy)
 
         case "system_volume":
             let mute = actionDict["mute"] as? Bool
             let delta = numberValue(actionDict["delta"]).map { Int($0.rounded()) }
-            return await setSystemVolume(delta: delta, mute: mute)
+            result = await setSystemVolume(delta: delta, mute: mute)
+
+        case "window_tile":
+            let layout = (actionDict["layout"] as? String ?? "maximize").trimmingCharacters(in: .whitespacesAndNewlines)
+            result = await tileFrontmostWindow(layout: layout, waitSettle: waitSettle)
 
         case "wait":
             let secs = min(5.0, max(0.1, numberValue(actionDict["seconds"]) ?? 1.0))
             try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
-            return ["ok": true, "detail": "waited \(secs)s"]
+            result = ["ok": true, "detail": "waited \(secs)s"]
 
         case "done":
-            return ["ok": true, "detail": actionDict["summary"] as? String ?? "done"]
+            result = ["ok": true, "detail": actionDict["summary"] as? String ?? "done"]
 
         default:
-            return ["ok": false, "error": "Unsupported action: \(action)"]
+            result = ["ok": false, "error": "Unsupported action: \(action)"]
         }
+
+        let mutatingActions: Set<String> = [
+            "open_app", "open_url", "click", "click_id", "click_text",
+            "hover", "right_click", "drag", "type_text", "hotkey",
+            "scroll", "system_volume", "window_tile"
+        ]
+        if mutatingActions.contains(action) {
+            ScreenObserver.shared.invalidateObservationCache()
+        }
+        return result
     }
 
     private func numberValue(_ val: Any?) -> Double? {
@@ -835,6 +850,90 @@ final class ActionExecutor {
             details.append("volume=\(currentVol)->\(nextVol)")
         }
         return ["ok": true, "detail": "system_volume \(details.joined(separator: ", "))"]
+    }
+
+    private func tileFrontmostWindow(layout: String, waitSettle: Bool = false) async -> [String: Any] {
+        guard hasAccessibilityPermission() else {
+            return ["ok": false, "error": "Accessibility permission required for window_tile"]
+        }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return ["ok": false, "error": "No frontmost application"]
+        }
+        let screenMetrics: (vis: CGRect, primaryHeight: CGFloat)? = await MainActor.run {
+            guard let targetScreen = NSScreen.main ?? NSScreen.screens.first,
+                  let primaryScreen = NSScreen.screens.first ?? NSScreen.main else {
+                return nil
+            }
+            return (targetScreen.visibleFrame, primaryScreen.frame.height)
+        }
+        guard let metrics = screenMetrics else {
+            return ["ok": false, "error": "No active screen available"]
+        }
+
+        let vis = metrics.vis
+        let cgTopY = metrics.primaryHeight - vis.maxY
+        let targetRect: CGRect
+        switch layout.lowercased() {
+        case "left_half":
+            targetRect = CGRect(x: vis.minX, y: cgTopY, width: floor(vis.width / 2.0), height: vis.height)
+        case "right_half":
+            let halfW = floor(vis.width / 2.0)
+            targetRect = CGRect(x: vis.minX + halfW, y: cgTopY, width: vis.width - halfW, height: vis.height)
+        case "maximize":
+            targetRect = CGRect(x: vis.minX, y: cgTopY, width: vis.width, height: vis.height)
+        case "center":
+            let w = (vis.width * 0.75).rounded()
+            let h = (vis.height * 0.80).rounded()
+            let x = vis.minX + ((vis.width - w) / 2.0).rounded()
+            let y = cgTopY + ((vis.height - h) / 2.0).rounded()
+            targetRect = CGRect(x: x, y: y, width: w, height: h)
+        default:
+            return ["ok": false, "error": "Unsupported window_tile layout: \(layout)"]
+        }
+
+        let appEl = AXUIElementCreateApplication(frontApp.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+
+        var focusedWinRef: CFTypeRef?
+        var winEl: AXUIElement?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+           let fw = focusedWinRef,
+           CFGetTypeID(fw) == AXUIElementGetTypeID() {
+            winEl = (fw as! AXUIElement)
+        } else {
+            var windowsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+               let wins = windowsRef as? [AXUIElement],
+               let firstWin = wins.first {
+                winEl = firstWin
+            }
+        }
+        guard let window = winEl else {
+            return ["ok": false, "error": "No accessible window for \(frontApp.localizedName ?? "frontmost app")"]
+        }
+        AXUIElementSetMessagingTimeout(window, 0.25)
+
+        var pos = CGPoint(x: targetRect.origin.x, y: targetRect.origin.y)
+        var size = CGSize(width: targetRect.size.width, height: targetRect.size.height)
+        guard let posVal = AXValueCreate(.cgPoint, &pos),
+              let sizeVal = AXValueCreate(.cgSize, &size) else {
+            return ["ok": false, "error": "Failed to create AXValue for window_tile"]
+        }
+        let errPos1 = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        let errSize = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+        let errPos2 = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        if errPos1 != .success && errSize != .success && errPos2 != .success {
+            return ["ok": false, "error": "AX window_tile failed (pos=\(errPos1.rawValue), size=\(errSize.rawValue))"]
+        }
+
+        var out: [String: Any] = [
+            "ok": true,
+            "detail": "window_tile \(layout) -> \(Int(pos.x)),\(Int(pos.y)) \(Int(size.width))x\(Int(size.height))"
+        ]
+        if waitSettle {
+            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 80, maxWaitMs: 400)
+        }
+        return out
     }
 
     private let keyCodeMap: [String: CGKeyCode] = [

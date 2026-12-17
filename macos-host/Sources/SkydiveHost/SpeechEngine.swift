@@ -3,7 +3,7 @@ import CoreMedia
 import Foundation
 import Speech
 
-final class SpeechEngine {
+final class SpeechEngine: @unchecked Sendable {
     var onTranscript: ((String, Bool) -> Void)?
     var onAudioPacket160ms: ((Data) -> Void)?
     var onStatusChange: ((String) -> Void)?

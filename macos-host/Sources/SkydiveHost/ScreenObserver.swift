@@ -79,6 +79,11 @@ final class ScreenObserver {
     private var _latestActiveTiles: Int = 16
     private var _latestGlobalDiff: Double = 1.0
     private var _streamFrameSeq: UInt64 = 0
+    private var _cachedObservation: ObservationResult?
+    private var _cachedObsTime: CFAbsoluteTime = 0
+    private var _cachedObsPID: pid_t = -1
+    private var _obsCacheDirty: Bool = true
+    private var _dirtyMotionFrames: Int = 0
     let installedApps: [String]
 
     private init() {
@@ -233,6 +238,13 @@ final class ScreenObserver {
         }
     }
 
+    func invalidateObservationCache() {
+        withLock {
+            _obsCacheDirty = true
+            _dirtyMotionFrames += 1
+        }
+    }
+
     func stopLiveStream() {
         let stream = withLock { () -> SCStream? in
             let s = _scStream
@@ -240,6 +252,7 @@ final class ScreenObserver {
             _streamOutput = nil
             _isStreaming = false
             _latestStreamPixelBuffer = nil
+            _obsCacheDirty = true
             return s
         }
         if let stream = stream {
@@ -255,6 +268,7 @@ final class ScreenObserver {
             _scStream = nil
             _streamOutput = nil
             _latestStreamPixelBuffer = nil
+            _obsCacheDirty = true
         }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -279,6 +293,9 @@ final class ScreenObserver {
             _latestActiveTiles = activeTiles
             _latestGlobalDiff = globalDiff
             _streamFrameSeq &+= 1
+            if activeTiles > 0 || globalDiff >= 0.004 {
+                _dirtyMotionFrames += 1
+            }
         }
     }
 
@@ -785,6 +802,22 @@ final class ScreenObserver {
         let frontName = frontApp?.localizedName ?? "Unknown"
         let frontPID = frontApp?.processIdentifier ?? -1
         let forceFullscreen = ProcessInfo.processInfo.environment["SKYDIVE_CAPTURE_FULLSCREEN"] == "1"
+        let checkTs = CFAbsoluteTimeGetCurrent()
+
+        if roiFocus == nil,
+           let cached = withLock({ () -> ObservationResult? in
+               guard _isStreaming,
+                     !_obsCacheDirty,
+                     _dirtyMotionFrames == 0,
+                     frontPID == _cachedObsPID,
+                     (checkTs - _cachedObsTime) <= 2.0,
+                     let obs = _cachedObservation else {
+                   return nil
+               }
+               return obs
+           }) {
+            return cached
+        }
 
         // Check live SCStream ring buffer first (0ms capture)
         let streamSnap = withLock {
@@ -926,7 +959,7 @@ final class ScreenObserver {
         let roiB64 = roiFocus.flatMap { cropROI(normX: $0.x, normY: $0.y) } ?? ""
         let curTiles = withLock { _isStreaming ? _latestActiveTiles : 0 }
 
-        return ObservationResult(
+        let result = ObservationResult(
             screenshot_path: somPath,
             raw_screenshot_path: rawPath,
             screenshot_b64: somB64,
@@ -949,6 +982,16 @@ final class ScreenObserver {
             ui_elements: merged,
             ocr_elements: merged
         )
+        if roiFocus == nil {
+            withLock {
+                _cachedObservation = result
+                _cachedObsTime = CFAbsoluteTimeGetCurrent()
+                _cachedObsPID = frontPID
+                _dirtyMotionFrames = 0
+                _obsCacheDirty = false
+            }
+        }
+        return result
     }
 
     private func downscaleImage(_ image: CGImage, maxWidth: Int) -> CGImage? {

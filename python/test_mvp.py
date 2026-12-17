@@ -2,6 +2,7 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -2300,6 +2301,310 @@ def test_10_round3_dry_run_telemetry_and_mcp() -> None:
                 pass
 
 
+def test_11_round4_zero_observe_preflight_and_hot_fallback() -> None:
+    print("\n=== Test 11: Round 4 Zero-Observe Pre-Flight, window_tile & 5090->MLX Hot Fallback ===")
+    from turbo_engine import try_zero_observe_preflight
+    from vlm_brain import VLMBrain
+
+    apps = ["Google Chrome", "Antigravity"]
+    pf_tile = try_zero_observe_preflight("窗口放左边", apps)
+    assert pf_tile is not None and pf_tile[1] == "sys_fast_route"
+    assert pf_tile[0][0] == {"action": "window_tile", "layout": "left_half"}
+    assert try_zero_observe_preflight("窗口放右边", apps)[0][0]["layout"] == "right_half"  # type: ignore[index]
+    assert try_zero_observe_preflight("最大化窗口", apps)[0][0]["layout"] == "maximize"  # type: ignore[index]
+    assert try_zero_observe_preflight("窗口居中", apps)[0][0]["layout"] == "center"  # type: ignore[index]
+    assert try_zero_observe_preflight("下一个标签页", apps)[0][0] == {"action": "hotkey", "keys": ["ctrl", "tab"]}  # type: ignore[index]
+    assert try_zero_observe_preflight("上一个标签页", apps)[0][0] == {"action": "hotkey", "keys": ["ctrl", "shift", "tab"]}  # type: ignore[index]
+    assert try_zero_observe_preflight("恢复关闭的标签页", apps)[0][0] == {"action": "hotkey", "keys": ["cmd", "shift", "t"]}  # type: ignore[index]
+    pf_search = try_zero_observe_preflight("搜索量子计算", apps)
+    assert pf_search is not None and pf_search[1] == "zero_obs_launch"
+    assert pf_search[0][0]["action"] == "open_url" and "bing.com/search" in pf_search[0][0]["url"]
+    pf_bili = try_zero_observe_preflight("打开B站搜索量子计算", apps)
+    assert pf_bili is not None and pf_bili[1] == "zero_obs_launch"
+    assert pf_bili[0][0]["action"] == "open_url" and "search.bilibili.com" in pf_bili[0][0]["url"]
+    pf_app = try_zero_observe_preflight("打开 Antigravity", apps)
+    assert pf_app is not None and pf_app[1] == "zero_obs_launch"
+    assert pf_app[0][0] == {"action": "open_app", "name": "Antigravity"}
+    assert try_zero_observe_preflight("打开 Antigravity 并输入你好世界", apps) is None
+    assert try_zero_observe_preflight("打开 Antigravity", []) is None
+    assert try_zero_observe_preflight("打开网易播放刘德华的歌曲", apps) is None
+    assert try_zero_observe_preflight("搜索刚才查到的内容", apps) is None
+
+    dummy_img = "/tmp/skydive_test11.jpg"
+    skill_path = Path("/tmp/skydive_test11_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+    Image.new("RGB", (640, 360), color=(235, 240, 245)).save(dummy_img)
+
+    vlm_counter = {"calls": 0}
+
+    class Round4MockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_sse(self, txt: str) -> None:
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': txt}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_POST(self):
+            vlm_counter["calls"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload.get("messages", [])
+            full_text = "\n".join(
+                p["text"]
+                for m in msgs
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if "User Task: 打开 Antigravity 并输入测试" in full_text:
+                self._send_sse('{"actions": [{"action": "type_text", "id": 12, "text": "测试", "submit": true}, {"action": "done", "summary": "compound_done"}]}')
+            elif "User Task: 恢复远端测试" in full_text:
+                self._send_sse('{"actions": [{"action": "done", "summary": "remote_recovered_ok"}]}')
+            else:
+                self._send_sse('{"actions": [{"action": "done", "summary": "mock_remote_ok"}]}')
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), Round4MockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "0"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 11")
+
+        async def _run_11a() -> None:
+            host_ws_ready = asyncio.Event()
+            observe_requests: list[dict] = []
+            executed_actions: list[dict] = []
+
+            async def mock_host() -> None:
+                async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                    await ws.send(json.dumps({"type": "hello", "installed_apps": ["Google Chrome", "Antigravity"]}))
+                    host_ws_ready.set()
+                    while True:
+                        raw = await ws.recv()
+                        msg = json.loads(raw)
+                        mtype = msg.get("type")
+                        if mtype == "observe_request":
+                            observe_requests.append(msg)
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "observe_response",
+                                        "request_id": msg["request_id"],
+                                        "screenshot_path": dummy_img,
+                                        "raw_screenshot_path": dummy_img,
+                                        "screenshot_b64": "",
+                                        "stream_active": True,
+                                        "frontmost_app": "Antigravity" if len(observe_requests) >= 2 else "Finder",
+                                        "window_title": "Test",
+                                        "installed_apps": ["Google Chrome", "Antigravity"],
+                                        "ui_elements": [
+                                            {"id": 12, "source": "ax", "role": "input", "text": "Ask", "x": 500, "y": 500, "w": 200, "h": 40},
+                                        ],
+                                        "ocr_elements": [],
+                                    }
+                                )
+                            )
+                        elif mtype == "execute_action":
+                            act = msg.get("action") or {}
+                            executed_actions.append(act)
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "execute_result",
+                                        "request_id": msg["request_id"],
+                                        "result": {"ok": True, "settled": True},
+                                    }
+                                )
+                            )
+
+            host_task = asyncio.create_task(mock_host())
+            try:
+                await asyncio.wait_for(host_ws_ready.wait(), timeout=5.0)
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    # 11A-1: window_tile via zero-observe preflight
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "窗口放左边"})
+                    st1: dict = {}
+                    for _ in range(40):
+                        st1 = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if len(st1["completed_history"]) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    t1 = st1["completed_history"][0]
+                    print(f"11A-1 window_tile preflight: {t1}, obs_count={len(observe_requests)}, exec={executed_actions}")
+                    assert len(observe_requests) == 0, f"Expected 0 observe_request for 窗口放左边, got {observe_requests}"
+                    assert t1["status"] == "completed" and t1["observe_ms"] == 0 and t1["vlm_calls"] == 0
+                    assert "zero_observe" in t1["accel_tags"] and "sys_fast_route" in t1["accel_tags"]
+                    assert executed_actions[-1].get("action") == "window_tile" and executed_actions[-1].get("layout") == "left_half"
+
+                    # 11A-2: web search via zero-observe preflight
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "搜索量子计算"})
+                    st2: dict = {}
+                    for _ in range(40):
+                        st2 = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if len(st2["completed_history"]) >= 2:
+                            break
+                        await asyncio.sleep(0.05)
+                    t2 = st2["completed_history"][1]
+                    print(f"11A-2 search preflight: {t2}, obs_count={len(observe_requests)}, exec={executed_actions}")
+                    assert len(observe_requests) == 0, f"Expected 0 observe_request for 搜索量子计算, got {observe_requests}"
+                    assert t2["status"] == "completed" and t2["observe_ms"] == 0 and t2["vlm_calls"] == 0
+                    assert "zero_observe" in t2["accel_tags"] and "zero_obs_launch" in t2["accel_tags"]
+                    assert executed_actions[-1].get("action") == "open_url" and "bing.com/search" in executed_actions[-1].get("url", "")
+
+                    # 11A-3: compound task must NOT skip observe_request
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "打开 Antigravity 并输入测试"})
+                    st3: dict = {}
+                    for _ in range(60):
+                        st3 = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if len(st3["completed_history"]) >= 3:
+                            break
+                        await asyncio.sleep(0.05)
+                    t3 = st3["completed_history"][2]
+                    print(f"11A-3 compound task: {t3}, obs_count={len(observe_requests)}")
+                    assert len(observe_requests) >= 1, "Compound task must trigger normal observe_request flow"
+                    assert "zero_observe" not in t3["accel_tags"]
+                    assert t3["status"] == "completed"
+            finally:
+                host_task.cancel()
+                try:
+                    await host_task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(_run_11a())
+
+        # 11B: Remote 5090 -> Local MLX Hot Fallback & Recovery
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+
+        old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "SKYDIVE_VLM_BACKEND",
+                "SKYDIVE_VLM_URL",
+                "SKYDIVE_VLM_MODEL",
+                "SKYDIVE_AUTO_FALLBACK_MLX",
+                "SKYDIVE_REMOTE_RETRY_SEC",
+                "SKYDIVE_FAST_GROUND",
+            )
+        }
+        try:
+            os.environ["SKYDIVE_VLM_BACKEND"] = "vllm"
+            os.environ["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{dead_port}/v1"
+            os.environ["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+            os.environ["SKYDIVE_AUTO_FALLBACK_MLX"] = "1"
+            os.environ["SKYDIVE_REMOTE_RETRY_SEC"] = "15.0"
+            os.environ["SKYDIVE_FAST_GROUND"] = "0"
+
+            fb_brain = VLMBrain()
+            mlx_calls = {"count": 0}
+
+            def _fake_mlx_batch(user_prompt: str, screenshot_path: str | None) -> list[dict]:
+                mlx_calls["count"] += 1
+                return [{"action": "done", "summary": "mlx_hot_fallback_ok"}]
+
+            fb_brain._decide_mlx_batch = _fake_mlx_batch  # type: ignore[method-assign]
+            screen_stub = {
+                "frontmost_app": "Google Chrome",
+                "window_title": "Test",
+                "installed_apps": ["Google Chrome", "Antigravity"],
+                "ui_elements": [],
+            }
+
+            async def _run_11b_step(inst: str) -> list[tuple[dict, str]]:
+                out: list[tuple[dict, str]] = []
+                async for act, tag in fb_brain.decide_next_actions_stream(inst, 1, [], dummy_img, screen_stub):
+                    out.append((act, tag))
+                return out
+
+            out1 = asyncio.run(_run_11b_step("复杂视觉任务一"))
+            print(f"11B-1 dead port fallback: {out1}, cooldown={fb_brain._remote_cooldown_until:.2f}")
+            assert len(out1) == 1 and out1[0][1] == "mlx_fallback"
+            assert out1[0][0].get("summary") == "mlx_hot_fallback_ok"
+            assert fb_brain._remote_cooldown_until > time.monotonic()
+            assert mlx_calls["count"] == 1
+
+            out2 = asyncio.run(_run_11b_step("复杂视觉任务二"))
+            print(f"11B-2 during cooldown: {out2}")
+            assert len(out2) == 1 and out2[0][1] == "mlx_fallback"
+            assert mlx_calls["count"] == 2
+
+            # Recover remote endpoint and clear cooldown -> must resume vlm_stream
+            os.environ["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+            fb_brain._remote_cooldown_until = 0.0
+            out3 = asyncio.run(_run_11b_step("恢复远端测试"))
+            print(f"11B-3 remote recovered: {out3}")
+            assert len(out3) == 1 and out3[0][1] == "vlm_stream"
+            assert out3[0][0].get("summary") == "remote_recovered_ok"
+            assert mlx_calls["count"] == 2
+            assert fb_brain._remote_cooldown_until == 0.0
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        print("PASS: Test 11")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     test_1_swift_self_test()
     test_2_jev_worker()
@@ -2311,4 +2616,5 @@ if __name__ == "__main__":
     test_8_round1_system_fast_route_and_abort()
     test_9_round2_deixis_cursorless_and_multistep_skill()
     test_10_round3_dry_run_telemetry_and_mcp()
-    print("\nALL 10 TESTS PASSED!")
+    test_11_round4_zero_observe_preflight_and_hot_fallback()
+    print("\nALL 11 TESTS PASSED!")
