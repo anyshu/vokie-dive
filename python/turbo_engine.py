@@ -170,7 +170,21 @@ def extract_command_template(
 ) -> tuple[str, dict[str, str]] | None:
     inst = instruction.strip().rstrip("。！!，,？? ")
 
-    # Pattern 1: Click target
+    # Pattern 1: Media playback / double-click play macro (must precede generic click_target for "双击播放...")
+    m_media = re.match(
+        r"^(?:请|帮我)?(?:点播|播放列表中的|双击播放)\s*[「“\"']?(.+?)[」”\"']?$",
+        inst,
+    )
+    if m_media:
+        media_query = m_media.group(1).strip()
+        if media_query:
+            return "play_media", {
+                "query": media_query,
+                "text": media_query,
+                "count": "2" if "双击" in inst else "1",
+            }
+
+    # Pattern 2: Click target
     m_click = re.match(r"^(?:请|帮我)?(?:点击|点一下|点选|双击|按一下)\s*[「“\"']?(.+?)[」”\"']?$", inst)
     if m_click:
         target = m_click.group(1).strip()
@@ -180,7 +194,7 @@ def extract_command_template(
                 "count": "2" if "双击" in inst else "1",
             }
 
-    # Pattern 2: Open/Focus <App> and type <Text>
+    # Pattern 3: Open/Focus <App> and type <Text>
     m_app_type = re.match(
         r"^(?:请|帮我)?(?:打开|启动|切到|切换到|在)\s*(.+?)\s*(?:里|中)?(?:\s*(?:并|然后|并且)\s*|\s+)(输入|打字|写|发送)\s*[:：]?\s*(.+)$",
         inst,
@@ -199,7 +213,7 @@ def extract_command_template(
                 "submit": "true" if verb in ("发送", "输入", "打字") else "false",
             }
 
-    # Pattern 3: Type directly in current frontmost app
+    # Pattern 4: Type directly in current frontmost app
     m_here = re.match(r"^(?:请|帮我)?(?:在这里|当前窗口)?(输入|打字|写|发送)\s*[:：]?\s*(.+)$", inst)
     if m_here and frontmost_app:
         verb = m_here.group(1).strip()
@@ -359,6 +373,29 @@ class SkillCache:
             return True
         return False
 
+    @staticmethod
+    def _match_step_element(
+        ui_elements: list[dict[str, Any]],
+        target_role: str,
+        hint: str,
+        ax: int,
+        ay: int,
+    ) -> dict[str, Any] | None:
+        compat_roles = {"input", "search"} if target_role in ("input", "search") else {target_role}
+        hint_low = hint.strip().lower()
+        for el in ui_elements:
+            if str(el.get("role", "")) not in compat_roles:
+                continue
+            el_text = str(el.get("text", "")).strip().lower()
+            if hint_low and hint_low in el_text:
+                return el
+        for el in ui_elements:
+            if str(el.get("role", "")) not in compat_roles:
+                continue
+            if abs(int(el.get("x", 0)) - ax) <= 90 and abs(int(el.get("y", 0)) - ay) <= 90:
+                return el
+        return None
+
     def try_replay(self, instruction: str, screen_info: dict[str, Any]) -> list[dict[str, Any]] | None:
         installed = [str(a) for a in screen_info.get("installed_apps", [])]
         frontmost = str(screen_info.get("frontmost_app", "")).strip()
@@ -376,25 +413,66 @@ class SkillCache:
         if frontmost.lower() != str(entry.get("app", "")).lower():
             return None
 
-        target_role = str(entry.get("role", ""))
-        compat_roles = {"input", "search"} if target_role in ("input", "search") else {target_role}
-        hint = str(entry.get("text_hint", "")).strip().lower()
-        ax = int(entry.get("approx_x", 500))
-        ay = int(entry.get("approx_y", 500))
+        raw_steps = entry.get("steps")
+        if isinstance(raw_steps, list) and 1 <= len(raw_steps) <= 3:
+            replayed_actions: list[dict[str, Any]] = []
+            for step in raw_steps:
+                if not isinstance(step, dict):
+                    return None
+                atype = step.get("action")
+                matched_el = self._match_step_element(
+                    ui_elements,
+                    str(step.get("role", "")),
+                    str(step.get("text_hint", "")),
+                    int(step.get("approx_x", 500)),
+                    int(step.get("approx_y", 500)),
+                )
+                if matched_el is None:
+                    return None
+                if atype == "type_text":
+                    if "text" not in slots:
+                        return None
+                    replayed_actions.append(
+                        {
+                            "action": "type_text",
+                            "id": matched_el["id"],
+                            "text": slots["text"],
+                            "submit": bool(step.get("submit", True)),
+                        }
+                    )
+                elif atype == "click_id":
+                    count_val = int(slots.get("count", step.get("count", 1)))
+                    replayed_actions.append(
+                        {
+                            "action": "click_id",
+                            "id": matched_el["id"],
+                            "count": count_val,
+                        }
+                    )
+                elif atype == "hover":
+                    hover_act: dict[str, Any] = {"action": "hover", "id": matched_el["id"]}
+                    if step.get("duration_ms") is not None:
+                        hover_act["duration_ms"] = int(step["duration_ms"])
+                    replayed_actions.append(hover_act)
+                else:
+                    return None
 
-        matched_el: dict[str, Any] | None = None
-        for el in ui_elements:
-            el_role = str(el.get("role", ""))
-            if el_role not in compat_roles:
-                continue
-            el_text = str(el.get("text", "")).strip().lower()
-            if hint and hint in el_text:
-                matched_el = el
-                break
-            if abs(int(el.get("x", 0)) - ax) <= 90 and abs(int(el.get("y", 0)) - ay) <= 90:
-                matched_el = el
-                break
+            entry["hits"] = int(entry.get("hits", 0)) + 1
+            entry["updated_at"] = time.time()
+            self._save()
+            replayed_actions.append(
+                {"action": "done", "summary": f"已完成 ({len(replayed_actions)}步技能缓存)"}
+            )
+            return replayed_actions
 
+        # Legacy single-step compatibility path
+        matched_el = self._match_step_element(
+            ui_elements,
+            str(entry.get("role", "")),
+            str(entry.get("text_hint", "")),
+            int(entry.get("approx_x", 500)),
+            int(entry.get("approx_y", 500)),
+        )
         if matched_el is None:
             return None
 
@@ -436,6 +514,10 @@ class SkillCache:
         if not target_app:
             return False
 
+        collected_steps: list[dict[str, Any]] = []
+        primary_el: dict[str, Any] | None = None
+        primary_act: dict[str, Any] | None = None
+
         for h in reversed(history):
             act = h.get("action") or {}
             res = h.get("result") or {}
@@ -443,25 +525,67 @@ class SkillCache:
                 continue
             atype = act.get("action")
             tid = act.get("id")
-            if atype in ("type_text", "click_id") and tid is not None:
+            if atype in ("hover", "click_id", "type_text") and tid is not None:
                 elems = h.get("ui_elements") or fallback_ui_elements or []
                 el = next((e for e in elems if e.get("id") == tid), None)
                 if not el:
                     continue
-                self.skills[tpl_key] = {
-                    "app": target_app,
-                    "role": str(el.get("role", "input")),
+                step_rec: dict[str, Any] = {
+                    "action": atype,
+                    "role": str(el.get("role", "input" if atype == "type_text" else "button")),
                     "text_hint": str(el.get("text", "")).strip()[:32],
                     "approx_x": int(el.get("x", 500)),
                     "approx_y": int(el.get("y", 500)),
-                    "action_type": atype,
-                    "submit": bool(act.get("submit", True)),
-                    "hits": 1,
-                    "updated_at": time.time(),
                 }
-                self._save()
-                return True
-        return False
+                if atype == "click_id":
+                    step_rec["count"] = int(act.get("count", 1))
+                elif atype == "type_text":
+                    step_rec["submit"] = bool(act.get("submit", True))
+                elif atype == "hover" and act.get("duration_ms") is not None:
+                    step_rec["duration_ms"] = int(act.get("duration_ms", 220))
+
+                collected_steps.append(step_rec)
+                if primary_el is None and atype in ("type_text", "click_id"):
+                    primary_el = el
+                    primary_act = act
+                if len(collected_steps) >= 3:
+                    break
+            elif collected_steps:
+                break
+
+        if not collected_steps:
+            return False
+
+        collected_steps.reverse()
+        if primary_el is None or primary_act is None:
+            last_step = collected_steps[-1]
+            self.skills[tpl_key] = {
+                "app": target_app,
+                "role": last_step["role"],
+                "text_hint": last_step["text_hint"],
+                "approx_x": last_step["approx_x"],
+                "approx_y": last_step["approx_y"],
+                "action_type": last_step["action"],
+                "submit": bool(last_step.get("submit", True)),
+                "steps": collected_steps,
+                "hits": 1,
+                "updated_at": time.time(),
+            }
+        else:
+            self.skills[tpl_key] = {
+                "app": target_app,
+                "role": str(primary_el.get("role", "input")),
+                "text_hint": str(primary_el.get("text", "")).strip()[:32],
+                "approx_x": int(primary_el.get("x", 500)),
+                "approx_y": int(primary_el.get("y", 500)),
+                "action_type": primary_act.get("action"),
+                "submit": bool(primary_act.get("submit", True)),
+                "steps": collected_steps,
+                "hits": 1,
+                "updated_at": time.time(),
+            }
+        self._save()
+        return True
 
 
 def parse_compound_lookup_and_write(

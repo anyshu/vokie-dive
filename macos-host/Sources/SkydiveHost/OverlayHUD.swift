@@ -13,6 +13,8 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     var onToggleMute: ((Bool) -> Void)?
     var onToggleVoiceprint: (() -> Void)?
     var onSubmitInstruction: ((String) -> Void)?
+    var onToggleCursorless: ((Bool) -> Void)?
+    var onToggleDryRun: ((Bool) -> Void)?
 
     private var panel: NSPanel!
     private var vadDot: NSView!
@@ -28,6 +30,12 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     private var isMuted = false
     private var isAIRunningTask = false
+    private var isCursorless = false
+    private var isDryRun = false
+    private var statusItem: NSStatusItem?
+    private var cursorlessMenuItem: NSMenuItem?
+    private var dryRunMenuItem: NSMenuItem?
+    private var muteMenuItem: NSMenuItem?
     private var lastEscTime: TimeInterval = 0
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
@@ -50,10 +58,112 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     func show() {
         if panel == nil {
             buildPanel()
+            setupStatusBarItem()
             installGlobalEscMonitor()
             installPhysicalMouseTakeoverMonitor()
         }
         panel.orderFrontRegardless()
+    }
+
+    func togglePanelVisibility() {
+        if panel == nil {
+            show()
+            return
+        }
+        if panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    func updateModes(cursorless: Bool, dryRun: Bool) {
+        isCursorless = cursorless
+        isDryRun = dryRun
+        cursorlessMenuItem?.state = cursorless ? .on : .off
+        dryRunMenuItem?.state = dryRun ? .on : .off
+    }
+
+    private func refreshStatusBarTitle() {
+        if isAIRunningTask {
+            statusItem?.button?.title = "✦ Skydive ▶"
+        } else if isMuted {
+            statusItem?.button?.title = "✦ Skydive 🔇"
+        } else {
+            statusItem?.button?.title = "✦ Skydive"
+        }
+    }
+
+    private func setupStatusBarItem() {
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "✦ Skydive"
+
+        let menu = NSMenu()
+
+        let togglePanelItem = NSMenuItem(
+            title: "显示 / 隐藏悬浮窗",
+            action: #selector(handleMenuTogglePanel),
+            keyEquivalent: ""
+        )
+        togglePanelItem.target = self
+        menu.addItem(togglePanelItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let cursorlessItem = NSMenuItem(
+            title: "后台免移鼠模式 (Cursorless)",
+            action: #selector(handleMenuToggleCursorless),
+            keyEquivalent: ""
+        )
+        cursorlessItem.target = self
+        cursorlessItem.state = isCursorless ? .on : .off
+        menu.addItem(cursorlessItem)
+        cursorlessMenuItem = cursorlessItem
+
+        let dryRunItem = NSMenuItem(
+            title: "安全预演模式 (Dry-Run)",
+            action: #selector(handleMenuToggleDryRun),
+            keyEquivalent: ""
+        )
+        dryRunItem.target = self
+        dryRunItem.state = isDryRun ? .on : .off
+        menu.addItem(dryRunItem)
+        dryRunMenuItem = dryRunItem
+
+        menu.addItem(NSMenuItem.separator())
+
+        let muteItem = NSMenuItem(
+            title: "静音 / 取消静音 (Option+Space)",
+            action: #selector(handleMuteClicked),
+            keyEquivalent: ""
+        )
+        muteItem.target = self
+        muteItem.state = isMuted ? .on : .off
+        menu.addItem(muteItem)
+        muteMenuItem = muteItem
+
+        let stopItem = NSMenuItem(
+            title: "紧急停止 (Esc×2)",
+            action: #selector(handleStopClicked),
+            keyEquivalent: ""
+        )
+        stopItem.target = self
+        menu.addItem(stopItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let quitItem = NSMenuItem(
+            title: "退出 Skydive",
+            action: #selector(handleMenuQuit),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        item.menu = menu
+        statusItem = item
+        refreshStatusBarTitle()
     }
 
     private func buildPanel() {
@@ -266,9 +376,27 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         toggleMuteState()
     }
 
+    @objc private func handleMenuTogglePanel() {
+        togglePanelVisibility()
+    }
+
+    @objc private func handleMenuToggleCursorless() {
+        onToggleCursorless?(!isCursorless)
+    }
+
+    @objc private func handleMenuToggleDryRun() {
+        onToggleDryRun?(!isDryRun)
+    }
+
+    @objc private func handleMenuQuit() {
+        NSApplication.shared.terminate(nil)
+    }
+
     private func toggleMuteState() {
         isMuted.toggle()
         muteButton?.title = isMuted ? "Unmute" : "Mute"
+        muteMenuItem?.state = isMuted ? .on : .off
+        refreshStatusBarTitle()
         if isMuted {
             stopSpeakingImmediate()
         }
@@ -337,6 +465,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         pendingConfirmation: String? = nil
     ) {
         isAIRunningTask = (running != nil)
+        refreshStatusBarTitle()
         if !isAIRunningTask {
             humanMoveAccum = 0
             lastHumanMousePt = nil

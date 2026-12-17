@@ -1602,6 +1602,286 @@ def test_8_round1_system_fast_route_and_abort() -> None:
                 pass
 
 
+def test_9_round2_deixis_cursorless_and_multistep_skill() -> None:
+    print("\n=== Test 9: Round 2 Deixis Guide->Act (<5ms, 0-VLM), Cursorless Mode & Multi-Step SkillCache Macro ===")
+    from orchestrator import is_actionable_voice_command
+
+    assert is_actionable_voice_command("帮我点一下", ["Antigravity"], has_active_annotation=True)[0] is True
+    assert is_actionable_voice_command("开启", ["Antigravity"], has_recent_context=True)[0] is True
+    assert is_actionable_voice_command("开启", ["Antigravity"], has_recent_context=False, has_active_annotation=False)[0] is False
+
+    dummy_img = "/tmp/skydive_test9.jpg"
+    skill_path = Path("/tmp/skydive_test9_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+    Image.new("RGB", (640, 360), color=(235, 240, 245)).save(dummy_img)
+
+    vlm_counter = {"calls": 0}
+
+    class Round2MockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_sse(self, txt: str) -> None:
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': txt}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_POST(self):
+            vlm_counter["calls"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload.get("messages", [])
+            full_text = "\n".join(
+                p["text"]
+                for m in msgs
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            if "User Task: 导出按钮在哪" in full_text:
+                self._send_sse('{"actions": [{"action": "annotate", "id": 12, "label": "点这里导出"}, {"action": "done", "summary": "已标出导出按钮"}]}')
+            elif "User Task: 双击播放刘德华" in full_text:
+                self._send_sse('{"actions": [{"action": "hover", "id": 6}, {"action": "click_id", "id": 6, "count": 2}, {"action": "done", "summary": "已双击播放"}]}')
+            else:
+                self._send_sse('{"actions": [{"action": "done", "summary": "unexpected_vlm_fallback"}]}')
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), Round2MockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "1"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    async def _run_test9() -> None:
+        host_ws_ready = asyncio.Event()
+        clear_ann_received = asyncio.Event()
+        executed_actions: list[dict] = []
+        hud_states: list[dict] = []
+
+        async def mock_host() -> None:
+            async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                await ws.send(json.dumps({"type": "hello", "installed_apps": ["QQMusic", "Antigravity"]}))
+                host_ws_ready.set()
+                while True:
+                    raw = await ws.recv()
+                    msg = json.loads(raw)
+                    mtype = msg.get("type")
+                    if mtype == "clear_annotations":
+                        clear_ann_received.set()
+                    elif mtype == "hud_state":
+                        hud_states.append(msg)
+                    elif mtype == "observe_request":
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "observe_response",
+                                    "request_id": msg["request_id"],
+                                    "screenshot_path": dummy_img,
+                                    "raw_screenshot_path": dummy_img,
+                                    "screenshot_b64": "",
+                                    "stream_active": True,
+                                    "frontmost_app": "QQMusic",
+                                    "window_title": "QQMusic",
+                                    "installed_apps": ["QQMusic", "Antigravity"],
+                                    "ui_elements": [
+                                        {"id": 6, "source": "ax", "role": "button", "text": "刘德华 - 忘情水", "x": 300, "y": 300, "w": 220, "h": 34},
+                                        {"id": 12, "source": "ax", "role": "button", "text": "导出", "x": 520, "y": 140, "w": 70, "h": 30},
+                                    ],
+                                    "ocr_elements": [],
+                                }
+                            )
+                        )
+                    elif mtype == "execute_action":
+                        act = msg.get("action") or {}
+                        executed_actions.append(act)
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "execute_result",
+                                    "request_id": msg["request_id"],
+                                    "result": {"ok": True, "settled": True, "active_tiles": 1},
+                                }
+                            )
+                        )
+
+        host_task = asyncio.create_task(mock_host())
+        try:
+            await asyncio.wait_for(host_ws_ready.wait(), timeout=5.0)
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                # 9A: Guide -> Act Deixis Follow-Up
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "导出按钮在哪"})
+                for _ in range(40):
+                    st1 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st1["completed_history"]) >= 1:
+                        break
+                    await asyncio.sleep(0.05)
+                assert st1["completed_history"][0]["status"] == "completed"
+                assert any(a.get("action") == "annotate" and a.get("id") == 12 for a in executed_actions)
+
+                vlm_before_deixis = vlm_counter["calls"]
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "帮我点一下"})
+                await asyncio.wait_for(clear_ann_received.wait(), timeout=3.0)
+                for _ in range(40):
+                    st2 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st2["completed_history"]) >= 2:
+                        break
+                    await asyncio.sleep(0.05)
+                t_deixis = st2["completed_history"][1]
+                print(f"9A Deixis follow-up: elapsed={t_deixis['elapsed_ms']}ms, vlm_calls={t_deixis['vlm_calls']}, tags={t_deixis['accel_tags']}")
+                assert t_deixis["status"] == "completed"
+                assert t_deixis["vlm_calls"] == 0 and vlm_counter["calls"] == vlm_before_deixis
+                assert "deixis_followup" in t_deixis["accel_tags"]
+                assert any(a.get("action") == "click_id" and a.get("id") == 12 for a in executed_actions)
+
+                # 9B: Enable Cursorless Mode + Multi-Step 2-Step SkillCache Macro
+                r_mode = await client.post("http://127.0.0.1:18762/mode", json={"cursorless": True})
+                assert r_mode.status_code == 200 and r_mode.json()["cursorless"] is True
+                st_mode = (await client.get("http://127.0.0.1:18762/status")).json()
+                assert st_mode["cursorless"] is True
+                assert any(h.get("cursorless") is True for h in hud_states), "Expected hud_state broadcast with cursorless=True"
+
+                # Run #1: VLM teaches 2-step macro (hover #6 -> click_id #6 count=2 -> done)
+                vlm_before_macro = vlm_counter["calls"]
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "双击播放刘德华"})
+                for _ in range(40):
+                    st3 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st3["completed_history"]) >= 3:
+                        break
+                    await asyncio.sleep(0.05)
+                t_macro1 = st3["completed_history"][2]
+                assert t_macro1["status"] == "completed" and t_macro1["vlm_calls"] == 1
+                assert vlm_counter["calls"] == vlm_before_macro + 1
+
+                skills_resp = (await client.get("http://127.0.0.1:18762/skills")).json()
+                play_skill = skills_resp["skills"].get("play_media")
+                print(f"9B Run #1 compiled skill: {play_skill}")
+                assert play_skill is not None and len(play_skill.get("steps", [])) == 2
+
+                # Run #2: Instant 2-step replay with 0 VLM calls + cursorless=True forwarded
+                executed_before_r2 = len(executed_actions)
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "双击播放张学友"})
+                for _ in range(40):
+                    st4 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st4["completed_history"]) >= 4:
+                        break
+                    await asyncio.sleep(0.05)
+                t_macro2 = st4["completed_history"][3]
+                r2_actions = executed_actions[executed_before_r2:]
+                print(f"9B Run #2 replay: elapsed={t_macro2['elapsed_ms']}ms, vlm_calls={t_macro2['vlm_calls']}, tags={t_macro2['accel_tags']}, actions={r2_actions}")
+                assert t_macro2["status"] == "completed"
+                assert t_macro2["vlm_calls"] == 0 and vlm_counter["calls"] == vlm_before_macro + 1
+                assert "skill_cache" in t_macro2["accel_tags"]
+                assert t_macro2["elapsed_ms"] < 200, f"Expected replay <200ms, got {t_macro2['elapsed_ms']}ms"
+                assert any(a.get("action") == "hover" and a.get("id") == 6 for a in r2_actions)
+                assert any(
+                    a.get("action") == "click_id"
+                    and a.get("id") == 6
+                    and a.get("count") == 2
+                    and a.get("cursorless") is True
+                    for a in r2_actions
+                ), f"Expected cursorless click_id in replay, got {r2_actions}"
+        finally:
+            host_task.cancel()
+            try:
+                await host_task
+            except asyncio.CancelledError:
+                pass
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 9")
+
+        asyncio.run(_run_test9())
+
+        # 9C: Multi-step SkillCache unit checks (partial-match abort + type_text slot injection + invalidate)
+        from turbo_engine import SkillCache
+
+        sc_unit = SkillCache(cache_path=Path("/tmp/skydive_test9_unit_skills.json"))
+        sc_unit.clear()
+        elems_r1 = [
+            {"id": 1, "source": "ax", "role": "button", "text": "输入区", "x": 100, "y": 100},
+            {"id": 2, "source": "ax", "role": "input", "text": "Search...", "x": 300, "y": 100},
+        ]
+        saved = sc_unit.record_success(
+            "在 Antigravity 输入hello",
+            ["Antigravity"],
+            "Antigravity",
+            [
+                {"step": 1, "action": {"action": "hover", "id": 1}, "result": {"ok": True}, "ui_elements": elems_r1},
+                {"step": 2, "action": {"action": "type_text", "id": 2, "text": "hello", "submit": True}, "result": {"ok": True}, "ui_elements": elems_r1},
+            ],
+        )
+        assert saved is True and len(sc_unit.skills["app_type:antigravity"]["steps"]) == 2
+        # Missing step 1 element must abort replay (return None)
+        missing_replay = sc_unit.try_replay(
+            "在 Antigravity 输入world",
+            {"installed_apps": ["Antigravity"], "frontmost_app": "Antigravity", "ui_elements": [elems_r1[1]]},
+        )
+        assert missing_replay is None, "Expected partial-match multi-step replay to abort"
+        # Full match replays both steps and injects dynamic slots['text'] = 'world'
+        full_replay = sc_unit.try_replay(
+            "在 Antigravity 输入world",
+            {"installed_apps": ["Antigravity"], "frontmost_app": "Antigravity", "ui_elements": elems_r1},
+        )
+        assert full_replay is not None and len(full_replay) == 3
+        assert full_replay[0]["action"] == "hover" and full_replay[1]["action"] == "type_text" and full_replay[1]["text"] == "world"
+        assert sc_unit.invalidate("在 Antigravity 输入world", ["Antigravity"], "Antigravity") is True
+        assert "app_type:antigravity" not in sc_unit.skills
+        sc_unit.clear()
+        print("PASS: Test 9")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     test_1_swift_self_test()
     test_2_jev_worker()
@@ -1611,4 +1891,5 @@ if __name__ == "__main__":
     test_6_continuous_streaming_and_hardening()
     test_7_skydive_parity_and_self_healing()
     test_8_round1_system_fast_route_and_abort()
-    print("\nALL 8 TESTS PASSED!")
+    test_9_round2_deixis_cursorless_and_multistep_skill()
+    print("\nALL 9 TESTS PASSED!")

@@ -123,8 +123,9 @@ final class ActionExecutor {
                 return ["ok": false, "error": "Missing id for click_id"]
             }
             let count = Int(numberValue(actionDict["count"]) ?? 1.0)
+            let cursorless = (actionDict["cursorless"] as? Bool) ?? false
             let preferAX = (actionDict["prefer_ax"] as? Bool) ?? (ProcessInfo.processInfo.environment["SKYDIVE_PREFER_AX_PRESS"] == "1")
-            return await clickByID(Int(idVal), count: max(1, min(3, count)), waitSettle: waitSettle, preferAX: preferAX)
+            return await clickByID(Int(idVal), count: max(1, min(3, count)), waitSettle: waitSettle, preferAX: preferAX, cursorless: cursorless)
 
         case "click_text":
             let query = (actionDict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,7 +166,8 @@ final class ActionExecutor {
             let submit = (actionDict["submit"] as? Bool) ?? false
             let targetID = numberValue(actionDict["id"]).map { Int($0) }
             let replaceExplicit = actionDict["replace"] as? Bool
-            return await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit)
+            let cursorless = (actionDict["cursorless"] as? Bool) ?? false
+            return await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless)
 
         case "hotkey":
             let keys = actionDict["keys"] as? [String] ?? []
@@ -521,6 +523,7 @@ final class ActionExecutor {
         count: Int,
         waitSettle: Bool = false,
         preferAX: Bool = false,
+        cursorless: Bool = false,
         cancelGen: UInt64? = nil
     ) async -> [String: Any] {
         let gen = cancelGen ?? currentCancelGen()
@@ -537,9 +540,10 @@ final class ActionExecutor {
             OverlayHUD.shared.flashElementBox(el, captureRect: capRect, isWarning: false, duration: 0.22)
         }
 
-        if preferAX,
+        let roleAllowedForAX = cursorless || ["button", "link", "menu", "tab", "checkbox", "radio"].contains(el.role)
+        if (cursorless || preferAX),
            count == 1,
-           ["button", "link", "menu", "tab", "checkbox", "radio"].contains(el.role),
+           roleAllowedForAX,
            let axRef = ScreenObserver.shared.latestAXRef(for: targetID) {
             if isCancelled(since: gen) {
                 return abortedResult()
@@ -548,15 +552,17 @@ final class ActionExecutor {
             if AXUIElementPerformAction(axRef, kAXPressAction as CFString) == .success {
                 await MainActor.run {
                     OverlayHUD.shared.flashClickIndicator(at: pt)
-                    OverlayHUD.shared.updateCursorPill(at: pt, label: "直触 \(el.text.isEmpty ? "#\(targetID)" : el.text)")
+                    let pillPrefix = cursorless ? "后台直触 " : "直触 "
+                    OverlayHUD.shared.updateCursorPill(at: pt, label: pillPrefix + (el.text.isEmpty ? "#\(targetID)" : el.text))
                 }
                 var settled = false
                 if waitSettle {
                     settled = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 120, maxWaitMs: 600)
                 }
+                let detailPrefix = cursorless ? "cursorless_ax_pressed" : "ax_pressed"
                 return [
                     "ok": true,
-                    "detail": "ax_pressed #\(targetID) [\(el.role)] \(el.text)",
+                    "detail": "\(detailPrefix) #\(targetID) [\(el.role)] \(el.text)",
                     "settled": settled
                 ]
             }
@@ -617,8 +623,47 @@ final class ActionExecutor {
         }
     }
 
-    private func typeText(text: String, submit: Bool, targetID: Int? = nil, replaceExplicit: Bool? = nil) async -> [String: Any] {
+    private func typeText(
+        text: String,
+        submit: Bool,
+        targetID: Int? = nil,
+        replaceExplicit: Bool? = nil,
+        cursorless: Bool = false
+    ) async -> [String: Any] {
         let gen = currentCancelGen()
+        if cursorless,
+           let tid = targetID,
+           let axRef = ScreenObserver.shared.latestAXRef(for: tid) {
+            if isCancelled(since: gen) {
+                return abortedResult()
+            }
+            AXUIElementSetMessagingTimeout(axRef, 0.25)
+            AXUIElementSetAttributeValue(axRef, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            let setErr = AXUIElementSetAttributeValue(axRef, kAXValueAttribute as CFString, text as CFTypeRef)
+            if setErr == .success {
+                if let el = ScreenObserver.shared.latestElement(for: tid) {
+                    let pt = normalizedToScreenPoint(x: Double(el.x), y: Double(el.y))
+                    let capRect = ScreenObserver.shared.latestCaptureRect
+                    await MainActor.run {
+                        OverlayHUD.shared.flashElementBox(el, captureRect: capRect, isWarning: false, duration: 0.22)
+                        OverlayHUD.shared.updateCursorPill(at: pt, label: "后台输入 \(text.prefix(12))")
+                    }
+                }
+                if submit {
+                    if isCancelled(since: gen) {
+                        return abortedResult()
+                    }
+                    if AXUIElementPerformAction(axRef, kAXConfirmAction as CFString) != .success {
+                        let src = makeAIEventSource()
+                        postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true))
+                        postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false))
+                    }
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                }
+                return ["ok": true, "detail": "cursorless_ax_typed #\(tid) (\(text.count) chars, submit=\(submit))"]
+            }
+        }
+
         var shouldReplace = replaceExplicit ?? false
         if let tid = targetID {
             if replaceExplicit == nil,

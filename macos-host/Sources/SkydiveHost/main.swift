@@ -52,6 +52,12 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         OverlayHUD.shared.onSubmitInstruction = { [weak self] text in
             self?.sendJSON(["type": "manual_instruction", "text": text])
         }
+        OverlayHUD.shared.onToggleCursorless = { [weak self] enabled in
+            self?.sendJSON(["type": "set_mode", "cursorless": enabled])
+        }
+        OverlayHUD.shared.onToggleDryRun = { [weak self] enabled in
+            self?.sendJSON(["type": "set_mode", "dry_run": enabled])
+        }
     }
 
     private func refreshPermissionsAndStartSpeech() async {
@@ -194,6 +200,8 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             let vpEnrolled = json["voiceprint_enrolled"] as? Bool ?? false
             let vpArmed = json["voiceprint_armed"] as? Bool ?? false
             let pendingConfirm = json["pending_confirmation"] as? String
+            let cursorless = json["cursorless"] as? Bool ?? false
+            let dryRun = json["dry_run"] as? Bool ?? false
             let micOK = speechEngine.hasMicrophonePermission()
             let screenOK = ScreenObserver.shared.hasScreenCapturePermission()
             let axOK = ActionExecutor.shared.hasAccessibilityPermission()
@@ -202,6 +210,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 OverlayHUD.shared.updatePermissions(mic: micOK, screen: screenOK, ax: axOK)
                 OverlayHUD.shared.updateVAD(speechProb: speechProb, inSpeech: inSpeech)
                 OverlayHUD.shared.updateVoiceprint(enrolled: vpEnrolled, armed: vpArmed)
+                OverlayHUD.shared.updateModes(cursorless: cursorless, dryRun: dryRun)
                 OverlayHUD.shared.updateTasks(
                     running: running,
                     stepText: stepText,
@@ -232,6 +241,11 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
             Task { @MainActor in
                 OverlayHUD.shared.hideCursorPill()
+            }
+
+        case "clear_annotations":
+            Task { @MainActor in
+                OverlayHUD.shared.clearAnnotations()
             }
 
         case "preview_box":

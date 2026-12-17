@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, AsyncIterator
 
 import uvicorn
 import websockets
@@ -32,6 +32,10 @@ FILLER_WORDS = {"嗯", "啊", "呃", "哦", "哎", "额", "um", "uh"}
 STOP_COMMANDS = {"停", "停下", "停止", "取消", "别动", "停一下", "停止执行", "全部取消", "全部停止"}
 CONFIRM_YES = {"确认", "确定", "执行", "可以", "好的", "继续", "同意"}
 CONFIRM_NO = {"取消", "不要", "算了", "拒绝", "不执行"}
+DEIXIS_ACT_PHRASES = {
+    "点它", "点击它", "点一下", "点这个", "点击这个", "就点这个",
+    "打开它", "开启", "点开", "点开它", "就是这个", "按它", "按这个",
+}
 HIGH_RISK_KEYWORDS = (
     "删除", "移除", "清空废纸篓", "格式化", "支付", "付款", "转账",
     "确认购买", "提交订单", "注销", "rm -rf", "sudo rm",
@@ -117,6 +121,11 @@ class OrchestratorState:
         self.steer_instruction: str | None = None
         self.steer_event = asyncio.Event()
 
+        # Round 2: Deixis Guide->Act follow-up & Cursorless / Dry-Run modes
+        self.last_annotated_target: dict[str, Any] | None = None
+        self.cursorless: bool = os.environ.get("SKYDIVE_CURSORLESS", "0") == "1"
+        self.dry_run: bool = os.environ.get("SKYDIVE_DRY_RUN", "0") == "1"
+
 
 state = OrchestratorState()
 
@@ -135,6 +144,8 @@ def snapshot_dict() -> dict[str, Any]:
         "scratchpad": state.scratchpad,
         "recent_memory_count": len(state.session_memory),
         "skill_cache_count": len(skill_cache.skills),
+        "cursorless": state.cursorless,
+        "dry_run": state.dry_run,
         "prefetched_app": (
             state.prefetched_obs.get("frontmost_app")
             if state.prefetched_obs and (time.monotonic() - state.prefetched_ts) <= 3.5
@@ -175,6 +186,8 @@ async def broadcast_hud_state(force: bool = False) -> None:
             "voiceprint_enrolled": state.voiceprint_enrolled,
             "voiceprint_armed": state.voiceprint_armed,
             "pending_confirmation": state.pending_confirmation.get("description") if state.pending_confirmation else None,
+            "cursorless": state.cursorless,
+            "dry_run": state.dry_run,
         }
     )
 
@@ -234,6 +247,12 @@ def normalize_command(text: str) -> str:
     return text.strip().rstrip("。！!，,？? ")
 
 
+def _normalize_deixis_phrase(text: str) -> str:
+    cleaned = normalize_command(text)
+    cleaned = re.sub(r"^(?:请|帮我|麻烦你|麻烦|给我)+\s*", "", cleaned)
+    return normalize_command(cleaned)
+
+
 COMMAND_VERBS = (
     "打开", "启动", "切到", "切换", "关闭", "退出",
     "输入", "打字", "写", "发送", "搜索", "搜", "查找", "查一下", "查询",
@@ -251,6 +270,7 @@ def is_actionable_voice_command(
     installed_apps: list[str] | None = None,
     speaker_verified: bool = False,
     has_recent_context: bool = False,
+    has_active_annotation: bool | None = None,
 ) -> tuple[bool, str]:
     cleaned = normalize_command(text)
     cleaned = re.sub(r"^(?:哈喽|哈罗|hello|你好|嗨|喂)[，,\s]*", "", cleaned, flags=re.IGNORECASE).strip()
@@ -263,6 +283,12 @@ def is_actionable_voice_command(
     if cleaned in BARE_INCOMPLETE_TAILS:
         return False, "指令不完整"
     if speaker_verified and len(cleaned) <= 75:
+        return True, cleaned
+    ann_active = (
+        state.last_annotated_target is not None
+        and (time.monotonic() - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
+    ) if has_active_annotation is None else bool(has_active_annotation)
+    if (has_recent_context or ann_active) and _normalize_deixis_phrase(cleaned) in DEIXIS_ACT_PHRASES:
         return True, cleaned
     lower = cleaned.lower()
     starts_with_verb = any(lower.startswith(v) for v in ("打开", "启动", "切到", "切换", "搜索", "搜", "查找", "查", "播放", "点击", "输入", "帮我", "请", "把", "换", "点"))
@@ -338,11 +364,16 @@ async def commit_utterance(reason: str) -> None:
             return
 
     if os.environ.get("SKYDIVE_STRICT_VOICE_FILTER", "1") != "0":
+        has_ann = bool(
+            state.last_annotated_target is not None
+            and (time.monotonic() - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
+        )
         ok, result_or_reason = is_actionable_voice_command(
             cleaned,
             state.installed_apps,
             speaker_verified=bool(spk_verified is True),
             has_recent_context=bool(state.session_memory or state.scratchpad),
+            has_active_annotation=has_ann,
         )
         if not ok:
             print(f"[orchestrator] Ignored background chatter ({reason}, {result_or_reason}): {cleaned!r}", flush=True)
@@ -586,6 +617,43 @@ async def pause_briefly_if_user_speaking() -> None:
         await asyncio.sleep(min(0.05, rem))
 
 
+def _build_deixis_followup_actions(
+    ann: dict[str, Any],
+    ui_elements: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    ann_id = ann.get("id")
+    ann_text = str(ann.get("text", "")).strip()
+    matched: dict[str, Any] | None = None
+    if ann_id is not None:
+        matched = next(
+            (
+                e for e in ui_elements
+                if e.get("id") == ann_id and (not ann_text or str(e.get("text", "")).strip() == ann_text)
+            ),
+            None,
+        )
+    if matched is None and ann_text:
+        ann_low = ann_text.lower()
+        matched = next(
+            (e for e in ui_elements if str(e.get("text", "")).strip().lower() == ann_low),
+            None,
+        )
+    if matched is None and ann_id is not None:
+        matched = next((e for e in ui_elements if e.get("id") == ann_id), None)
+
+    if matched is not None:
+        click_act: dict[str, Any] = {"action": "click_id", "id": matched["id"], "count": 1}
+    elif ann.get("x") is not None and ann.get("y") is not None:
+        click_act = {"action": "click", "x": ann["x"], "y": ann["y"], "count": 1}
+    elif ann_id is not None:
+        click_act = {"action": "click_id", "id": ann_id, "count": 1}
+    else:
+        return None
+
+    target_desc = str(ann.get("label") or ann_text or "目标")
+    return [click_act, {"action": "done", "summary": f"已点击标注目标「{target_desc}」"}]
+
+
 async def task_runner_loop() -> None:
     base_max_steps = int(os.environ.get("SKYDIVE_MAX_STEPS", "6"))
     while True:
@@ -735,6 +803,34 @@ async def task_runner_loop() -> None:
                 last_result_settled = False
                 vlm_counted_this_step = False
                 skill_cache_for_attempt: Any = skill_cache
+                deixis_actions: list[dict[str, Any]] | None = None
+
+                if step_idx == 1 and state.last_annotated_target is not None:
+                    ann = state.last_annotated_target
+                    if (time.monotonic() - float(ann.get("ts", 0.0))) > 60.0:
+                        state.last_annotated_target = None
+                    elif _normalize_deixis_phrase(working_instruction) in DEIXIS_ACT_PHRASES:
+                        deixis_actions = _build_deixis_followup_actions(ann, ui_elements)
+                        if deixis_actions is not None:
+                            state.last_annotated_target = None
+                            await send_host_json({"type": "clear_annotations"})
+
+                async def _iter_step_actions(attempt_idx: int) -> AsyncIterator[tuple[dict[str, Any], str]]:
+                    if deixis_actions is not None and attempt_idx == 0:
+                        for d_act in deixis_actions:
+                            yield d_act, "deixis_followup"
+                        return
+                    async for act_item, tag_item in brain.decide_next_actions_stream(
+                        working_instruction,
+                        step_idx,
+                        history,
+                        screenshot_path,
+                        screen_info,
+                        session_context=session_context,
+                        skill_cache=skill_cache_for_attempt,
+                        cancel_event=state.cancel_current_event,
+                    ):
+                        yield act_item, tag_item
 
                 try:
                     for attempt in range(2):
@@ -742,16 +838,7 @@ async def task_runner_loop() -> None:
                         prev_exec_result: dict[str, Any] | None = None
                         need_skill_fallback = False
 
-                        async for action_obj, source_tag in brain.decide_next_actions_stream(
-                            working_instruction,
-                            step_idx,
-                            history,
-                            screenshot_path,
-                            screen_info,
-                            session_context=session_context,
-                            skill_cache=skill_cache_for_attempt,
-                            cancel_event=state.cancel_current_event,
-                        ):
+                        async for action_obj, source_tag in _iter_step_actions(attempt):
                             if state.cancel_current_event.is_set():
                                 task.status = "cancelled"
                                 finished = True
@@ -891,12 +978,26 @@ async def task_runner_loop() -> None:
                                     break
 
                             try:
-                                exec_payload = dict(action_obj)
-                                exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
-                                if act_name == "type_text" and "live_steer" in task.accel_tags and "replace" not in exec_payload:
-                                    exec_payload["replace"] = True
-                                exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=20.0)
-                                result_obj = exec_resp.get("result", exec_resp)
+                                if state.dry_run and act_name in (
+                                    "click_id", "click", "click_text", "right_click", "drag",
+                                    "type_text", "hotkey", "open_app", "open_url", "system_volume", "scroll",
+                                ):
+                                    if "dry_run" not in task.accel_tags:
+                                        task.accel_tags.append("dry_run")
+                                    tid = action_obj.get("id")
+                                    preview_el = next((e for e in ui_elements if e.get("id") == tid), None) if tid is not None else None
+                                    if preview_el is not None:
+                                        await send_host_json({"type": "preview_box", "element": preview_el, "color": "cyan", "duration": 0.8})
+                                    result_obj = {"ok": True, "dry_run": True, "settled": True, "detail": f"dry_run skipped {act_name}"}
+                                else:
+                                    exec_payload = dict(action_obj)
+                                    exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
+                                    if state.cursorless and act_name in ("click_id", "type_text"):
+                                        exec_payload["cursorless"] = True
+                                    if act_name == "type_text" and "live_steer" in task.accel_tags and "replace" not in exec_payload:
+                                        exec_payload["replace"] = True
+                                    exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=20.0)
+                                    result_obj = exec_resp.get("result", exec_resp)
                             except Exception as exc:
                                 result_obj = {"ok": False, "error": str(exc)}
 
@@ -913,6 +1014,17 @@ async def task_runner_loop() -> None:
                             last_result_settled = bool(isinstance(result_obj, dict) and result_obj.get("settled"))
 
                             if act_name == "annotate" and isinstance(result_obj, dict) and result_obj.get("ok") is not False:
+                                ann_id = action_obj.get("id")
+                                ann_el = next((e for e in ui_elements if e.get("id") == ann_id), None) if ann_id is not None else None
+                                state.last_annotated_target = {
+                                    "id": ann_id,
+                                    "x": ann_el.get("x") if ann_el else action_obj.get("x"),
+                                    "y": ann_el.get("y") if ann_el else action_obj.get("y"),
+                                    "text": str(ann_el.get("text", "")) if ann_el else "",
+                                    "label": str(action_obj.get("label", "")),
+                                    "app": last_frontmost_app,
+                                    "ts": time.monotonic(),
+                                }
                                 await send_host_json(
                                     {"type": "voice_say", "text": str(action_obj.get("label", "在这里"))[:18]}
                                 )
@@ -1105,6 +1217,21 @@ async def post_confirm(body: ConfirmBody) -> dict[str, Any]:
     return {"ok": False, "detail": "No pending confirmation"}
 
 
+class ModeBody(BaseModel):
+    cursorless: bool | None = None
+    dry_run: bool | None = None
+
+
+@app.post("/mode")
+async def post_mode(body: ModeBody) -> dict[str, Any]:
+    if body.cursorless is not None:
+        state.cursorless = bool(body.cursorless)
+    if body.dry_run is not None:
+        state.dry_run = bool(body.dry_run)
+    await broadcast_hud_state(force=True)
+    return {"ok": True, "cursorless": state.cursorless, "dry_run": state.dry_run}
+
+
 @app.get("/voiceprint")
 async def get_voiceprint() -> dict[str, Any]:
     await sync_voiceprint_status()
@@ -1202,6 +1329,12 @@ async def host_ws(ws: WebSocket) -> None:
                         print(f"[orchestrator] toggle_voiceprint failed: {exc}", flush=True)
                 elif mtype == "emergency_stop":
                     await trigger_stop(clear_queue=False, reason=str(data.get("reason", "hud_or_esc")))
+                elif mtype == "set_mode":
+                    if data.get("cursorless") is not None:
+                        state.cursorless = bool(data["cursorless"])
+                    if data.get("dry_run") is not None:
+                        state.dry_run = bool(data["dry_run"])
+                    await broadcast_hud_state(force=True)
                 elif mtype in ("observe_response", "execute_result"):
                     req_id = str(data.get("request_id", ""))
                     fut = state.pending_requests.get(req_id)
