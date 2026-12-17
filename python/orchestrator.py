@@ -58,6 +58,9 @@ class TaskItem:
     vlm_calls: int = 0
     fast_hits: int = 0
     elapsed_ms: int = 0
+    observe_ms: int = 0
+    ttfa_ms: int = 0
+    exec_ms: int = 0
     accel_tags: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
 
@@ -73,6 +76,9 @@ class TaskItem:
             "vlm_calls": self.vlm_calls,
             "fast_hits": self.fast_hits,
             "elapsed_ms": self.elapsed_ms,
+            "observe_ms": self.observe_ms,
+            "ttfa_ms": self.ttfa_ms,
+            "exec_ms": self.exec_ms,
             "accel_tags": self.accel_tags,
             "created_at": self.created_at,
         }
@@ -154,6 +160,82 @@ def snapshot_dict() -> dict[str, Any]:
         "running_task": state.running_task.to_dict() if state.running_task else None,
         "queued_tasks": [t.to_dict() for t in state.queued_items],
         "completed_history": [t.to_dict() for t in state.completed_history[-10:]],
+    }
+
+
+DRY_RUN_INTERCEPTED_ACTIONS = (
+    "click_id", "click", "click_text", "right_click", "drag", "hover",
+    "type_text", "hotkey", "open_app", "open_url", "system_volume", "scroll",
+)
+
+
+def _resolve_dry_run_preview_element(
+    act_name: str,
+    action_obj: dict[str, Any],
+    ui_elements: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Resolve or synthesize a preview bounding box for dry-run visualization."""
+    tid = action_obj.get("id")
+    preview_el: dict[str, Any] | None = None
+    if act_name in ("click_id", "type_text", "hover", "right_click", "drag") and tid is not None:
+        preview_el = next((e for e in ui_elements if e.get("id") == tid), None)
+    elif act_name == "click_text":
+        q_text = str(action_obj.get("text", "")).strip().lower()
+        if q_text:
+            matches = [e for e in ui_elements if q_text in str(e.get("text", "")).lower()]
+            if matches:
+                idx = int(action_obj.get("index", 0) or 0)
+                preview_el = matches[idx] if 0 <= idx < len(matches) else matches[0]
+    if preview_el is None and (act_name == "click" or tid is None):
+        px = int(action_obj["x"]) if action_obj.get("x") is not None else 500
+        py = int(action_obj["y"]) if action_obj.get("y") is not None else 500
+        preview_el = {
+            "id": 0,
+            "source": "dry_run",
+            "role": "target",
+            "text": str(act_name),
+            "x": px,
+            "y": py,
+            "w": 64,
+            "h": 36,
+        }
+    return preview_el
+
+
+def _percentile_ms(values: list[int], pct: float) -> int:
+    if not values:
+        return 0
+    s = sorted(values)
+    if len(s) == 1:
+        return int(s[0])
+    idx = int(round((pct / 100.0) * (len(s) - 1)))
+    idx = max(0, min(len(s) - 1, idx))
+    return int(s[idx])
+
+
+def metrics_dict() -> dict[str, Any]:
+    """Compute Doherty-threshold phased latency telemetry from completed_history."""
+    completed = [t for t in state.completed_history if t.status == "completed"]
+    completed_count = len(completed)
+    zero_vlm_count = sum(1 for t in completed if t.vlm_calls == 0)
+    zero_vlm_ratio = round(zero_vlm_count / completed_count, 4) if completed_count > 0 else 0.0
+    ttfa_vals = [t.ttfa_ms for t in completed]
+    elapsed_vals = [t.elapsed_ms for t in completed]
+    observe_vals = [t.observe_ms for t in completed]
+    exec_vals = [t.exec_ms for t in completed]
+    return {
+        "completed_count": completed_count,
+        "zero_vlm_count": zero_vlm_count,
+        "zero_vlm_ratio": zero_vlm_ratio,
+        "ttfa_p50_ms": _percentile_ms(ttfa_vals, 50),
+        "ttfa_p95_ms": _percentile_ms(ttfa_vals, 95),
+        "elapsed_p50_ms": _percentile_ms(elapsed_vals, 50),
+        "elapsed_p95_ms": _percentile_ms(elapsed_vals, 95),
+        "observe_p50_ms": _percentile_ms(observe_vals, 50),
+        "exec_p50_ms": _percentile_ms(exec_vals, 50),
+        "skill_cache_count": len(skill_cache.skills),
+        "cursorless": state.cursorless,
+        "dry_run": state.dry_run,
     }
 
 
@@ -694,6 +776,7 @@ async def task_runner_loop() -> None:
             last_frontmost_app = ""
             last_ui_elements: list[dict[str, Any]] = []
             finished = False
+            ttfa_recorded = False
             max_steps = base_max_steps
             step_idx = 1
 
@@ -742,12 +825,15 @@ async def task_runner_loop() -> None:
                         task.accel_tags.append("speculative_prewarm")
                 else:
                     state.prefetched_obs = None
+                    t_obs0 = time.monotonic()
                     try:
                         obs = await host_rpc("observe_request", extra=obs_extra or None, timeout=15.0)
                     except Exception as exc:
+                        task.observe_ms += max(0, int((time.monotonic() - t_obs0) * 1000))
                         task.status = "failed"
                         task.summary = f"Observe failed: {exc}"
                         break
+                    task.observe_ms += max(0, int((time.monotonic() - t_obs0) * 1000))
 
                 if state.cancel_current_event.is_set():
                     task.status = "cancelled"
@@ -914,7 +1000,12 @@ async def task_runner_loop() -> None:
                                 )
                                 if len(state.session_memory) > 5:
                                     del state.session_memory[:-5]
-                                if task.vlm_calls > 0 and os.environ.get("SKYDIVE_SKILL_CACHE", "1") != "0":
+                                if (
+                                    task.vlm_calls > 0
+                                    and not state.dry_run
+                                    and "dry_run" not in task.accel_tags
+                                    and os.environ.get("SKYDIVE_SKILL_CACHE", "1") != "0"
+                                ):
                                     skill_cache.record_success(
                                         working_instruction,
                                         state.installed_apps,
@@ -978,16 +1069,15 @@ async def task_runner_loop() -> None:
                                     break
 
                             try:
-                                if state.dry_run and act_name in (
-                                    "click_id", "click", "click_text", "right_click", "drag",
-                                    "type_text", "hotkey", "open_app", "open_url", "system_volume", "scroll",
-                                ):
+                                if not ttfa_recorded:
+                                    task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
+                                    ttfa_recorded = True
+                                if state.dry_run and act_name in DRY_RUN_INTERCEPTED_ACTIONS:
                                     if "dry_run" not in task.accel_tags:
                                         task.accel_tags.append("dry_run")
-                                    tid = action_obj.get("id")
-                                    preview_el = next((e for e in ui_elements if e.get("id") == tid), None) if tid is not None else None
+                                    preview_el = _resolve_dry_run_preview_element(str(act_name), action_obj, ui_elements)
                                     if preview_el is not None:
-                                        await send_host_json({"type": "preview_box", "element": preview_el, "color": "cyan", "duration": 0.8})
+                                        await send_host_json({"type": "preview_box", "element": preview_el, "color": "cyan", "duration": 0.9})
                                     result_obj = {"ok": True, "dry_run": True, "settled": True, "detail": f"dry_run skipped {act_name}"}
                                 else:
                                     exec_payload = dict(action_obj)
@@ -996,7 +1086,11 @@ async def task_runner_loop() -> None:
                                         exec_payload["cursorless"] = True
                                     if act_name == "type_text" and "live_steer" in task.accel_tags and "replace" not in exec_payload:
                                         exec_payload["replace"] = True
-                                    exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=20.0)
+                                    t_exec0 = time.monotonic()
+                                    try:
+                                        exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=20.0)
+                                    finally:
+                                        task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
                                     result_obj = exec_resp.get("result", exec_resp)
                             except Exception as exc:
                                 result_obj = {"ok": False, "error": str(exc)}
@@ -1179,6 +1273,11 @@ async def on_shutdown() -> None:
 @app.get("/status")
 async def get_status() -> dict[str, Any]:
     return snapshot_dict()
+
+
+@app.get("/metrics")
+async def get_metrics() -> dict[str, Any]:
+    return metrics_dict()
 
 
 class EnqueueBody(BaseModel):

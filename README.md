@@ -75,6 +75,30 @@
 - **快捷静音与随时打断**：按 **`Option + Space`** 一键静音/取消静音；说 **「停下」 / 「停止」 / 「取消」**（说 **「全部取消」** 可清空队列），或**连按两次 `Esc`**，或点击 HUD `Stop` 随时中断。
 - **高危操作确认**：当系统准备点击删除、支付等高危按钮时，目标框会变红并提示确认，说 **「确认」** 继续，说 **「取消」** 中止。
 
+## Round 1–3 新增能力说明
+- **Zero-VLM 系统快捷键与音量控制（`sys_fast_route`）**：诸如「刷新页面」「复制」「粘贴」「撤销」「切窗口」「调大/调小音量」「静音」等指令 0 次 VLM 往返、本地毫秒级直达系统快捷键与 CoreAudio/AppleScript 音量控制；同时 `/stop` 在 `< 50 ms` 内原子下发 `abort_execution` 并中止在途任务。
+- **`Guide -> Act` 指代直点**：先问「导出按钮在哪」触发 `annotate` 圈画指引并播报提示，随后直接说「点它」「点一下」「帮我点一下」即可零 VLM 瞬时点击刚标注的控件（`deixis_followup`）。
+- **状态栏菜单与后台 `Cursorless` 模式**：macOS 顶部状态栏新增原生控制菜单，支持一键切换 **`Cursorless` 后台直点模式**（优先通过 `kAXPressAction` / `AXValue` 无光标直接触发控件，不抢占物理鼠标）。
+- **多步技能宏（Multi-Step SkillCache）**：自动把 `hover -> click_id`、`hover -> type_text` 等多步成功轨迹编译为参数化多步宏，第 2 次起 0 次 VLM 毫秒级回放；任意前置控件缺失时自动安全中止并回退。
+- **安全 `Dry-Run` 预演模式**：通过状态栏、`POST /mode {"dry_run": true}` 或 `SKYDIVE_DRY_RUN=1` 开启；拦截所有输入/系统动作，仅在屏幕渲染青色预演框（`preview_box`），绝不真实点击，且**不会污染 `SkillCache`**。
+- **Doherty 阈值分阶段耗时遥测（`GET /metrics`）**：按任务记录 `observe_ms`、`ttfa_ms`（Time-To-First-Action）、`exec_ms` 与 `elapsed_ms`，并通过 `GET /metrics` 实时输出 `zero_vlm_ratio` 与 `P50 / P95` 分位统计。
+- **原生 MCP Stdio Server（`python/mcp_server.py`）**：零额外依赖（仅标准库 + `httpx`）的 JSON-RPC 2.0 MCP 服务，暴露 `skydive_status`、`skydive_enqueue`、`skydive_stop`、`skydive_set_mode`、`skydive_metrics` 5 个工具，可直接接入 Antigravity / Claude Code / Cursor：
+  ```json
+  {
+    "mcpServers": {
+      "skydive-macos": {
+        "command": "/opt/homebrew/anaconda3/envs/skydive-mvp/bin/python",
+        "args": [
+          "/Users/hc/.gemini/antigravity/scratch/skydive-mvp/python/mcp_server.py"
+        ],
+        "env": {
+          "SKYDIVE_ORCHESTRATOR_HTTP": "http://127.0.0.1:18762"
+        }
+      }
+    }
+  }
+  ```
+
 ## 运行自动化测试
 
 ```bash

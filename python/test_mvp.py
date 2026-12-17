@@ -790,7 +790,7 @@ def test_6_continuous_streaming_and_hardening() -> None:
             if "旧内容" in user_txt:
                 # Slow enough for user to steer mid-flight during hover/wait
                 self._send_sse_delta('{"actions": [{"action": "hover", "id": 12, "duration_ms": 600}, ')
-                time.sleep(1.5)
+                time.sleep(2.2)
                 try:
                     self._send_sse_delta('{"action": "type_text", "id": 12, "text": "旧内容"}, {"action": "done", "summary": "done"}]}')
                     self.wfile.write(b"data: [DONE]\n\n")
@@ -1882,6 +1882,424 @@ def test_9_round2_deixis_cursorless_and_multistep_skill() -> None:
                 pass
 
 
+def test_10_round3_dry_run_telemetry_and_mcp() -> None:
+    print("\n=== Test 10: Round 3 Dry-Run Preview & Cache Guard, Doherty /metrics, and Native MCP Stdio Server ===")
+    dummy_img = "/tmp/skydive_test10.jpg"
+    skill_path = Path("/tmp/skydive_test10_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+    Image.new("RGB", (640, 360), color=(235, 240, 245)).save(dummy_img)
+
+    vlm_counter = {"calls": 0}
+
+    class Round3MockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_sse(self, txt: str) -> None:
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': txt}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_POST(self):
+            vlm_counter["calls"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload.get("messages", [])
+            full_text = "\n".join(
+                p["text"]
+                for m in msgs
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            if "User Task: 预览点击导出" in full_text:
+                self._send_sse(
+                    '{"actions": ['
+                    '{"action": "hover", "id": 12}, '
+                    '{"action": "click_id", "id": 12}, '
+                    '{"action": "click", "x": 320, "y": 220}, '
+                    '{"action": "done", "summary": "dry_run_preview_done"}'
+                    ']}'
+                )
+            elif "User Task: 单chunk五动作上限测试" in full_text:
+                self._send_sse(
+                    '{"actions": ['
+                    '{"action": "hover", "id": 12}, '
+                    '{"action": "hover", "id": 12}, '
+                    '{"action": "type_text", "id": 12, "text": "batch4"}, '
+                    '{"action": "done", "summary": "batch4_done"}, '
+                    '{"action": "click_id", "id": 99}'
+                    ']}'
+                )
+            else:
+                self._send_sse('{"actions": [{"action": "done", "summary": "unexpected_vlm_fallback"}]}')
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), Round3MockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "1"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    async def _run_test10() -> None:
+        host_ws_ready = asyncio.Event()
+        preview_boxes: list[dict] = []
+        executed_actions: list[dict] = []
+
+        async def mock_host() -> None:
+            async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                await ws.send(json.dumps({"type": "hello", "installed_apps": ["Google Chrome", "Antigravity"]}))
+                host_ws_ready.set()
+                while True:
+                    raw = await ws.recv()
+                    msg = json.loads(raw)
+                    mtype = msg.get("type")
+                    if mtype == "preview_box":
+                        preview_boxes.append(msg)
+                    elif mtype == "observe_request":
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "observe_response",
+                                    "request_id": msg["request_id"],
+                                    "screenshot_path": dummy_img,
+                                    "raw_screenshot_path": dummy_img,
+                                    "screenshot_b64": "",
+                                    "stream_active": True,
+                                    "frontmost_app": "Google Chrome",
+                                    "window_title": "Test",
+                                    "installed_apps": ["Google Chrome", "Antigravity"],
+                                    "ui_elements": [
+                                        {"id": 12, "source": "ax", "role": "button", "text": "导出", "x": 520, "y": 140, "w": 70, "h": 30},
+                                    ],
+                                    "ocr_elements": [],
+                                }
+                            )
+                        )
+                    elif mtype == "execute_action":
+                        act = msg.get("action") or {}
+                        executed_actions.append(act)
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "execute_result",
+                                    "request_id": msg["request_id"],
+                                    "result": {"ok": True, "settled": True, "active_tiles": 1},
+                                }
+                            )
+                        )
+
+        host_task = asyncio.create_task(mock_host())
+        mcp_proc: subprocess.Popen[str] | None = None
+        try:
+            await asyncio.wait_for(host_ws_ready.wait(), timeout=5.0)
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                # 10A: Dry-Run Preview + No SkillCache Pollution + Doherty /metrics
+                r_dry = await client.post("http://127.0.0.1:18762/mode", json={"dry_run": True})
+                assert r_dry.status_code == 200 and r_dry.json()["dry_run"] is True
+
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "预览点击导出"})
+                st1: dict = {}
+                for _ in range(40):
+                    st1 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st1["completed_history"]) >= 1:
+                        break
+                    await asyncio.sleep(0.05)
+
+                t_dry = st1["completed_history"][0]
+                print(
+                    f"10A Dry-Run task: status={t_dry['status']}, ttfa_ms={t_dry['ttfa_ms']}, "
+                    f"observe_ms={t_dry['observe_ms']}, exec_ms={t_dry['exec_ms']}, tags={t_dry['accel_tags']}, "
+                    f"previews={len(preview_boxes)}, executed={len(executed_actions)}"
+                )
+                assert t_dry["status"] == "completed"
+                assert t_dry["vlm_calls"] == 1
+                assert "dry_run" in t_dry["accel_tags"]
+                assert t_dry["ttfa_ms"] >= 0 and t_dry["observe_ms"] >= 0 and t_dry["exec_ms"] == 0
+                assert len(executed_actions) == 0, f"Expected 0 execute_action in dry_run, got {executed_actions}"
+                assert len(preview_boxes) >= 3, f"Expected >=3 preview_box events, got {len(preview_boxes)}"
+                assert all(p.get("color") == "cyan" and p.get("duration") == 0.9 for p in preview_boxes)
+                assert any((p.get("element") or {}).get("id") == 12 for p in preview_boxes)
+                assert any(
+                    (p.get("element") or {}).get("source") == "dry_run"
+                    and (p.get("element") or {}).get("x") == 320
+                    and (p.get("element") or {}).get("y") == 220
+                    for p in preview_boxes
+                ), f"Expected coordinate dry_run preview box in {preview_boxes}"
+
+                from orchestrator import _resolve_dry_run_preview_element
+                sample_elems = [{"id": 12, "source": "ax", "role": "button", "text": "导出", "x": 520, "y": 140, "w": 70, "h": 30}]
+                el_ct = _resolve_dry_run_preview_element("click_text", {"action": "click_text", "text": "导出"}, sample_elems)
+                assert el_ct is not None and el_ct["id"] == 12
+                el_tt = _resolve_dry_run_preview_element("type_text", {"action": "type_text", "text": "hi"}, sample_elems)
+                assert el_tt is not None and el_tt["source"] == "dry_run" and el_tt["x"] == 500 and el_tt["y"] == 500
+
+                skills_after_dry = (await client.get("http://127.0.0.1:18762/skills")).json()
+                assert skills_after_dry["count"] == 0, f"Dry-run polluted SkillCache: {skills_after_dry}"
+
+                # Disable dry_run and run a zero-VLM sys_fast_route task
+                r_live = await client.post("http://127.0.0.1:18762/mode", json={"dry_run": False})
+                assert r_live.status_code == 200 and r_live.json()["dry_run"] is False
+
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "调大音量"})
+                st2: dict = {}
+                for _ in range(40):
+                    st2 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    if len(st2["completed_history"]) >= 2:
+                        break
+                    await asyncio.sleep(0.05)
+                t_fast = st2["completed_history"][1]
+                assert t_fast["status"] == "completed" and t_fast["vlm_calls"] == 0
+                assert "sys_fast_route" in t_fast["accel_tags"]
+                assert len(executed_actions) == 1 and executed_actions[0].get("action") == "system_volume"
+
+                metrics_10a = (await client.get("http://127.0.0.1:18762/metrics")).json()
+                print(f"10A GET /metrics: {metrics_10a}")
+                assert metrics_10a["completed_count"] == 2
+                assert metrics_10a["zero_vlm_count"] == 1
+                assert metrics_10a["zero_vlm_ratio"] == 0.5
+                for key in ("ttfa_p50_ms", "ttfa_p95_ms", "elapsed_p50_ms", "elapsed_p95_ms", "observe_p50_ms", "exec_p50_ms"):
+                    assert isinstance(metrics_10a[key], int) and metrics_10a[key] >= 0
+                assert metrics_10a["skill_cache_count"] == 0
+                assert metrics_10a["cursorless"] is False and metrics_10a["dry_run"] is False
+
+            # 10B: Native MCP Stdio Server Handshake & Tool Execution
+            mcp_py = "/opt/homebrew/anaconda3/envs/skydive-mvp/bin/python"
+            if not Path(mcp_py).exists():
+                mcp_py = sys.executable
+            mcp_env = os.environ.copy()
+            mcp_env["SKYDIVE_ORCHESTRATOR_HTTP"] = "http://127.0.0.1:18762"
+            mcp_proc = subprocess.Popen(
+                [mcp_py, str(PY_DIR / "mcp_server.py")],
+                env=mcp_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            assert mcp_proc.stdin is not None and mcp_proc.stdout is not None
+
+            def mcp_rpc(req_obj: dict) -> dict | None:
+                assert mcp_proc is not None and mcp_proc.stdin is not None and mcp_proc.stdout is not None
+                mcp_proc.stdin.write(json.dumps(req_obj, ensure_ascii=False) + "\n")
+                mcp_proc.stdin.flush()
+                if "id" not in req_obj:
+                    return None
+                line = mcp_proc.stdout.readline()
+                assert line, "MCP server closed stdout unexpectedly"
+                resp = json.loads(line)
+                assert resp.get("jsonrpc") == "2.0"
+                assert resp.get("id") == req_obj["id"]
+                assert "error" not in resp, f"Unexpected MCP JSON-RPC error: {resp}"
+                return resp
+
+            # 1. initialize
+            r_init = await asyncio.to_thread(
+                mcp_rpc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test10-client", "version": "1.0"},
+                    },
+                },
+            )
+            assert r_init is not None
+            assert r_init["result"]["protocolVersion"] == "2024-11-05"
+            assert r_init["result"]["serverInfo"]["name"] == "skydive-macos"
+
+            # 2. notifications/initialized (no id -> no response)
+            assert await asyncio.to_thread(mcp_rpc, {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+
+            # 3. tools/list
+            r_tools = await asyncio.to_thread(mcp_rpc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            assert r_tools is not None
+            tool_names = {t["name"] for t in r_tools["result"]["tools"]}
+            assert tool_names == {
+                "skydive_status",
+                "skydive_enqueue",
+                "skydive_stop",
+                "skydive_set_mode",
+                "skydive_metrics",
+            }, f"Unexpected MCP tools: {tool_names}"
+
+            # 4. skydive_set_mode(cursorless=True, dry_run=False)
+            r_mode = await asyncio.to_thread(
+                mcp_rpc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "skydive_set_mode",
+                        "arguments": {"cursorless": True, "dry_run": False},
+                    },
+                },
+            )
+            assert r_mode is not None and r_mode["result"]["isError"] is False, f"Unexpected mode error: {r_mode}"
+            mode_data = json.loads(r_mode["result"]["content"][0]["text"])
+            assert mode_data["cursorless"] is True and mode_data["dry_run"] is False
+
+            # 5. skydive_enqueue(instruction="刷新页面", wait=True, timeout_sec=10)
+            vlm_before_mcp = vlm_counter["calls"]
+            r_enq = await asyncio.to_thread(
+                mcp_rpc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "skydive_enqueue",
+                        "arguments": {"instruction": "刷新页面", "wait": True, "timeout_sec": 10},
+                    },
+                },
+            )
+            assert r_enq is not None and r_enq["result"]["isError"] is False, f"Unexpected enqueue error: {r_enq}"
+            enq_data = json.loads(r_enq["result"]["content"][0]["text"])
+            mcp_task = enq_data["task"]
+            print(f"10B MCP skydive_enqueue result: {mcp_task}")
+            assert mcp_task["status"] == "completed"
+            assert mcp_task["vlm_calls"] == 0 and vlm_counter["calls"] == vlm_before_mcp
+            assert "sys_fast_route" in mcp_task["accel_tags"]
+
+            # 6. skydive_metrics()
+            r_metrics = await asyncio.to_thread(
+                mcp_rpc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "skydive_metrics", "arguments": {}},
+                },
+            )
+            assert r_metrics is not None and r_metrics["result"]["isError"] is False, f"Unexpected metrics error: {r_metrics}"
+            metrics_payload = json.loads(r_metrics["result"]["content"][0]["text"])
+            print(f"10B MCP skydive_metrics result: {metrics_payload}")
+            assert metrics_payload["metrics"]["completed_count"] == 3
+            assert metrics_payload["metrics"]["zero_vlm_count"] == 2
+            assert metrics_payload["metrics"]["cursorless"] is True
+            assert metrics_payload["metrics"]["dry_run"] is False
+            assert metrics_payload["skills"]["count"] == 0
+
+            mcp_proc.stdin.close()
+            rc = mcp_proc.wait(timeout=5)
+            assert rc == 0, f"MCP server exited with code {rc}"
+        finally:
+            if mcp_proc is not None and mcp_proc.poll() is None:
+                mcp_proc.terminate()
+                try:
+                    mcp_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    mcp_proc.kill()
+            host_task.cancel()
+            try:
+                await host_task
+            except asyncio.CancelledError:
+                pass
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 10")
+
+        asyncio.run(_run_test10())
+
+        # 10C: Single-chunk SSE stream with >=4 actions must yield all 4 in order without dropping 2..4
+        from vlm_brain import VLMBrain
+
+        old_vlm_env = {k: os.environ.get(k) for k in ("SKYDIVE_VLM_BACKEND", "SKYDIVE_VLM_URL", "SKYDIVE_VLM_MODEL", "SKYDIVE_FAST_GROUND")}
+        try:
+            os.environ["SKYDIVE_VLM_BACKEND"] = "vllm"
+            os.environ["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+            os.environ["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+            os.environ["SKYDIVE_FAST_GROUND"] = "0"
+            test_brain = VLMBrain()
+
+            async def _run_10c() -> list[dict]:
+                out: list[dict] = []
+                async for act, _tag in test_brain.decide_next_actions_stream(
+                    "单chunk五动作上限测试",
+                    1,
+                    [],
+                    dummy_img,
+                    {
+                        "frontmost_app": "Google Chrome",
+                        "window_title": "Test",
+                        "installed_apps": ["Google Chrome"],
+                        "ui_elements": [{"id": 12, "source": "ax", "role": "button", "text": "导出", "x": 520, "y": 140}],
+                    },
+                ):
+                    out.append(act)
+                return out
+
+            streamed_acts = asyncio.run(_run_10c())
+            act_names = [a.get("action") for a in streamed_acts]
+            print(f"10C Single-chunk >=4 actions stream result: {act_names}")
+            assert act_names == ["hover", "hover", "type_text", "done"], f"Expected 4 actions in order, got {streamed_acts}"
+        finally:
+            for k, v in old_vlm_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        print("PASS: Test 10")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     test_1_swift_self_test()
     test_2_jev_worker()
@@ -1892,4 +2310,5 @@ if __name__ == "__main__":
     test_7_skydive_parity_and_self_healing()
     test_8_round1_system_fast_route_and_abort()
     test_9_round2_deixis_cursorless_and_multistep_skill()
-    print("\nALL 9 TESTS PASSED!")
+    test_10_round3_dry_run_telemetry_and_mcp()
+    print("\nALL 10 TESTS PASSED!")

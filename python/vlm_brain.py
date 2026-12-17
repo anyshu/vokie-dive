@@ -815,10 +815,10 @@ class VLMBrain:
                 for act in extractor.feed(str(piece)):
                     yielded_any = True
                     yield act, "vlm_stream"
-                    if extractor.yielded_count >= 4:
-                        if isinstance(vlm_turns, list):
-                            vlm_turns.append({"user_content": curr_content, "assistant": extractor.buffer})
-                        return
+                if extractor.yielded_count >= 4:
+                    if isinstance(vlm_turns, list):
+                        vlm_turns.append({"user_content": curr_content, "assistant": extractor.buffer})
+                    return
 
         if isinstance(vlm_turns, list) and extractor.buffer.strip():
             vlm_turns.append({"user_content": curr_content, "assistant": extractor.buffer})
@@ -874,7 +874,7 @@ class IncrementalActionExtractor:
                     self._obj_start = None
                     try:
                         obj = json.loads(snippet)
-                        if isinstance(obj, dict) and "action" in obj:
+                        if isinstance(obj, dict) and "action" in obj and self.yielded_count < 4:
                             self.yielded_count += 1
                             ready.append(obj)
                     except json.JSONDecodeError:
