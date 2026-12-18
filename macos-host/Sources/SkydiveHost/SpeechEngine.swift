@@ -1,12 +1,25 @@
 import AVFoundation
+import AudioToolbox
+import CoreAudio
 import CoreMedia
 import Foundation
 import Speech
 
+struct AudioInputDeviceInfo: Codable, Equatable, Sendable {
+    let id: UInt32
+    let uid: String
+    let name: String
+    let channels: Int
+    let isDefault: Bool
+}
+
 final class SpeechEngine: @unchecked Sendable {
+    private static let selectedMicDefaultsKey = "skydive.selectedMicUID"
+
     var onTranscript: ((String, Bool) -> Void)?
     var onAudioPacket160ms: ((Data) -> Void)?
     var onStatusChange: ((String) -> Void)?
+    var onDevicesChanged: (([AudioInputDeviceInfo], String) -> Void)?
 
     private let engine = AVAudioEngine()
     private var analyzer: SpeechAnalyzer?
@@ -38,8 +51,274 @@ final class SpeechEngine: @unchecked Sendable {
     private var isMuted = false
     private var isRunning = false
     private(set) var isAECEnabled = false
+    private var selectedDeviceUID: String = UserDefaults.standard.string(forKey: SpeechEngine.selectedMicDefaultsKey) ?? ""
     private var configObserver: NSObjectProtocol?
     private var configRestartWorkItem: DispatchWorkItem?
+    private let hwListenerQueue = DispatchQueue(label: "skydive.audio.hwlistener", qos: .userInitiated)
+    private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
+    private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
+
+    deinit {
+        uninstallAudioHardwareListeners()
+    }
+
+    var currentSelectedDeviceUID: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return selectedDeviceUID
+    }
+
+    static func defaultInputDeviceID() -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var deviceID: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        return status == noErr ? deviceID : AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    private static func audioDeviceStringProperty(_ deviceID: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfStr: CFString = "" as CFString
+        var size = UInt32(MemoryLayout<CFString>.size)
+        let status = withUnsafeMutablePointer(to: &cfStr) { ptr -> OSStatus in
+            AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, ptr)
+        }
+        guard status == noErr else { return nil }
+        return (cfStr as String).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func audioDeviceInputChannelCount(_ deviceID: AudioDeviceID) -> Int {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &dataSize) == noErr,
+              dataSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return 0
+        }
+        let rawPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(dataSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawPtr.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &dataSize, rawPtr) == noErr else {
+            return 0
+        }
+        let ablPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    private static func audioDeviceIsVirtual(_ deviceID: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transport)
+        guard status == noErr else { return false }
+        return transport == kAudioDeviceTransportTypeVirtual
+    }
+
+    static func listInputDevices() -> [AudioInputDeviceInfo] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return []
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &deviceIDs) == noErr else {
+            return []
+        }
+
+        let defaultID = defaultInputDeviceID()
+        var collected: [(info: AudioInputDeviceInfo, isVirtual: Bool)] = []
+        for devID in deviceIDs {
+            let inChannels = audioDeviceInputChannelCount(devID)
+            guard inChannels > 0 else { continue }
+            guard let uid = audioDeviceStringProperty(devID, selector: kAudioDevicePropertyDeviceUID),
+                  !uid.isEmpty,
+                  !uid.hasPrefix("VPAUAggregateAudioDevice") else {
+                continue
+            }
+            let name = audioDeviceStringProperty(devID, selector: kAudioObjectPropertyName) ?? "Audio Input \(devID)"
+            if name.contains("CADefaultDeviceAggregate") {
+                continue
+            }
+            let isVirtual = audioDeviceIsVirtual(devID)
+            let info = AudioInputDeviceInfo(
+                id: devID,
+                uid: uid,
+                name: name,
+                channels: inChannels,
+                isDefault: devID == defaultID
+            )
+            collected.append((info: info, isVirtual: isVirtual))
+        }
+
+        collected.sort { a, b in
+            if a.info.isDefault != b.info.isDefault {
+                return a.info.isDefault
+            }
+            if a.isVirtual != b.isVirtual {
+                return !a.isVirtual
+            }
+            return a.info.name.localizedCaseInsensitiveCompare(b.info.name) == .orderedAscending
+        }
+        return collected.map(\.info)
+    }
+
+    func selectInputDevice(uid: String) {
+        let devices = Self.listInputDevices()
+        let resolvedUID = (uid.isEmpty || devices.contains(where: { $0.uid == uid })) ? uid : ""
+        stateLock.lock()
+        selectedDeviceUID = resolvedUID
+        let running = isRunning
+        stateLock.unlock()
+
+        UserDefaults.standard.set(resolvedUID, forKey: Self.selectedMicDefaultsKey)
+        onDevicesChanged?(devices, resolvedUID)
+        if running {
+            reconfigureAudioInput()
+        }
+    }
+
+    private func installAudioHardwareListeners() {
+        uninstallAudioHardwareListeners()
+        let systemObj = AudioObjectID(kAudioObjectSystemObject)
+
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleAudioHardwareChange(isDefaultChanged: false)
+        }
+        if AudioObjectAddPropertyListenerBlock(systemObj, &devicesAddr, hwListenerQueue, devBlock) == noErr {
+            devicesListenerBlock = devBlock
+        }
+
+        var defaultAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleAudioHardwareChange(isDefaultChanged: true)
+        }
+        if AudioObjectAddPropertyListenerBlock(systemObj, &defaultAddr, hwListenerQueue, defBlock) == noErr {
+            defaultInputListenerBlock = defBlock
+        }
+    }
+
+    private func uninstallAudioHardwareListeners() {
+        let systemObj = AudioObjectID(kAudioObjectSystemObject)
+        if let devBlock = devicesListenerBlock {
+            var devicesAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObj, &devicesAddr, hwListenerQueue, devBlock)
+            devicesListenerBlock = nil
+        }
+        if let defBlock = defaultInputListenerBlock {
+            var defaultAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObj, &defaultAddr, hwListenerQueue, defBlock)
+            defaultInputListenerBlock = nil
+        }
+    }
+
+    private func handleAudioHardwareChange(isDefaultChanged: Bool) {
+        let devices = Self.listInputDevices()
+        stateLock.lock()
+        let selUID = selectedDeviceUID
+        let running = isRunning
+        stateLock.unlock()
+
+        onDevicesChanged?(devices, selUID)
+        if running && (!isDefaultChanged || selUID.isEmpty) {
+            scheduleAudioReconfigure()
+        }
+    }
+
+    @discardableResult
+    private func bindSelectedInputDevice(on inputNode: AVAudioInputNode) -> String {
+        let selUID = currentSelectedDeviceUID
+        let devices = Self.listInputDevices()
+        let defaultID = Self.defaultInputDeviceID()
+        let matched: AudioInputDeviceInfo?
+        if !selUID.isEmpty, let found = devices.first(where: { $0.uid == selUID }) {
+            matched = found
+        } else {
+            matched = devices.first(where: { $0.id == defaultID }) ?? devices.first
+        }
+        let targetID: AudioDeviceID = matched?.id ?? defaultID
+        let deviceName = matched?.name ?? "系统默认"
+
+        configureVoiceProcessingIfSupported(on: inputNode)
+
+        guard targetID != AudioDeviceID(kAudioObjectUnknown), targetID != 0 else {
+            return deviceName
+        }
+
+        let setCurrentDevice: () -> OSStatus = {
+            var dev = targetID
+            return inputNode.withAudioUnit { au in
+                guard let au = au else { return kAudioUnitErr_InvalidElement }
+                return AudioUnitSetProperty(
+                    au,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &dev,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+            }
+        }
+
+        var status = setCurrentDevice()
+        if status != noErr && isAECEnabled {
+            fputs("[SpeechEngine] CurrentDevice bind (\(deviceName)) failed with VPIO (\(status)); retrying without VPIO\n", stderr)
+            try? inputNode.setVoiceProcessingEnabled(false)
+            isAECEnabled = false
+            status = setCurrentDevice()
+        }
+        if status != noErr {
+            fputs("[SpeechEngine] AudioUnitSetProperty(CurrentDevice=\(deviceName)) status=\(status)\n", stderr)
+        }
+        return deviceName
+    }
 
     func hasMicrophonePermission() -> Bool {
         return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
@@ -163,7 +442,7 @@ final class SpeechEngine: @unchecked Sendable {
         }
 
         let inputNode = engine.inputNode
-        configureVoiceProcessingIfSupported(on: inputNode)
+        let activeDeviceName = bindSelectedInputDevice(on: inputNode)
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
             throw NSError(domain: "SpeechEngine", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid audio input format"])
@@ -194,10 +473,12 @@ final class SpeechEngine: @unchecked Sendable {
             self?.scheduleAudioReconfigure()
         }
 
+        installAudioHardwareListeners()
         engine.prepare()
         try engine.start()
         isRunning = true
-        onStatusChange?("本地语音已就绪")
+        onStatusChange?("本地语音已就绪 (\(activeDeviceName))")
+        onDevicesChanged?(Self.listInputDevices(), currentSelectedDeviceUID)
     }
 
     private func scheduleAudioReconfigure() {
@@ -219,13 +500,15 @@ final class SpeechEngine: @unchecked Sendable {
     private func reconfigureAudioInput() {
         stateLock.lock()
         let running = isRunning
+        configRestartWorkItem?.cancel()
+        configRestartWorkItem = nil
         stateLock.unlock()
         guard running else { return }
 
         engine.stop()
         let inputNode = engine.inputNode
         inputNode.removeTap(onBus: 0)
-        configureVoiceProcessingIfSupported(on: inputNode)
+        let activeDeviceName = bindSelectedInputDevice(on: inputNode)
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0,
               let monoFmt = AVAudioFormat(
@@ -250,7 +533,7 @@ final class SpeechEngine: @unchecked Sendable {
         engine.prepare()
         do {
             try engine.start()
-            onStatusChange?("音频设备已切换，语音流已自动恢复")
+            onStatusChange?("音频设备已切换至 \(activeDeviceName)，语音流已自动恢复")
         } catch {
             fputs("[SpeechEngine] Reconfigure restart failed: \(error)\n", stderr)
             onStatusChange?("音频恢复失败: \(error.localizedDescription)")
@@ -264,6 +547,7 @@ final class SpeechEngine: @unchecked Sendable {
         configRestartWorkItem?.cancel()
         configRestartWorkItem = nil
         stateLock.unlock()
+        uninstallAudioHardwareListeners()
         if let obs = configObserver {
             NotificationCenter.default.removeObserver(obs)
             configObserver = nil

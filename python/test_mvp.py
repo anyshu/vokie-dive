@@ -32,6 +32,7 @@ def test_1_swift_self_test() -> None:
     assert data["syntheticSoMPassed"] is True, "Synthetic SoM test failed"
     assert data["windowCoordMappingPassed"] is True, "Window coordinate mapping test failed"
     assert data.get("multiChannelDownmixPassed") is True, "7-ch VPIO mono downmix test failed"
+    assert data.get("audioDeviceEnumerationPassed") is True, "Audio input device enumeration failed"
     assert Path(data["somDebugImagePath"]).exists(), "SoM debug image missing"
     print("PASS: Test 1")
 

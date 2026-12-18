@@ -20,6 +20,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     var onSubmitInstruction: ((String) -> Void)?
     var onToggleCursorless: ((Bool) -> Void)?
     var onToggleDryRun: ((Bool) -> Void)?
+    var onSelectMicrophone: ((String) -> Void)?
 
     private var panel: NSPanel!
     private var vadDot: NSView!
@@ -29,6 +30,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     private var taskLabel: NSTextField!
     private var queueLabel: NSTextField!
     private var inputField: NSTextField!
+    private var micPopUpButton: NSPopUpButton!
     private var voiceprintButton: NSButton!
     private var muteButton: NSButton!
     private var stopButton: NSButton!
@@ -38,6 +40,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     private var isCursorless = false
     private var isDryRun = false
     private var statusItem: NSStatusItem?
+    private var micSubmenu: NSMenu?
     private var cursorlessMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
     private var muteMenuItem: NSMenuItem?
@@ -116,6 +119,14 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let micMenuItem = NSMenuItem(title: "输入麦克风", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "输入麦克风")
+        micMenuItem.submenu = sub
+        menu.addItem(micMenuItem)
+        micSubmenu = sub
+
+        menu.addItem(NSMenuItem.separator())
+
         let cursorlessItem = NSMenuItem(
             title: "后台免移鼠模式 (Cursorless)",
             action: #selector(handleMenuToggleCursorless),
@@ -173,7 +184,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     private func buildPanel() {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let width: CGFloat = 620
+        let width: CGFloat = 700
         let height: CGFloat = 156
         let x = screenFrame.midX - width / 2
         let y = screenFrame.maxY - height - 12
@@ -210,30 +221,37 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         container.addSubview(vadDot)
 
         statusLabel = makeLabel("Skydive MVP · 连接中...", size: 12, weight: .semibold, color: .white)
-        statusLabel.frame = NSRect(x: 32, y: height - 32, width: 200, height: 18)
+        statusLabel.frame = NSRect(x: 32, y: height - 32, width: 172, height: 18)
         container.addSubview(statusLabel)
 
         permLabel = makeLabel("Mic:? Screen:? AX:?", size: 11, weight: .regular, color: .secondaryLabelColor)
-        permLabel.frame = NSRect(x: 215, y: height - 32, width: 165, height: 18)
+        permLabel.frame = NSRect(x: 208, y: height - 32, width: 126, height: 18)
         container.addSubview(permLabel)
+
+        micPopUpButton = NSPopUpButton(frame: NSRect(x: 338, y: height - 34, width: 152, height: 22), pullsDown: false)
+        micPopUpButton.controlSize = .small
+        micPopUpButton.font = NSFont.systemFont(ofSize: 11)
+        micPopUpButton.target = self
+        micPopUpButton.action = #selector(handleMicPopUpChanged(_:))
+        container.addSubview(micPopUpButton)
 
         voiceprintButton = NSButton(title: "录声纹", target: self, action: #selector(handleVoiceprintClicked))
         voiceprintButton.bezelStyle = .rounded
         voiceprintButton.controlSize = .small
-        voiceprintButton.frame = NSRect(x: width - 228, y: height - 34, width: 70, height: 22)
+        voiceprintButton.frame = NSRect(x: 496, y: height - 34, width: 66, height: 22)
         container.addSubview(voiceprintButton)
 
         muteButton = NSButton(title: "Mute", target: self, action: #selector(handleMuteClicked))
         muteButton.bezelStyle = .rounded
         muteButton.controlSize = .small
-        muteButton.frame = NSRect(x: width - 152, y: height - 34, width: 62, height: 22)
+        muteButton.frame = NSRect(x: 568, y: height - 34, width: 54, height: 22)
         container.addSubview(muteButton)
 
         stopButton = NSButton(title: "Stop", target: self, action: #selector(handleStopClicked))
         stopButton.bezelStyle = .rounded
         stopButton.controlSize = .small
         stopButton.contentTintColor = .systemRed
-        stopButton.frame = NSRect(x: width - 84, y: height - 34, width: 68, height: 22)
+        stopButton.frame = NSRect(x: 628, y: height - 34, width: 58, height: 22)
         container.addSubview(stopButton)
 
         // Row 2: Live transcript
@@ -398,6 +416,65 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     @objc private func handleMenuQuit() {
         NSApplication.shared.terminate(nil)
+    }
+
+    @objc private func handleMicPopUpChanged(_ sender: NSPopUpButton) {
+        let uid = (sender.selectedItem?.representedObject as? String) ?? ""
+        onSelectMicrophone?(uid)
+    }
+
+    @objc private func handleMicMenuItemSelected(_ sender: NSMenuItem) {
+        let uid = (sender.representedObject as? String) ?? ""
+        onSelectMicrophone?(uid)
+    }
+
+    func updateMicrophones(_ devices: [AudioInputDeviceInfo], selectedUID: String) {
+        let defaultName = devices.first(where: { $0.isDefault })?.name ?? "无可用设备"
+        let hasSelected = !selectedUID.isEmpty && devices.contains(where: { $0.uid == selectedUID })
+        let effectiveUID = hasSelected ? selectedUID : ""
+
+        if let pop = micPopUpButton {
+            pop.removeAllItems()
+            let defaultItem = NSMenuItem(title: "🎙 系统默认 (\(defaultName))", action: nil, keyEquivalent: "")
+            defaultItem.representedObject = ""
+            pop.menu?.addItem(defaultItem)
+            pop.menu?.addItem(NSMenuItem.separator())
+            for dev in devices {
+                let item = NSMenuItem(title: "🎙 \(dev.name)", action: nil, keyEquivalent: "")
+                item.representedObject = dev.uid
+                pop.menu?.addItem(item)
+            }
+            if let matchIdx = pop.itemArray.firstIndex(where: { ($0.representedObject as? String) == effectiveUID }) {
+                pop.selectItem(at: matchIdx)
+            } else {
+                pop.selectItem(at: 0)
+            }
+        }
+
+        if let sub = micSubmenu {
+            sub.removeAllItems()
+            let defaultMenu = NSMenuItem(
+                title: "🎙 系统默认 (\(defaultName))",
+                action: #selector(handleMicMenuItemSelected(_:)),
+                keyEquivalent: ""
+            )
+            defaultMenu.target = self
+            defaultMenu.representedObject = ""
+            defaultMenu.state = effectiveUID.isEmpty ? .on : .off
+            sub.addItem(defaultMenu)
+            sub.addItem(NSMenuItem.separator())
+            for dev in devices {
+                let item = NSMenuItem(
+                    title: "🎙 \(dev.name)",
+                    action: #selector(handleMicMenuItemSelected(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = dev.uid
+                item.state = (effectiveUID == dev.uid) ? .on : .off
+                sub.addItem(item)
+            }
+        }
     }
 
     private func toggleMuteState() {
