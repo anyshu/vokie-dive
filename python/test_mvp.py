@@ -2681,6 +2681,169 @@ def test_12_round5_context_routing_viewport_som_and_bench() -> None:
     bench_data = json.loads(res_bench.stdout)
     print("12C bench_vlm --offline:", json.dumps({k: bench_data[k] for k in ("routing_passed", "routing_total", "viewport_quota_passed", "sse_passed", "all_passed")}))
     assert bench_data.get("all_passed") is True
+
+    # 12D: Step-1 micro-batch [click, wait] must wait and continue to Step 2 instead of ending early
+    dummy_img_12d = "/tmp/skydive_test12d.jpg"
+    skill_path_12d = Path("/tmp/skydive_test12d_skills.json")
+    if skill_path_12d.exists():
+        skill_path_12d.unlink()
+    Image.new("RGB", (640, 360), color=(240, 242, 246)).save(dummy_img_12d)
+
+    class WaitBatchMockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_sse(self, txt: str) -> None:
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': txt}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload.get("messages", [])
+            last_user_txt = ""
+            if msgs and isinstance(msgs[-1].get("content"), list):
+                last_user_txt = "\n".join(
+                    p.get("text", "")
+                    for p in msgs[-1]["content"]
+                    if isinstance(p, dict) and p.get("type") == "text"
+                )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if "Current Step: 1" in last_user_txt:
+                self._send_sse('{"actions": [{"action": "click", "x": 400, "y": 500, "count": 1}, {"action": "wait", "seconds": 0.05}]}')
+            else:
+                self._send_sse('{"actions": [{"action": "done", "summary": "after_wait_ok"}]}')
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), WaitBatchMockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "0"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path_12d)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 12D")
+
+        async def _run_12d() -> None:
+            host_ready = asyncio.Event()
+            executed_actions: list[dict] = []
+
+            async def mock_host() -> None:
+                async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                    await ws.send(json.dumps({"type": "hello", "installed_apps": ["Google Chrome"]}))
+                    host_ready.set()
+                    while True:
+                        raw = await ws.recv()
+                        msg = json.loads(raw)
+                        mtype = msg.get("type")
+                        if mtype == "observe_request":
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "observe_response",
+                                        "request_id": msg["request_id"],
+                                        "screenshot_path": dummy_img_12d,
+                                        "raw_screenshot_path": dummy_img_12d,
+                                        "screenshot_b64": "",
+                                        "stream_active": True,
+                                        "frontmost_app": "Google Chrome",
+                                        "window_title": "Bilibili",
+                                        "installed_apps": ["Google Chrome"],
+                                        "ui_elements": [
+                                            {"id": 13, "source": "ax", "role": "button", "text": "...", "x": 400, "y": 500, "w": 40, "h": 30},
+                                        ],
+                                        "ocr_elements": [],
+                                    }
+                                )
+                            )
+                        elif mtype == "execute_action":
+                            act = msg.get("action") or {}
+                            executed_actions.append(act)
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "execute_result",
+                                        "request_id": msg["request_id"],
+                                        "result": {"ok": True, "settled": True},
+                                    }
+                                )
+                            )
+
+            host_task = asyncio.create_task(mock_host())
+            try:
+                await asyncio.wait_for(host_ready.wait(), timeout=5.0)
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "展开选集并播放最新一集"})
+                    st: dict = {}
+                    for _ in range(60):
+                        st = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if len(st["completed_history"]) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert len(st.get("completed_history", [])) >= 1, f"12D task did not finish: {st}"
+                    t = st["completed_history"][0]
+                    print(f"12D Step-1 [click, wait] -> Step-2 result: {t}, executed={executed_actions}")
+                    assert t["status"] == "completed"
+                    assert t["summary"] == "after_wait_ok", f"Expected summary 'after_wait_ok', got {t['summary']!r}"
+                    assert t["current_step"] == 2 and t["vlm_calls"] == 2
+                    assert [a.get("action") for a in executed_actions] == ["click", "wait"]
+            finally:
+                host_task.cancel()
+                try:
+                    await host_task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(_run_12d())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img_12d, str(skill_path_12d)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
     print("PASS: Test 12")
 
 

@@ -749,7 +749,7 @@ def _build_deixis_followup_actions(
 
 
 async def task_runner_loop() -> None:
-    base_max_steps = int(os.environ.get("SKYDIVE_MAX_STEPS", "6"))
+    base_max_steps = int(os.environ.get("SKYDIVE_MAX_STEPS", "8"))
     while True:
         task = await state.task_queue.get()
         try:
@@ -1107,7 +1107,7 @@ async def task_runner_loop() -> None:
 
                             if act_name == "wait":
                                 consecutive_waits += 1
-                                if step_idx == 1 or consecutive_waits >= 2:
+                                if (step_idx == 1 and executed_in_step == 0 and not history) or consecutive_waits >= 2:
                                     task.status = "completed"
                                     task.summary = "无需额外操作"
                                     task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)

@@ -671,7 +671,17 @@ final class ScreenObserver: @unchecked Sendable {
             if remaining > 0 && vpCount < viewportOrInput.count {
                 vpCount += min(viewportOrInput.count - vpCount, remaining)
             }
-            merged = Array(viewportOrInput.prefix(vpCount)) + Array(topChrome.prefix(tcCount))
+            let selectedViewport: [(element: UIElement, ref: AXUIElement?)]
+            if viewportOrInput.count > vpCount {
+                let vpPrimary = viewportOrInput.filter { $0.element.role != "text" || $0.element.text.count <= 10 }
+                let vpSecondary = viewportOrInput.filter { $0.element.role == "text" && $0.element.text.count > 10 }
+                let primaryTake = min(vpPrimary.count, vpCount)
+                let secondaryTake = min(vpSecondary.count, vpCount - primaryTake)
+                selectedViewport = Array(vpPrimary.prefix(primaryTake)) + Array(vpSecondary.prefix(secondaryTake))
+            } else {
+                selectedViewport = viewportOrInput
+            }
+            merged = selectedViewport + Array(topChrome.prefix(tcCount))
         }
         sortByVisualReadingOrder(&merged)
 
