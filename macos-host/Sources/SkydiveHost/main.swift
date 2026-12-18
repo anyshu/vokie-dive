@@ -437,6 +437,7 @@ func runSelfTest() -> Never {
         let audioBootOK = SpeechEngine.verifyAudioEngineBoot()
         let switchOK = await SpeechEngine.verifyMicSwitchPipelineRebuild()
         let trueStopOK = await SpeechEngine.verifyTrueStopAndResume()
+        let vokieAsrOK = SpeechEngine.verifyVokieAsrStack()
         let bounds = CGDisplayBounds(CGMainDisplayID())
         let somTest = ScreenObserver.shared.testSyntheticSoM()
 
@@ -493,6 +494,26 @@ func runSelfTest() -> Never {
             && quotaMerged.filter { $0.y >= 125 }.count >= 20
             && overQuotaMerged.count == 80
             && overQuotaMerged.filter { $0.y >= 125 }.count == 68
+        )
+
+        let isoAX = [
+            UIElement(id: 0, source: "ax", role: "button", text: "", x: 500, y: 500, w: 60, h: 32),
+            UIElement(id: 0, source: "ax", role: "button", text: "删除", x: 200, y: 200, w: 60, h: 30)
+        ]
+        let isoOCR = [
+            UIElement(id: 0, source: "ocr", role: "text", text: "播放", x: 500, y: 500, w: 40, h: 20),
+            UIElement(id: 0, source: "ocr", role: "text", text: "删除", x: 800, y: 200, w: 40, h: 20)
+        ]
+        let isoSeparated = ScreenObserver.shared.mergeSeparatedElements(ax: isoAX, ocr: isoOCR)
+        let ocrIsolationPassed = (
+            isoSeparated.interactive.count == 2
+            && isoSeparated.interactive.allSatisfy { $0.source == "ax" && $0.role != "text" }
+            && isoSeparated.interactive.contains(where: { $0.text == "播放" && $0.x == 500 && $0.y == 500 })
+            && isoSeparated.ocrOnly.count == 1
+            && isoSeparated.ocrOnly[0].id == 0
+            && isoSeparated.ocrOnly[0].source == "ocr"
+            && isoSeparated.ocrOnly[0].text == "删除"
+            && isoSeparated.ocrOnly[0].x == 800
         )
 
         let catalogStrings = SpeechContextCatalog.contextualStrings()
@@ -585,9 +606,17 @@ func runSelfTest() -> Never {
                 "screenCapture": screenOK,
                 "accessibility": axOK
             ],
+            "asrBackend": "vokie-realtime-quic-opus",
             "speechTranscriberAvailable": speechInfo.available,
             "speechLocale": speechInfo.localeID,
             "speechAssetStatus": speechInfo.assetStatus,
+            "vokieOpusAvailable": speechInfo.opusAvailable,
+            "vokieAuthSource": speechInfo.authSource,
+            "vokieModel": speechInfo.model,
+            "vokieQuicEndpoint": speechInfo.quicEndpoint,
+            "vokieWssEndpoint": speechInfo.wssEndpoint,
+            "vokieTransportPolicy": speechInfo.transportPolicy,
+            "vokieAsrProtocolPassed": vokieAsrOK,
             "mainDisplayBounds": [
                 "width": Int(bounds.width),
                 "height": Int(bounds.height)
@@ -596,6 +625,7 @@ func runSelfTest() -> Never {
             "syntheticSoMPassed": somTest.passed,
             "windowCoordMappingPassed": somTest.windowCoordPassed,
             "viewportQuotaPassed": viewportQuotaPassed,
+            "ocr_isolation_passed": ocrIsolationPassed,
             "multiChannelDownmixPassed": multiChOK,
             "audioDeviceEnumerationPassed": audioDeviceEnumOK,
             "audioEngineBootPassed": audioBootOK,
@@ -619,9 +649,11 @@ func runSelfTest() -> Never {
         }
         exitCode = (
             speechInfo.available
+            && vokieAsrOK
             && somTest.passed
             && somTest.windowCoordPassed
             && viewportQuotaPassed
+            && ocrIsolationPassed
             && multiChOK
             && audioDeviceEnumOK
             && audioBootOK
@@ -639,9 +671,154 @@ func runSelfTest() -> Never {
     exit(exitCode)
 }
 
+func runVokieLiveSmokeTest(wavPath: String) -> Never {
+    let sem = DispatchSemaphore(value: 0)
+    var exitCode: Int32 = 1
+
+    Task {
+        let config = VokieAsrConfigResolver.resolve()
+        let hotwords = VokieContinuousAsrManager.serializeHotwords(
+            SpeechContextCatalog.contextualStrings(),
+            limit: config.hotwordLimit
+        )
+        guard let rawWav = try? Data(contentsOf: URL(fileURLWithPath: wavPath)),
+              rawWav.count > 44 else {
+            fputs("Failed to read WAV file at \(wavPath)\n", stderr)
+            sem.signal()
+            return
+        }
+        // Locate 'data' subchunk in RIFF WAV
+        var pcmOffset = 44
+        if rawWav.count > 12 {
+            var idx = 12
+            while idx + 8 <= rawWav.count {
+                let chunkID = String(data: rawWav[idx..<(idx + 4)], encoding: .ascii) ?? ""
+                let size = Int(UInt32(littleEndian: rawWav[(idx + 4)..<(idx + 8)].withUnsafeBytes { $0.load(as: UInt32.self) }))
+                if chunkID == "data" {
+                    pcmOffset = idx + 8
+                    break
+                }
+                idx += 8 + size + (size % 2)
+            }
+        }
+        let pcmData = Data(rawWav.dropFirst(min(pcmOffset, rawWav.count)))
+
+        final class SmokeCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var slicer = VokieUtteranceSlicer()
+            var transport: String = "unknown"
+            var partials: [String] = []
+            var latestText: String = ""
+            var gotFinal: Bool = false
+            var errorText: String? = nil
+        }
+        let collector = SmokeCollector()
+        let session = VokieRealtimeSession(config: config, hotwords: hotwords)
+        session.onEvent = { evt in
+            collector.lock.lock()
+            defer { collector.lock.unlock() }
+            switch evt {
+            case .ready(let kind):
+                collector.transport = kind.rawValue
+            case .partial(let id, let text):
+                if let res = collector.slicer.applyPartial(id: id, text: text) {
+                    collector.partials.append(res.text)
+                    collector.latestText = res.text
+                }
+            case .final(let seg):
+                if let res = collector.slicer.applyFinal(seg) {
+                    collector.latestText = res.text
+                    collector.gotFinal = true
+                }
+            case .serverError(let err):
+                collector.errorText = err
+            case .transportClosed(let reason):
+                if collector.errorText == nil, collector.latestText.isEmpty {
+                    collector.errorText = reason
+                }
+            }
+        }
+
+        do {
+            try await session.connect()
+            // Wait up to 1.5s for server ready
+            for _ in 0..<30 {
+                if collector.lock.withLock({ collector.transport != "unknown" || collector.errorText != nil }) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            var offset = 0
+            let step = 640  // 20 ms @ 16 kHz Int16
+            while offset < pcmData.count {
+                let end = min(offset + step, pcmData.count)
+                session.send(pcm: Data(pcmData[offset..<end]))
+                offset = end
+                try? await Task.sleep(nanoseconds: 12_000_000)
+            }
+            // Send 1.2s trailing silence so streaming endpointing commits final segment
+            let silence = Data(count: step)
+            for _ in 0..<60 {
+                session.send(pcm: silence)
+                session.flushPendingAudio()
+                if collector.lock.withLock({ collector.gotFinal }) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            // Brief settle window
+            for _ in 0..<25 {
+                if collector.lock.withLock({ collector.gotFinal || collector.errorText != nil }) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+            session.cancel()
+
+            let report: [String: Any] = collector.lock.withLock {
+                [
+                    "ok": !collector.latestText.isEmpty && collector.errorText == nil,
+                    "authSource": config.authSourceDescription,
+                    "model": config.model,
+                    "transport": collector.transport,
+                    "audioFormat": session.activeAudioFormat.rawValue,
+                    "gotFinal": collector.gotFinal,
+                    "partialsCount": collector.partials.count,
+                    "transcript": collector.latestText,
+                    "error": collector.errorText ?? NSNull()
+                ]
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                print(str)
+            }
+            exitCode = ((report["ok"] as? Bool) == true) ? 0 : 1
+        } catch {
+            session.cancel()
+            let errReport: [String: Any] = [
+                "ok": false,
+                "authSource": config.authSourceDescription,
+                "error": error.localizedDescription
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: errReport, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                print(str)
+            }
+            exitCode = 1
+        }
+        sem.signal()
+    }
+
+    sem.wait()
+    exit(exitCode)
+}
+
 let args = CommandLine.arguments
 if args.contains("--self-test") {
     runSelfTest()
+}
+if let liveIdx = args.firstIndex(of: "--verify-vokie-live"), liveIdx + 1 < args.count {
+    runVokieLiveSmokeTest(wavPath: args[liveIdx + 1])
 }
 
 let wsEndpoint = ProcessInfo.processInfo.environment["SKYDIVE_ORCHESTRATOR_WS"] ?? "ws://127.0.0.1:18762/host"

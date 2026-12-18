@@ -1,9 +1,7 @@
 import AVFoundation
 import AudioToolbox
 import CoreAudio
-import CoreMedia
 import Foundation
-import Speech
 
 struct AudioInputDeviceInfo: Codable, Equatable, Sendable {
     let id: UInt32
@@ -21,30 +19,45 @@ struct AudioOutputDeviceInfo: Codable, Equatable, Sendable {
     let isDefault: Bool
 }
 
+struct VokieSpeechAvailabilityInfo: Sendable {
+    let available: Bool
+    let opusAvailable: Bool
+    let localeID: String
+    let assetStatus: String
+    let authSource: String
+    let model: String
+    let quicEndpoint: String
+    let wssEndpoint: String
+    let transportPolicy: String
+}
+
 final class SpeechEngine: @unchecked Sendable {
     private static let selectedMicDefaultsKey = "skydive.selectedMicUID"
     private static weak var activeInstance: SpeechEngine?
 
-    var onTranscript: ((String, Bool) -> Void)?
+    var onTranscript: ((String, Bool) -> Void)? {
+        didSet {
+            vokieAsr.onTranscript = onTranscript
+        }
+    }
     var onAudioPacket160ms: ((Data) -> Void)?
-    var onStatusChange: ((String) -> Void)?
+    var onStatusChange: ((String) -> Void)? {
+        didSet {
+            vokieAsr.onStatusChange = onStatusChange
+        }
+    }
     var onDevicesChanged: (([AudioInputDeviceInfo], String) -> Void)?
     var onOutputDevicesChanged: (([AudioOutputDeviceInfo]) -> Void)?
+
+    private let connectRemoteAsr: Bool
+    private let vokieAsr = VokieContinuousAsrManager()
 
     private let audioEngineLock = NSRecursiveLock()
     private var engine: AVAudioEngine? = nil
     private var hasActiveInputTap: Bool = false
-    private var analyzer: SpeechAnalyzer?
-    private var transcriber: SpeechTranscriber?
-    private var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
-    private var speechConverter: AnalyzerInputConverter?
     private var pcmConverter: AVAudioConverter?
     private var monoFloatFormat: AVAudioFormat?
-    private var didLogSpeechConvertError = false
-    private var analyzerTask: Task<Void, Never>?
-    private var resultsTask: Task<Void, Never>?
     private var reconfigureTask: Task<Void, Never>?
-    private var resolvedLocale: Locale = Locale(identifier: "zh-CN")
     private let targetPCMFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: 16000,
@@ -52,19 +65,7 @@ final class SpeechEngine: @unchecked Sendable {
         interleaved: true
     )!
 
-    private struct TranscriptSegment {
-        let start: Double
-        let end: Double
-        let text: String
-        let isFinal: Bool
-    }
-
     private let stateLock = NSLock()
-    private var segments: [TranscriptSegment] = []
-    private var cutoffEndSec: Double = 0.0
-    private var latestSeenEndSec: Double = 0.0
-    private var latestAudioEndTime: CMTime = .zero
-    private var lastSpeculativeFinalizeTime: CMTime = .zero
     private var pcmAccumulator = Data()
     private var isMuted = false
     private var isRunning = false
@@ -88,11 +89,15 @@ final class SpeechEngine: @unchecked Sendable {
         return _autoReconfigureCount
     }
 
-    init() {
-        Self.activeInstance = self
+    init(connectRemoteAsr: Bool = true) {
+        self.connectRemoteAsr = connectRemoteAsr
+        if connectRemoteAsr {
+            Self.activeInstance = self
+        }
     }
 
     deinit {
+        vokieAsr.stop()
         uninstallAudioHardwareListeners()
     }
 
@@ -475,8 +480,20 @@ final class SpeechEngine: @unchecked Sendable {
             return noErr
         }
         var dev = deviceID
-        return inputNode.withAudioUnit { au in
-            guard let au = au else { return kAudioUnitErr_InvalidElement }
+        if #available(macOS 27.0, *) {
+            return inputNode.withAudioUnit { au in
+                guard let au = au else { return kAudioUnitErr_InvalidElement }
+                return AudioUnitSetProperty(
+                    au,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &dev,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+            }
+        } else {
+            guard let au = inputNode.audioUnit else { return kAudioUnitErr_InvalidElement }
             return AudioUnitSetProperty(
                 au,
                 kAudioOutputUnitProperty_CurrentDevice,
@@ -542,8 +559,8 @@ final class SpeechEngine: @unchecked Sendable {
         updateAudioConverters(monoFormat: monoFmt, pcmConverter: pcmConv)
 
         Self.safeRemoveInputTap(on: targetEngine)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, when in
-            self?.processAudioBuffer(buffer, at: when)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            self?.processAudioBuffer(buffer)
         }
         return hwFormat
     }
@@ -692,11 +709,15 @@ final class SpeechEngine: @unchecked Sendable {
                     try vpioEng.start()
                     vpioEng.inputNode.removeTap(onBus: 0)
                     vpioEng.stop()
+                    try? vpioEng.inputNode.setVoiceProcessingEnabled(false)
+                    vpioEng.reset()
                     return true
                 }
             } catch {
                 vpioEng.inputNode.removeTap(onBus: 0)
                 vpioEng.stop()
+                try? vpioEng.inputNode.setVoiceProcessingEnabled(false)
+                vpioEng.reset()
             }
         }
 
@@ -740,21 +761,20 @@ final class SpeechEngine: @unchecked Sendable {
         }
     }
 
-    static func checkAvailability() async -> (available: Bool, localeID: String, assetStatus: String) {
-        let available = SpeechTranscriber.isAvailable
-        let desired = Locale(identifier: "zh-CN")
-        let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
-        let transcriber = SpeechTranscriber(locale: resolved, preset: .progressiveTranscription)
-        let status = await AssetInventory.status(forModules: [transcriber])
-        let statusStr: String
-        switch status {
-        case .installed: statusStr = "installed"
-        case .supported: statusStr = "supported"
-        case .downloading: statusStr = "downloading"
-        case .unsupported: statusStr = "unsupported"
-        @unknown default: statusStr = "unknown"
-        }
-        return (available, resolved.identifier, statusStr)
+    static func checkAvailability() async -> VokieSpeechAvailabilityInfo {
+        let opusOK = VokieOpusFrameEncoder.isAvailable()
+        let resolved = VokieAsrConfigResolver.resolve()
+        return VokieSpeechAvailabilityInfo(
+            available: opusOK,
+            opusAvailable: opusOK,
+            localeID: resolved.language ?? "auto",
+            assetStatus: "vokie-cloud (\(resolved.authSourceDescription))",
+            authSource: resolved.authSourceDescription,
+            model: resolved.model,
+            quicEndpoint: resolved.quicURL,
+            wssEndpoint: resolved.wssURL,
+            transportPolicy: resolved.transportPolicy.rawValue
+        )
     }
 
     func setMuted(_ muted: Bool) {
@@ -764,27 +784,12 @@ final class SpeechEngine: @unchecked Sendable {
     }
 
     func commitUtterance() {
-        stateLock.lock()
-        cutoffEndSec = latestSeenEndSec
-        segments.removeAll()
-        stateLock.unlock()
+        vokieAsr.commitUtterance()
     }
 
     func prepareFinalize(quietMarginSec: Double = 0.16) {
-        let target: (SpeechAnalyzer, CMTime)? = {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            guard let analyzer else { return nil }
-            let margin = CMTime(seconds: max(0.0, quietMarginSec), preferredTimescale: 16000)
-            let voicedTime = CMTimeMaximum(.zero, CMTimeSubtract(latestAudioEndTime, margin))
-            guard CMTimeCompare(voicedTime, lastSpeculativeFinalizeTime) > 0 else { return nil }
-            lastSpeculativeFinalizeTime = voicedTime
-            return (analyzer, voicedTime)
-        }()
-        guard let (targetAnalyzer, voicedTime) = target else { return }
-        Task {
-            _ = try? await targetAnalyzer.finalize(through: voicedTime)
-        }
+        _ = quietMarginSec
+        vokieAsr.prepareFinalize()
     }
 
     private func configureVoiceProcessingIfSupported(on inputNode: AVAudioInputNode) {
@@ -809,7 +814,6 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.lock()
         self.monoFloatFormat = monoFormat
         self.pcmConverter = pcmConverter
-        self.didLogSpeechConvertError = false
         stateLock.unlock()
     }
 
@@ -825,134 +829,25 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    private func takeAndClearPipelineForTeardown() -> (
-        continuation: AsyncStream<AnalyzerInput>.Continuation?,
-        analyzerTask: Task<Void, Never>?,
-        resultsTask: Task<Void, Never>?,
-        analyzer: SpeechAnalyzer?
-    ) {
-        stateLock.lock()
-        let cont = inputContinuation
-        let aTask = analyzerTask
-        let rTask = resultsTask
-        let oldAnalyzer = analyzer
-        inputContinuation = nil
-        analyzerTask = nil
-        resultsTask = nil
-        speechConverter = nil
-        analyzer = nil
-        transcriber = nil
-        latestAudioEndTime = .zero
-        lastSpeculativeFinalizeTime = .zero
-        stateLock.unlock()
-        return (cont, aTask, rTask, oldAnalyzer)
-    }
-
-    private func resetPipelineTimelineAndStore(
-        transcriber: SpeechTranscriber,
-        converter: AnalyzerInputConverter,
-        analyzer: SpeechAnalyzer,
-        continuation: AsyncStream<AnalyzerInput>.Continuation
-    ) {
-        stateLock.lock()
-        cutoffEndSec = 0.0
-        latestSeenEndSec = 0.0
-        latestAudioEndTime = .zero
-        lastSpeculativeFinalizeTime = .zero
-        segments.removeAll()
-        pcmAccumulator.removeAll(keepingCapacity: true)
-        didLogSpeechConvertError = false
-        self.transcriber = transcriber
-        self.speechConverter = converter
-        self.analyzer = analyzer
-        self.inputContinuation = continuation
-        stateLock.unlock()
-    }
-
-    private func attachPipelineTasks(analyzerTask: Task<Void, Never>, resultsTask: Task<Void, Never>) {
-        stateLock.lock()
-        self.analyzerTask = analyzerTask
-        self.resultsTask = resultsTask
-        stateLock.unlock()
-    }
-
-    private func rebuildSpeechAnalyzerPipeline(locale: Locale) async throws {
-        let old = takeAndClearPipelineForTeardown()
-        old.continuation?.finish()
-        old.analyzerTask?.cancel()
-        old.resultsTask?.cancel()
-        if let oldAnalyzer = old.analyzer {
-            Task {
-                await oldAnalyzer.cancelAndFinishNow()
-            }
-        }
-
-        let newTranscriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
-        let newConverter = try await AnalyzerInputConverter.converter(compatibleWith: [newTranscriber])
-        let (stream, newContinuation) = AsyncStream<AnalyzerInput>.makeStream()
-        let newAnalyzer = SpeechAnalyzer(
-            modules: [newTranscriber],
-            options: SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
-        )
-        let contextTerms = SpeechContextCatalog.contextualStrings()
-        if !contextTerms.isEmpty {
-            let analysisContext = AnalysisContext()
-            analysisContext.contextualStrings[.general] = contextTerms
-            try? await newAnalyzer.setContext(analysisContext)
-        }
-
-        resetPipelineTimelineAndStore(
-            transcriber: newTranscriber,
-            converter: newConverter,
-            analyzer: newAnalyzer,
-            continuation: newContinuation
-        )
-
-        let newAnalyzerTask = Task.detached { [weak self] in
-            do {
-                try await newAnalyzer.start(inputSequence: stream)
-            } catch is CancellationError {
-                return
-            } catch {
-                fputs("[SpeechEngine] SpeechAnalyzer start error: \(error)\n", stderr)
-                self?.onStatusChange?("ASR 错误: \(error.localizedDescription)")
-            }
-        }
-
-        let newResultsTask = Task.detached { [weak self] in
-            do {
-                for try await result in newTranscriber.results {
-                    if Task.isCancelled { break }
-                    self?.handleTranscriberResult(result)
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                let nsErr = error as NSError
-                fputs("[SpeechEngine] transcriber.results error: \(error)\n", stderr)
-                if nsErr.domain == "SFSpeechErrorDomain" && nsErr.code == 17,
-                   self?.isEngineRunning == true {
-                    self?.scheduleAudioReconfigure()
-                }
-            }
-        }
-
-        attachPipelineTasks(analyzerTask: newAnalyzerTask, resultsTask: newResultsTask)
-    }
-
+    /// Verifies 2 cycles of live `AVAudioEngine` -> 16 kHz mono Int16 -> 20 ms AudioToolbox Opus pipeline rebuild.
     static func verifyMicSwitchPipelineRebuild() async -> Bool {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             return true
         }
-        let desired = Locale(identifier: "zh-CN")
-        let locale = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
-        let status = await AssetInventory.status(forModules: [SpeechTranscriber(locale: locale, preset: .progressiveTranscription)])
-        guard status == .installed else {
-            return true
+        guard let targetFmt = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: true
+        ) else {
+            return false
         }
 
         let defaultID = defaultInputDeviceID()
         for cycle in 1...2 {
+            guard let opusEnc = VokieOpusFrameEncoder.makeIfAvailable() else {
+                return false
+            }
             let eng = AVAudioEngine()
             _ = setInputDevice(defaultID, on: eng.inputNode)
             let hwFormat = eng.inputNode.outputFormat(forBus: 0)
@@ -962,49 +857,47 @@ final class SpeechEngine: @unchecked Sendable {
                       sampleRate: hwFormat.sampleRate,
                       channels: 1,
                       interleaved: false
-                  ) else {
+                  ),
+                  let pcmConv = AVAudioConverter(from: monoFmt, to: targetFmt) else {
                 return false
             }
 
-            let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
-            guard let converter = try? await AnalyzerInputConverter.converter(compatibleWith: [transcriber]) else {
-                return false
-            }
-            let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
-            let analyzer = SpeechAnalyzer(modules: [transcriber])
-            final class Code17Tracker: @unchecked Sendable {
+            final class OpusPacketTracker: @unchecked Sendable {
                 private let lock = NSLock()
-                private var hit = false
-                func markHit() { lock.lock(); hit = true; lock.unlock() }
-                func didHit() -> Bool { lock.lock(); defer { lock.unlock() }; return hit }
+                private var frames = 0
+                private var failed = false
+                func record(count: Int) { lock.lock(); frames += count; lock.unlock() }
+                func markFailed() { lock.lock(); failed = true; lock.unlock() }
+                func snapshot() -> (Int, Bool) { lock.lock(); defer { lock.unlock() }; return (frames, failed) }
             }
-            let tracker = Code17Tracker()
+            let tracker = OpusPacketTracker()
 
-            let aTask = Task.detached {
-                try? await analyzer.start(inputSequence: stream)
-            }
-            let rTask = Task.detached {
+            eng.inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
+                guard let monoBuf = extractMonoFloatBuffer(buffer, monoFormat: monoFmt) else { return }
+                let ratio = targetFmt.sampleRate / monoBuf.format.sampleRate
+                let cap = AVAudioFrameCount(max(64, Int(ceil(Double(monoBuf.frameLength) * ratio)) + 16))
+                guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: cap) else { return }
+                var err: NSError?
+                var provided = false
+                let status = pcmConv.convert(to: outBuf, error: &err) { _, outStatus in
+                    if provided {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    provided = true
+                    outStatus.pointee = .haveData
+                    return monoBuf
+                }
+                guard status != .error, err == nil, outBuf.frameLength > 0,
+                      let int16Ptr = outBuf.int16ChannelData?[0] else {
+                    return
+                }
+                let pcmData = Data(bytes: int16Ptr, count: Int(outBuf.frameLength) * 2)
                 do {
-                    for try await _ in transcriber.results {
-                        if Task.isCancelled { break }
-                    }
-                } catch is CancellationError {
-                    return
+                    let opusFrames = try opusEnc.encode(pcm: pcmData)
+                    tracker.record(count: opusFrames.count)
                 } catch {
-                    let nsErr = error as NSError
-                    if nsErr.domain == "SFSpeechErrorDomain" && nsErr.code == 17 {
-                        tracker.markHit()
-                    }
-                }
-            }
-
-            eng.inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, when in
-                guard let monoBuf = extractMonoFloatBuffer(buffer, monoFormat: monoFmt),
-                      let inputs = try? converter.convert(monoBuf, at: when) else {
-                    return
-                }
-                for item in inputs {
-                    continuation.yield(item)
+                    tracker.markFailed()
                 }
             }
             eng.prepare()
@@ -1013,24 +906,159 @@ final class SpeechEngine: @unchecked Sendable {
             } catch {
                 eng.inputNode.removeTap(onBus: 0)
                 eng.stop()
-                continuation.finish()
-                aTask.cancel()
-                rTask.cancel()
                 fputs("[SpeechEngine] verifyMicSwitchPipelineRebuild cycle \(cycle) start error: \(error)\n", stderr)
                 return false
             }
 
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            for _ in 0..<10 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                let (cnt, failed) = tracker.snapshot()
+                if failed || cnt > 0 {
+                    break
+                }
+            }
             eng.inputNode.removeTap(onBus: 0)
             eng.stop()
-            continuation.finish()
-            aTask.cancel()
-            rTask.cancel()
+            eng.reset()
 
-            if tracker.didHit() {
+            let (_, didFail) = tracker.snapshot()
+            let flushed = (try? opusEnc.finish()) ?? []
+            if didFail || flushed.isEmpty {
+                fputs("[SpeechEngine] verifyMicSwitchPipelineRebuild cycle \(cycle) failed=\(didFail) flushed=\(flushed.count)\n", stderr)
                 return false
             }
         }
+        return true
+    }
+
+    /// Offline self-test of Vokie QUIC+Opus / WSS VOPU codecs, nack backfill ring, URL derivation, and UtteranceSlicer.
+    static func verifyVokieAsrStack() -> Bool {
+        // 1. AudioToolbox 16 kHz mono 20 ms Opus encoding
+        guard let encoder = VokieOpusFrameEncoder.makeIfAvailable() else {
+            fputs("[SpeechEngine] verifyVokieAsrStack: VokieOpusFrameEncoder unavailable\n", stderr)
+            return false
+        }
+        var syntheticPcm = Data(capacity: 640 * 5)
+        for i in 0..<(320 * 5) {
+            let sample = Int16(clamping: Int(8000.0 * sin(2.0 * Double.pi * 440.0 * Double(i) / 16000.0)))
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { syntheticPcm.append(contentsOf: $0) }
+        }
+        guard let opusFrames = try? encoder.encode(pcm: syntheticPcm),
+              opusFrames.count == 5,
+              let tailFrames = try? encoder.finish(),
+              !tailFrames.isEmpty else {
+            fputs("[SpeechEngine] verifyVokieAsrStack: Opus frame count mismatch\n", stderr)
+            return false
+        }
+
+        // 2. QUIC 12-byte datagram + Control Stream framing + Backfill framing + RingBuffer replay
+        var ring = VokieQuicOpusRingBuffer(capacity: 8)
+        for (idx, payload) in opusFrames.enumerated() {
+            guard (try? VokieOpusTocParser.samples16k(in: payload)) == 320 else {
+                return false
+            }
+            let dgram = VokieQuicOpusFrame(
+                flags: 0,
+                frameSamples: 320,
+                seq: UInt32(idx),
+                sampleOffset: UInt32(idx * 320),
+                opus: payload
+            )
+            let wire = dgram.encoded()
+            guard let decoded = try? VokieQuicOpusFrame.decode(wire),
+                  decoded == dgram,
+                  !decoded.isBackfill else {
+                return false
+            }
+            ring.store(dgram)
+        }
+        let nackReplay = ring.frames(for: [1, 3])
+        guard nackReplay.count == 2,
+              let bfWire = try? VokieQuicBackfillFraming.encode(nackReplay[0]),
+              let bfDecoded = try? VokieQuicBackfillFraming.decode(bfWire),
+              bfDecoded.isBackfill,
+              bfDecoded.seq == 1,
+              bfDecoded.opus == opusFrames[1] else {
+            fputs("[SpeechEngine] verifyVokieAsrStack: QUIC backfill codec failed\n", stderr)
+            return false
+        }
+
+        guard let startJson = try? VokieRealtimeOutboundEncoder.start(
+            model: "vokie-streaming-asr",
+            language: "zh",
+            hotwords: "Antigravity、网易云音乐",
+            finalizationMode: .streamOnly,
+            audioFormat: .opus,
+            isQuic: true
+        ), let authJson = try? VokieRealtimeOutboundEncoder.auth(token: "test-token"),
+           let framed1 = try? VokieQuicControlFraming.frame(authJson),
+           let framed2 = try? VokieQuicControlFraming.frame(startJson) else {
+            return false
+        }
+        var combinedStream = Data()
+        combinedStream.append(framed1)
+        combinedStream.append(framed2)
+        var parser = VokieQuicControlStreamParser()
+        let splitIdx = 7
+        guard let partA = try? parser.append(Data(combinedStream.prefix(splitIdx))),
+              partA.isEmpty,
+              let partB = try? parser.append(Data(combinedStream.dropFirst(splitIdx))),
+              partB.count == 2,
+              partB[0] == authJson,
+              partB[1] == startJson else {
+            fputs("[SpeechEngine] verifyVokieAsrStack: QUIC control parser failed\n", stderr)
+            return false
+        }
+
+        // 3. WSS VOPU (opus-frames-v1) packetizer + timeline round-trip
+        let packetizer = VokieOpusPacketizer(framesPerPacket: 2, startSample: 0)
+        guard let vopuPkts = try? packetizer.append(opusFrames),
+              vopuPkts.count == 2,
+              let vopuTail = try? packetizer.flush(),
+              vopuTail.count == 1,
+              let decodedVopu = try? VokieVopuPacketCodec.decode(vopuPkts[0]),
+              decodedVopu.frames.count == 2,
+              decodedVopu.sampleCount == 640,
+              decodedVopu.startSample == 0,
+              decodedVopu.endSample == 640 else {
+            fputs("[SpeechEngine] verifyVokieAsrStack: VOPU codec failed\n", stderr)
+            return false
+        }
+
+        // 4. UtteranceSlicer: multi-clause, early Jev commit suppression, and same-fid continuation stripping
+        var slicer = VokieUtteranceSlicer()
+        guard slicer.applyPartial(id: 1, text: "打开网易")?.text == "打开网易",
+              slicer.applyFinal(VokieRealtimeFinalSegment(fid: 1, kind: nil, text: "打开网易云音乐，", startTime: 0, endTime: 1))?.text == "打开网易云音乐，",
+              slicer.applyPartial(id: 2, text: "播放刘德华")?.text == "打开网易云音乐，播放刘德华" else {
+            return false
+        }
+        // Early Jev commit while segment 2 is still partial!
+        slicer.commitUtterance()
+        // Late punctuation update / final for segment 2 must be suppressed:
+        guard slicer.applyPartial(id: 2, text: "播放刘德华。") == nil,
+              slicer.applyFinal(VokieRealtimeFinalSegment(fid: 2, kind: nil, text: "播放刘德华。", startTime: 1, endTime: 2)) == nil else {
+            fputs("[SpeechEngine] verifyVokieAsrStack: early commit duplicate suppression failed\n", stderr)
+            return false
+        }
+        // Early commit followed immediately by continuation inside same server fid=3:
+        _ = slicer.applyPartial(id: 3, text: "往下滑")
+        slicer.commitUtterance()
+        guard slicer.applyPartial(id: 3, text: "往下滑，点第一个")?.text == "点第一个",
+              slicer.applyFinal(VokieRealtimeFinalSegment(fid: 3, kind: nil, text: "往下滑，点第一个。", startTime: 2, endTime: 4))?.text == "点第一个。" else {
+            fputs("[SpeechEngine] verifyVokieAsrStack: same-fid continuation strip failed\n", stderr)
+            return false
+        }
+        slicer.commitUtterance()
+
+        // 5. Endpoint derivation check
+        let derivedQuic = VokieAsrConfigResolver.deriveQuicURL(
+            fromWebSocketURL: "wss://asr.example.com/v1/realtime/transcriptions"
+        )
+        guard derivedQuic == "https://asr.example.com/v1/realtime/transcriptions/quic" else {
+            return false
+        }
+
         return true
     }
 
@@ -1038,6 +1066,7 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.lock()
         manuallyStopped = false
         _autoReconfigureCount = 0
+        pcmAccumulator.removeAll(keepingCapacity: true)
         let alreadyRunning = isRunning
         stateLock.unlock()
         return alreadyRunning
@@ -1060,14 +1089,13 @@ final class SpeechEngine: @unchecked Sendable {
         configRestartWorkItem = nil
         reconfigureTask?.cancel()
         reconfigureTask = nil
-        segments.removeAll()
         pcmAccumulator.removeAll(keepingCapacity: true)
         stateLock.unlock()
         return wasRunning
     }
 
     static func verifyTrueStopAndResume() async -> Bool {
-        let engine = SpeechEngine()
+        let engine = SpeechEngine(connectRemoteAsr: false)
         engine.stop(manual: true)
         guard engine.isManuallyStopped == true && engine.isEngineRunning == false else {
             return false
@@ -1077,69 +1105,62 @@ final class SpeechEngine: @unchecked Sendable {
             return false
         }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-            let desired = Locale(identifier: "zh-CN")
-            let locale = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
-            let assetStatus = await AssetInventory.status(forModules: [SpeechTranscriber(locale: locale, preset: .progressiveTranscription)])
-            if assetStatus == .installed {
-                final class PacketCounter: @unchecked Sendable {
-                    private let lock = NSLock()
-                    private var count = 0
-                    func inc() { lock.lock(); count += 1; lock.unlock() }
-                    func value() -> Int { lock.lock(); defer { lock.unlock() }; return count }
-                }
-                let counter = PacketCounter()
-                engine.onAudioPacket160ms = { _ in
-                    counter.inc()
-                }
-                do {
-                    // Phase 1: start -> wait 0.55s -> verify pktPhase1 > 0 -> stop
-                    try await engine.start()
-                    guard engine.isEngineRunning == true && !engine.isManuallyStopped else {
-                        engine.stop(manual: true)
-                        return false
-                    }
-                    try? await Task.sleep(nanoseconds: 550_000_000)
-                    let pktPhase1 = counter.value()
-                    guard pktPhase1 > 0 else {
-                        fputs("[SpeechEngine] verifyTrueStopAndResume phase1 failed: pktPhase1=\(pktPhase1)\n", stderr)
-                        engine.stop(manual: true)
-                        return false
-                    }
-
-                    engine.stop(manual: true)
-                    guard !engine.isEngineRunning && engine.isManuallyStopped else {
-                        return false
-                    }
-                    let countAtStop = counter.value()
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    let countAfterStop = counter.value()
-                    guard countAfterStop == countAtStop else {
-                        fputs("[SpeechEngine] verifyTrueStopAndResume leaked packets while stopped: \(countAtStop) -> \(countAfterStop)\n", stderr)
-                        return false
-                    }
-
-                    // Phase 2: resume start -> wait 0.95s -> verify pktPhase2 > 0 and autoReconfigureCount == 0 -> stop
-                    try await engine.start()
-                    guard engine.isEngineRunning == true && !engine.isManuallyStopped else {
-                        engine.stop(manual: true)
-                        return false
-                    }
-                    try? await Task.sleep(nanoseconds: 950_000_000)
-                    let pktPhase2 = counter.value() - countAfterStop
-                    let reconfCount = engine.autoReconfigureCount
-                    engine.stop(manual: true)
-                    guard !engine.isEngineRunning && engine.isManuallyStopped else {
-                        return false
-                    }
-                    guard pktPhase2 > 0 && reconfCount == 0 else {
-                        fputs("[SpeechEngine] verifyTrueStopAndResume phase2 failed: pktPhase2=\(pktPhase2), autoReconfigureCount=\(reconfCount)\n", stderr)
-                        return false
-                    }
-                } catch {
-                    fputs("[SpeechEngine] verifyTrueStopAndResume failed: \(error)\n", stderr)
+            final class PacketCounter: @unchecked Sendable {
+                private let lock = NSLock()
+                private var count = 0
+                func inc() { lock.lock(); count += 1; lock.unlock() }
+                func value() -> Int { lock.lock(); defer { lock.unlock() }; return count }
+            }
+            let counter = PacketCounter()
+            engine.onAudioPacket160ms = { _ in
+                counter.inc()
+            }
+            do {
+                try await engine.start()
+                guard engine.isEngineRunning == true && !engine.isManuallyStopped else {
                     engine.stop(manual: true)
                     return false
                 }
+                try? await Task.sleep(nanoseconds: 550_000_000)
+                let pktPhase1 = counter.value()
+                guard pktPhase1 > 0 else {
+                    fputs("[SpeechEngine] verifyTrueStopAndResume phase1 failed: pktPhase1=\(pktPhase1)\n", stderr)
+                    engine.stop(manual: true)
+                    return false
+                }
+
+                engine.stop(manual: true)
+                guard !engine.isEngineRunning && engine.isManuallyStopped else {
+                    return false
+                }
+                let countAtStop = counter.value()
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                let countAfterStop = counter.value()
+                guard countAfterStop == countAtStop else {
+                    fputs("[SpeechEngine] verifyTrueStopAndResume leaked packets while stopped: \(countAtStop) -> \(countAfterStop)\n", stderr)
+                    return false
+                }
+
+                try await engine.start()
+                guard engine.isEngineRunning == true && !engine.isManuallyStopped else {
+                    engine.stop(manual: true)
+                    return false
+                }
+                try? await Task.sleep(nanoseconds: 950_000_000)
+                let pktPhase2 = counter.value() - countAfterStop
+                let reconfCount = engine.autoReconfigureCount
+                engine.stop(manual: true)
+                guard !engine.isEngineRunning && engine.isManuallyStopped else {
+                    return false
+                }
+                guard pktPhase2 > 0 && reconfCount == 0 else {
+                    fputs("[SpeechEngine] verifyTrueStopAndResume phase2 failed: pktPhase2=\(pktPhase2), autoReconfigureCount=\(reconfCount)\n", stderr)
+                    return false
+                }
+            } catch {
+                fputs("[SpeechEngine] verifyTrueStopAndResume failed: \(error)\n", stderr)
+                engine.stop(manual: true)
+                return false
             }
         }
         return true
@@ -1148,30 +1169,15 @@ final class SpeechEngine: @unchecked Sendable {
     func start() async throws {
         let alreadyRunning = beginStartStateUpdate()
         guard !alreadyRunning else { return }
-        guard SpeechTranscriber.isAvailable else {
-            throw NSError(domain: "SpeechEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "SpeechTranscriber unavailable"])
-        }
 
-        let desired = Locale(identifier: "zh-CN")
-        let locale = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
-        self.resolvedLocale = locale
-        let probeTranscriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
-
-        let status = await AssetInventory.status(forModules: [probeTranscriber])
-        if status == .supported || status == .downloading {
-            onStatusChange?("正在准备本地语音模型(\(locale.identifier))...")
-            if let req = try await AssetInventory.assetInstallationRequest(supporting: [probeTranscriber]) {
-                try await req.downloadAndInstall()
-            }
-        } else if status == .unsupported {
-            throw NSError(domain: "SpeechEngine", code: 2, userInfo: [NSLocalizedDescriptionKey: "Locale \(locale.identifier) unsupported"])
-        }
-
-        try await rebuildSpeechAnalyzerPipeline(locale: locale)
         let activeDeviceName = try mountAndStartAudioHardware(reason: "start")
         installAudioHardwareListeners()
         setEngineRunning(true)
-        onStatusChange?("本地语音已就绪 (\(activeDeviceName))")
+
+        if connectRemoteAsr {
+            onStatusChange?("正在连接 Vokie ASR (\(activeDeviceName))...")
+            vokieAsr.start(deviceName: activeDeviceName)
+        }
         onDevicesChanged?(Self.listInputDevices(), currentSelectedDeviceUID)
         onOutputDevicesChanged?(Self.listOutputDevices())
     }
@@ -1201,10 +1207,13 @@ final class SpeechEngine: @unchecked Sendable {
         incrementAutoReconfigureCount()
         cleanupCurrentAudioEngine()
         do {
-            try await rebuildSpeechAnalyzerPipeline(locale: resolvedLocale)
             let activeDeviceName = try mountAndStartAudioHardware(reason: "reconfigure")
             setEngineRunning(true)
-            onStatusChange?("音频设备已切换至 \(activeDeviceName)，语音流已自动恢复")
+            if connectRemoteAsr {
+                vokieAsr.updateDeviceName(activeDeviceName)
+            } else {
+                onStatusChange?("音频设备已切换至 \(activeDeviceName)")
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -1216,56 +1225,9 @@ final class SpeechEngine: @unchecked Sendable {
     func stop(manual: Bool = true) {
         let wasRunning = beginStopStateUpdate(manual: manual)
         uninstallAudioHardwareListeners()
+        vokieAsr.stop()
         guard wasRunning else { return }
         cleanupCurrentAudioEngine()
-        let old = takeAndClearPipelineForTeardown()
-        old.continuation?.finish()
-        old.analyzerTask?.cancel()
-        old.resultsTask?.cancel()
-        if let oldAnalyzer = old.analyzer {
-            Task {
-                await oldAnalyzer.cancelAndFinishNow()
-            }
-        }
-    }
-
-    private func handleTranscriberResult(_ result: SpeechTranscriber.Result) {
-        let startSec = result.range.start.seconds
-        let durationSec = max(0.0, result.range.duration.seconds)
-        let endSec = startSec + durationSec
-        let fullSegmentText = String(result.text.characters)
-        let cleaned = fullSegmentText.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        stateLock.lock()
-        guard isRunning else {
-            stateLock.unlock()
-            return
-        }
-        if endSec > latestSeenEndSec {
-            latestSeenEndSec = endSec
-        }
-        if endSec <= cutoffEndSec + 0.12 {
-            stateLock.unlock()
-            return
-        }
-
-        segments.removeAll { seg in
-            let overlap = min(seg.end, endSec) - max(seg.start, startSec)
-            return overlap > 0.04 || abs(seg.start - startSec) < 0.28
-        }
-        if !cleaned.isEmpty {
-            segments.append(TranscriptSegment(
-                start: startSec,
-                end: endSec,
-                text: fullSegmentText,
-                isFinal: result.isFinal
-            ))
-            segments.sort { $0.start < $1.start }
-        }
-        let combined = segments.map(\.text).joined()
-        stateLock.unlock()
-
-        onTranscript?(combined, result.isFinal)
     }
 
     static func extractMonoFloatBuffer(_ buffer: AVAudioPCMBuffer, monoFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
@@ -1370,67 +1332,26 @@ final class SpeechEngine: @unchecked Sendable {
         muted: Bool,
         manuallyStopped: Bool,
         monoFmt: AVAudioFormat?,
-        pcmConv: AVAudioConverter?,
-        speechConv: AnalyzerInputConverter?,
-        continuation: AsyncStream<AnalyzerInput>.Continuation?
+        pcmConv: AVAudioConverter?
     ) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (isMuted, manuallyStopped, monoFloatFormat, pcmConverter, speechConverter, inputContinuation)
+        return (isMuted, manuallyStopped, monoFloatFormat, pcmConverter)
     }
 
-    private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
+    private func processAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         let snap = snapshotAudioProcessingState()
         if snap.muted || snap.manuallyStopped {
             return
         }
 
         guard let monoFmt = snap.monoFmt,
-              let monoBuf = Self.extractMonoFloatBuffer(buffer, monoFormat: monoFmt) else {
+              let monoBuf = Self.extractMonoFloatBuffer(buffer, monoFormat: monoFmt),
+              let pcmConv = snap.pcmConv else {
             return
         }
 
-        // Branch A: Feed native macOS SpeechAnalyzer with 1-ch Float32 buffer
-        if let speechConverter = snap.speechConv, let continuation = snap.continuation {
-            do {
-                let inputs = try speechConverter.convert(monoBuf, at: when)
-                var maxEnd: CMTime?
-                var fallbackDur = CMTime.zero
-                for item in inputs {
-                    continuation.yield(item)
-                    let dur = item.bufferDuration.isNumeric ? item.bufferDuration : .zero
-                    if let start = item.bufferStartTime, start.isNumeric {
-                        let end = CMTimeAdd(start, dur)
-                        maxEnd = maxEnd.map { CMTimeMaximum($0, end) } ?? end
-                    } else if dur > .zero {
-                        fallbackDur = CMTimeAdd(fallbackDur, dur)
-                    }
-                }
-                if maxEnd != nil || fallbackDur > .zero {
-                    stateLock.lock()
-                    if let end = maxEnd {
-                        latestAudioEndTime = CMTimeMaximum(latestAudioEndTime, end)
-                    } else {
-                        latestAudioEndTime = CMTimeAdd(latestAudioEndTime, fallbackDur)
-                    }
-                    stateLock.unlock()
-                }
-            } catch {
-                var shouldLog = false
-                stateLock.lock()
-                if !didLogSpeechConvertError {
-                    didLogSpeechConvertError = true
-                    shouldLog = true
-                }
-                stateLock.unlock()
-                if shouldLog {
-                    fputs("[SpeechEngine] AnalyzerInputConverter error: \(error)\n", stderr)
-                }
-            }
-        }
-
-        // Branch B: Convert 1-ch Float32 to 16kHz mono int16 PCM and emit 5120-byte (160ms) chunks
-        guard let pcmConv = snap.pcmConv else { return }
+        // Convert 1-ch Float32 hardware buffer to 16 kHz mono Int16 PCM once for both branches
         let ratio = targetPCMFormat.sampleRate / monoBuf.format.sampleRate
         let capacity = AVAudioFrameCount(max(64, Int(ceil(Double(monoBuf.frameLength) * ratio)) + 16))
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetPCMFormat, frameCapacity: capacity) else { return }
@@ -1453,9 +1374,14 @@ final class SpeechEngine: @unchecked Sendable {
 
         let frameCount = Int(outBuf.frameLength)
         guard frameCount > 0, let int16Ptr = outBuf.int16ChannelData?[0] else { return }
-        let byteCount = frameCount * 2
-        let rawBytes = Data(bytes: int16Ptr, count: byteCount)
+        let rawBytes = Data(bytes: int16Ptr, count: frameCount * 2)
 
+        // Branch A: Immediately stream 16 kHz PCM into Vokie QUIC+Opus (20 ms datagrams / VOPU packets)
+        if connectRemoteAsr {
+            vokieAsr.send(pcm16: rawBytes)
+        }
+
+        // Branch B: Emit 5120-byte (160 ms) 16 kHz Int16 PCM chunks to Jev VAD / Turn / Speaker worker
         var packetsToSend: [Data] = []
         stateLock.lock()
         if manuallyStopped || isMuted {

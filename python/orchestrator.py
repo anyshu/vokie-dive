@@ -148,6 +148,7 @@ class OrchestratorState:
         # Round 6: Tri-regime endpointing, speculative prepare_utterance & 15s repeat-scroll memory
         self.last_prepare_sent_ts: float = 0.0
         self.incomplete_hold_until: float = 0.0
+        self.pending_jev_turn_until: float = 0.0
         self.last_scroll_state: dict[str, Any] | None = None
 
 
@@ -381,10 +382,14 @@ def _normalize_deixis_phrase(text: str) -> str:
 
 
 COMMAND_VERBS = (
-    "打开", "启动", "切到", "切换", "关闭", "退出",
-    "输入", "打字", "写", "发送", "搜索", "搜", "查找", "查一下", "查询",
+    "打开", "启动", "切到", "切换", "关闭", "关掉", "退出",
+    "输入", "打字", "写进", "写入", "写一下", "写个", "写一段", "写到", "帮我写", "发送",
+    "搜索", "搜一下", "搜一搜", "搜个", "查找", "查一下", "查询",
     "网页", "浏览器", "百度", "谷歌", "必应", "哔哩", "b站", "网易", "音乐",
-    "播放", "放一首", "听", "暂停", "点击", "点一下", "双击",
+    "播放", "播一下", "放一下", "放一首", "听歌", "听音乐", "听一首", "听一下", "暂停",
+    "点击", "点一下", "点开", "双击",
+    "切一下", "切一首", "换歌", "换首歌", "这首歌", "那首歌", "歌曲",
+    "在哪", "指给我看", "教我",
     "滚动", "往下", "往上", "翻页", "page down", "page up", "再滑", "再滚",
     "回车", "复制", "粘贴", "刷新", "返回", "新建", "保存",
     "后退", "前进", "撤销", "撤回", "重做", "恢复撤销", "反撤销", "redo",
@@ -396,6 +401,20 @@ COMMAND_VERBS = (
     "分屏", "左半屏", "右半屏", "居中",
 )
 BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击"}
+_CHATTER_OPENER_RE = re.compile(
+    r"^(?:你们|他们|她们|大家|有人|感觉|我觉得|我感觉|其实|所以|但是|不过|因为|如果|好像|应该|不是不是|就是说|意思是|对啊|是吧|这个哪个|低一点点)"
+)
+_CHATTER_DISCUSSION_MARKERS = ("是不是", "对不对", "有没有", "这玩意", "为什么", "干嘛", "啥意思", "没有对啊")
+_COMMAND_PREFIXES = (
+    "打开", "开启", "启动", "切到", "切换", "关闭", "退出",
+    "搜索", "搜", "查找", "查", "播放", "放一首", "点播",
+    "点击", "点一下", "点开", "点这", "点那", "双击",
+    "输入", "打字", "写", "听", "发送", "帮我", "请", "给我", "麻烦", "把", "换",
+    "滚动", "往下", "往上", "翻页", "放大", "缩小", "返回", "刷新",
+    "撤销", "重做", "新建", "保存", "复制", "粘贴",
+    "全屏", "最大化", "最小化", "分屏", "左半屏", "右半屏", "居中",
+    "静音", "大声", "小声", "暂停", "继续",
+)
 
 _TRAILING_PAUSE_PUNCT = frozenset("，,、：:；;…")
 _TERMINAL_PUNCT = frozenset("。！？!?")
@@ -581,8 +600,6 @@ def is_actionable_voice_command(
         return False, "内容过短"
     if cleaned in BARE_INCOMPLETE_TAILS:
         return False, "指令不完整"
-    if speaker_verified and len(cleaned) <= 75:
-        return True, cleaned
     ann_active = (
         state.last_annotated_target is not None
         and (time.monotonic() - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
@@ -590,19 +607,36 @@ def is_actionable_voice_command(
     if (has_recent_context or ann_active) and _normalize_deixis_phrase(cleaned) in DEIXIS_ACT_PHRASES:
         return True, cleaned
     lower = cleaned.lower()
-    starts_with_verb = any(lower.startswith(v) for v in ("打开", "启动", "切到", "切换", "搜索", "搜", "查找", "查", "播放", "点击", "输入", "帮我", "请", "把", "换", "点"))
-    if len(cleaned) > 55 and not starts_with_verb:
-        return False, "疑似环境闲聊（过长且非指令开头）"
-    has_keyword = any(k in lower for k in COMMAND_VERBS)
-    has_app = any(len(a) >= 3 and a.lower() in lower for a in (installed_apps or []))
-    if has_recent_context and len(cleaned) <= 24 and any(
-        p in cleaned for p in (
-            "刚才那", "刚才查", "刚才搜", "上面那", "下面那",
-            "点这", "点那", "选这", "选那", "打开这", "打开那",
-            "用这", "把这", "把刚才",
-        )
-    ):
+    starts_with_verb = any(lower.startswith(v) for v in _COMMAND_PREFIXES)
+    has_guide_query = any(g in cleaned for g in ("在哪", "指给我看", "教我"))
+    is_chatter_opener = bool(_CHATTER_OPENER_RE.match(cleaned))
+    is_chatter_discussion = (not has_guide_query) and (
+        any(m in cleaned for m in _CHATTER_DISCUSSION_MARKERS)
+        or bool(re.search(r"怎么.+呢$", cleaned))
+    )
+    if not starts_with_verb:
+        if is_chatter_opener:
+            return False, "疑似环境闲聊（对话开头）"
+        if is_chatter_discussion:
+            return False, "疑似环境闲聊（讨论/问句）"
+        if len(cleaned) > 22:
+            return False, "疑似环境闲聊（过长且非指令开头）"
+    if speaker_verified and len(cleaned) <= 24 and not is_chatter_opener and not is_chatter_discussion:
         return True, cleaned
+    lower_for_kw = lower.replace("输入法", "")
+    has_keyword = any(k in lower_for_kw for k in COMMAND_VERBS)
+    has_app = any(len(a) >= 3 and a.lower() in lower for a in (installed_apps or []))
+    if has_recent_context and len(cleaned) <= 24:
+        deixis_head = re.sub(r"^(?:请|帮我|给我|麻烦你|麻烦|把)+\s*", "", cleaned)
+        if any(
+            deixis_head.startswith(p) for p in (
+                "刚才那", "刚才查", "刚才搜", "上面那", "下面那",
+                "点这", "点那", "选这", "选那", "打开这", "打开那",
+                "用这", "用那", "换这", "换那", "放这", "放那",
+                "播放这", "播放那", "切这", "切那", "把这", "把那",
+            )
+        ):
+            return True, cleaned
     if not (has_keyword or has_app):
         return False, "未识别到桌面操控指令关键词"
     return True, cleaned
@@ -631,17 +665,20 @@ async def commit_utterance(reason: str) -> None:
             state.last_asr_is_final = False
             state.last_asr_change_ts = 0.0
             state.incomplete_hold_until = 0.0
+            state.pending_jev_turn_until = 0.0
         return
 
     async with state.utterance_lock:
         raw = state.current_utterance_text.strip()
         if not raw:
             state.incomplete_hold_until = 0.0
+            state.pending_jev_turn_until = 0.0
             return
         state.current_utterance_text = ""
         state.last_asr_is_final = False
         state.last_asr_change_ts = 0.0
         state.incomplete_hold_until = 0.0
+        state.pending_jev_turn_until = 0.0
 
     await send_host_json({"type": "commit_utterance"})
 
@@ -1063,6 +1100,55 @@ def _is_commit_or_send_action(
     return False
 
 
+def _resolve_click_xy(action_obj: dict[str, Any], ui_elements: list[dict[str, Any]]) -> tuple[float, float] | None:
+    act = str(action_obj.get("action") or "")
+    if act == "click":
+        try:
+            return float(action_obj.get("x", -1000)), float(action_obj.get("y", -1000))
+        except (TypeError, ValueError):
+            return None
+    if act == "click_id":
+        tid = action_obj.get("id")
+        el = next((e for e in ui_elements if e.get("id") == tid), None)
+        if el is not None:
+            try:
+                return float(el.get("x", -1000)), float(el.get("y", -1000))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _is_same_ineffective_target(
+    action_obj: dict[str, Any],
+    prev_action: dict[str, Any],
+    ui_elements: list[dict[str, Any]],
+    frontmost_app: str = "",
+) -> bool:
+    _ = frontmost_app
+    act1 = str(action_obj.get("action") or "")
+    act2 = str(prev_action.get("action") or "")
+    if act1 in ("click", "click_id") and act2 in ("click", "click_id"):
+        if act1 == "click_id" and act2 == "click_id" and action_obj.get("id") == prev_action.get("id"):
+            return True
+        p1 = _resolve_click_xy(action_obj, ui_elements)
+        p2 = _resolve_click_xy(prev_action, ui_elements)
+        if p1 is not None and p2 is not None and p1[0] >= 0 and p2[0] >= 0:
+            if abs(p1[0] - p2[0]) <= 18 and abs(p1[1] - p2[1]) <= 18:
+                return True
+        return False
+    if act1 == "click_text" and act2 == "click_text":
+        t1 = str(action_obj.get("text", "")).strip().lower()
+        t2 = str(prev_action.get("text", "")).strip().lower()
+        idx1 = int(action_obj.get("index", 0) or 0)
+        idx2 = int(prev_action.get("index", 0) or 0)
+        return bool(t1 and t1 == t2 and idx1 == idx2)
+    if act1 == "open_app" and act2 == "open_app":
+        n1 = str(action_obj.get("name", "")).strip().lower()
+        n2 = str(prev_action.get("name", "")).strip().lower()
+        return bool(n1 and n1 == n2)
+    return False
+
+
 async def task_runner_loop() -> None:
     base_max_steps = int(os.environ.get("SKYDIVE_MAX_STEPS", "8"))
     action_timeout = float(os.environ.get("SKYDIVE_ACTION_TIMEOUT", "20.0"))
@@ -1108,6 +1194,8 @@ async def task_runner_loop() -> None:
             task_write_uncertain = False
             stale_reobserve_count = 0
             uncertain_reobserve_used = False
+            consecutive_blocked_repeats = 0
+            consecutive_no_change_clicks = 0
             max_steps = base_max_steps
             step_idx = 1
 
@@ -1220,7 +1308,9 @@ async def task_runner_loop() -> None:
                     last_h = history[-1]
                     last_res = last_h.get("result") or {}
                     last_act = last_h.get("action") or {}
-                    if isinstance(last_res, dict) and last_res.get("screen_changed") is False:
+                    if isinstance(last_res, dict) and (
+                        last_res.get("screen_changed") is False or last_res.get("blocked_repeat") is True
+                    ):
                         if last_act.get("action") == "click":
                             obs_extra["roi_focus"] = [int(last_act.get("x", 500)), int(last_act.get("y", 500))]
                         elif last_act.get("action") == "click_id":
@@ -1261,23 +1351,24 @@ async def task_runner_loop() -> None:
                 stream_active = bool(obs.get("stream_active", False))
                 raw_path = obs.get("raw_screenshot_path") or screenshot_path
                 diff_score, prev_raw_frame = compute_frame_diff(prev_raw_frame, raw_path)
-                if (
-                    step_idx > 1
-                    and history
-                    and history[-1]["action"].get("action") != "wait"
-                    and diff_score is not None
-                    and diff_score < 0.008
-                ):
-                    res = history[-1].setdefault("result", {})
-                    if isinstance(res, dict):
-                        res["screen_changed"] = False
-                        if not res.get("uncertain_write") and not res.get("stale_observation"):
-                            res["note"] = (
-                                f"Screen barely changed (diff={diff_score:.4f}); "
-                                "try a different element id/text or coordinates."
-                            )
+                if step_idx > 1 and history and diff_score is not None:
+                    if diff_score < 0.008 and history[-1]["action"].get("action") != "wait":
+                        res = history[-1].setdefault("result", {})
+                        if isinstance(res, dict):
+                            res["screen_changed"] = False
+                            if not res.get("blocked_repeat") and history[-1]["action"].get("action") in ("click", "click_id", "click_text"):
+                                consecutive_no_change_clicks += 1
+                            if not res.get("uncertain_write") and not res.get("stale_observation") and not res.get("blocked_repeat"):
+                                res["note"] = (
+                                    f"CRITICAL: Previous action had NO visible effect (diff={diff_score:.4f}, screen_changed=false). "
+                                    "You MUST NOT repeat the same target/coordinates; inspect the zoomed ROI and pick a DIFFERENT target, scroll, or return done."
+                                )
+                    elif diff_score >= 0.008:
+                        consecutive_no_change_clicks = 0
+                        consecutive_blocked_repeats = 0
 
-                ui_elements = obs.get("ui_elements") or obs.get("ocr_elements") or []
+                ui_elements = obs.get("ui_elements") or []
+                ocr_elements = obs.get("ocr_elements") or []
                 last_ui_elements = ui_elements
                 screen_info = {
                     "frontmost_app": last_frontmost_app,
@@ -1285,7 +1376,7 @@ async def task_runner_loop() -> None:
                     "capture_mode": obs.get("capture_mode", "display"),
                     "installed_apps": obs.get("installed_apps", state.installed_apps),
                     "ui_elements": ui_elements,
-                    "ocr_elements": ui_elements,
+                    "ocr_elements": ocr_elements,
                     "screenshot_b64": screenshot_b64,
                     "roi_b64": roi_b64,
                 }
@@ -1398,9 +1489,16 @@ async def task_runner_loop() -> None:
                                 continue
 
                             if act_name == "done":
+                                task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                                if action_obj.get("ignored") is True:
+                                    task.status = "completed"
+                                    task.summary = "已忽略非操控闲聊"
+                                    task.step_text = "已忽略闲聊"
+                                    finished = True
+                                    break
+
                                 task.status = "completed"
                                 task.summary = str(action_obj.get("summary", "done"))
-                                task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
                                 task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×{task.vlm_calls})"
                                 if action_obj.get("note"):
                                     state.scratchpad = str(action_obj["note"]).strip()
@@ -1428,6 +1526,17 @@ async def task_runner_loop() -> None:
                                         history,
                                         last_ui_elements,
                                     )
+                                has_physical_action = any(
+                                    (h.get("action") or {}).get("action") not in (None, "done", "wait", "save_note")
+                                    for h in history
+                                )
+                                should_speak = bool(action_obj.get("speak") is True) or (
+                                    task.vlm_calls > 0
+                                    and not has_physical_action
+                                    and task.summary.strip() not in ("", "done", "已完成")
+                                )
+                                if should_speak and task.summary.strip():
+                                    await send_host_json({"type": "voice_say", "text": task.summary.strip()[:48]})
                                 await send_host_json({"type": "feedback_sound", "kind": "done"})
                                 finished = True
                                 break
@@ -1450,6 +1559,61 @@ async def task_runner_loop() -> None:
                                 break
                             if state.steer_event.is_set():
                                 break
+
+                            if act_name in ("click", "click_id", "click_text", "open_app") and history:
+                                prev_h = history[-1]
+                                prev_res = prev_h.get("result") or {}
+                                prev_act = prev_h.get("action") or {}
+                                prev_ineffective = (
+                                    isinstance(prev_res, dict)
+                                    and prev_res.get("stale_observation") is not True
+                                    and (
+                                        prev_res.get("screen_changed") is False
+                                        or prev_res.get("blocked_repeat") is True
+                                        or prev_res.get("ok") is False
+                                        or (
+                                            act_name == "open_app"
+                                            and prev_act.get("action") == "open_app"
+                                            and prev_res.get("ok") is not False
+                                        )
+                                    )
+                                )
+                                if prev_ineffective and _is_same_ineffective_target(
+                                    action_obj, prev_act, ui_elements, last_frontmost_app
+                                ):
+                                    consecutive_blocked_repeats += 1
+                                    if "repeat_guard" not in task.accel_tags:
+                                        task.accel_tags.append("repeat_guard")
+                                    if consecutive_blocked_repeats >= 2 or consecutive_no_change_clicks >= 3:
+                                        if "repeat_circuit_breaker" not in task.accel_tags:
+                                            task.accel_tags.append("repeat_circuit_breaker")
+                                        task.status = "failed"
+                                        task.summary = "连续点击同一位置界面无变化，已自动停止避免重复误点"
+                                        task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                                        await send_host_json({"type": "feedback_sound", "kind": "stopped"})
+                                        finished = True
+                                        break
+                                    history.append(
+                                        {
+                                            "step": step_idx,
+                                            "action": action_obj,
+                                            "result": {
+                                                "ok": False,
+                                                "blocked_repeat": True,
+                                                "screen_changed": False,
+                                                "note": (
+                                                    "CRITICAL: Blocked duplicate ineffective action at the same target. "
+                                                    "Inspect the zoomed ROI crop and choose a DIFFERENT visual target, scroll, or return done explaining why it failed."
+                                                ),
+                                            },
+                                            "ui_elements": ui_elements,
+                                        }
+                                    )
+                                    print(
+                                        f"[task {task.id}] Repeat guard blocked duplicate {act_name} at step {step_idx}",
+                                        flush=True,
+                                    )
+                                    break
 
                             need_confirm, confirm_desc, target_el = requires_safety_confirmation(
                                 action_obj, ui_elements, task.instruction
@@ -1679,7 +1843,12 @@ async def jev_client_loop() -> None:
     jev_ws_url = os.environ.get("JEV_WS_URL", "ws://127.0.0.1:18761/stream")
     while True:
         try:
-            async with websockets.connect(jev_ws_url, max_size=4 * 1024 * 1024) as ws:
+            async with websockets.connect(
+                jev_ws_url,
+                max_size=4 * 1024 * 1024,
+                ping_interval=None,
+                ping_timeout=None,
+            ) as ws:
                 state.jev_ws = ws
                 print(f"[orchestrator] Connected to Jev worker at {jev_ws_url}", flush=True)
                 await sync_voiceprint_status()
@@ -1704,6 +1873,7 @@ async def jev_client_loop() -> None:
                         if evt.get("speech_onset") or (not prev_in and state.in_speech):
                             state.speech_onset_ts = time.monotonic()
                             state.incomplete_hold_until = 0.0
+                            state.pending_jev_turn_until = 0.0
                             await send_host_json({"type": "voice_stop"})
                             if state.running_task is not None and state.pending_confirmation is None:
                                 state.running_task.step_text = "👂 检测到开口，准备实时调整..."
@@ -1736,7 +1906,13 @@ async def jev_client_loop() -> None:
                             cur_txt = state.current_utterance_text.strip()
                             if state.incomplete_hold_until > 0.0:
                                 state.incomplete_hold_until = 0.0
+                                state.pending_jev_turn_until = 0.0
                                 await commit_utterance("jev_turn_held")
+                            elif not cur_txt:
+                                # Cloud QUIC+Opus ASR transcript may still be in flight for ~50-200ms
+                                state.pending_jev_turn_until = time.monotonic() + 0.65
+                                state.last_prepare_sent_ts = time.monotonic()
+                                await send_host_json({"type": "prepare_utterance"})
                             elif (
                                 not forced
                                 and cur_txt
@@ -1747,6 +1923,7 @@ async def jev_client_loop() -> None:
                                 await send_host_json({"type": "prepare_utterance"})
                             else:
                                 state.incomplete_hold_until = 0.0
+                                state.pending_jev_turn_until = 0.0
                                 await commit_utterance("jev_turn")
         except Exception as exc:
             state.jev_ws = None
@@ -1759,12 +1936,23 @@ async def jev_client_loop() -> None:
 
 async def asr_watchdog_loop() -> None:
     while True:
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(0.08)
+        now = time.monotonic()
+        if state.pending_jev_turn_until > 0.0 and (state.in_speech or now >= state.pending_jev_turn_until):
+            if not state.in_speech and state.current_utterance_text.strip():
+                state.pending_jev_turn_until = 0.0
+                await commit_utterance("jev_turn")
+                continue
+            state.pending_jev_turn_until = 0.0
         text = state.current_utterance_text.strip()
         if not text or state.last_asr_change_ts <= 0:
             state.incomplete_hold_until = 0.0
             continue
-        now = time.monotonic()
+        if state.pending_jev_turn_until > 0.0 and not state.in_speech:
+            if state.last_asr_is_final or (now - state.last_asr_change_ts) >= 0.18:
+                state.pending_jev_turn_until = 0.0
+                await commit_utterance("jev_turn")
+                continue
         if state.incomplete_hold_until > 0.0:
             if now >= state.incomplete_hold_until and not state.in_speech:
                 state.incomplete_hold_until = 0.0
@@ -1773,7 +1961,7 @@ async def asr_watchdog_loop() -> None:
         elapsed = now - state.last_asr_change_ts
         regime = classify_utterance_regime(text, is_final=state.last_asr_is_final)
         if state.last_asr_is_final:
-            final_cutoff = 0.55 if regime == "complete" else (1.55 if regime == "incomplete" else 0.95)
+            final_cutoff = 0.30 if regime == "complete" else (1.15 if regime == "incomplete" else 0.55)
             if elapsed >= final_cutoff:
                 await commit_utterance("asr_final_timeout")
         elif not state.in_speech:
@@ -1960,6 +2148,16 @@ async def host_ws(ws: WebSocket) -> None:
                         and cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES
                     ):
                         await commit_utterance("instant_abandon")
+                    elif (
+                        state.pending_jev_turn_until > 0.0
+                        and time.monotonic() <= state.pending_jev_turn_until
+                        and not state.in_speech
+                        and is_final
+                        and text.strip()
+                        and classify_utterance_regime(text, is_final=True) in ("complete", "neutral")
+                    ):
+                        state.pending_jev_turn_until = 0.0
+                        await commit_utterance("jev_turn")
                     elif (
                         state.incomplete_hold_until > 0.0
                         and not state.in_speech

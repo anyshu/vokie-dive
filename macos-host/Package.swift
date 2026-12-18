@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "SkydiveHost",
     platforms: [
-        .macOS("27.0")
+        .macOS(.v14)
     ],
     products: [
         .executable(name: "SkydiveHost", targets: ["SkydiveHost"])
@@ -16,7 +16,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
-                .linkedFramework("Speech"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("Network"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Vision"),
                 .linkedFramework("ApplicationServices"),

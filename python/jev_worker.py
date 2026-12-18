@@ -458,4 +458,11 @@ async def stream_ws(ws: WebSocket) -> None:
 
 if __name__ == "__main__":
     port = int(os.environ.get("JEV_PORT", "18761"))
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="info",
+        ws_ping_interval=None,
+        ws_ping_timeout=None,
+    )

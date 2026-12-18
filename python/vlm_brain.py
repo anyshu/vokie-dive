@@ -47,7 +47,7 @@ def load_dotenv_file(env_path: Path | None = None) -> None:
 load_dotenv_file()
 
 SYSTEM_PROMPT = """You are Skydive-MVP, a fast macOS desktop computer-use agent.
-The screenshot contains red Set-of-Mark numbered bounding boxes [1], [2], [3]... matching the UI Elements list.
+The screenshot may contain red Set-of-Mark numbered bounding boxes [1], [2], [3]... ONLY on macOS Accessibility-verified interactive controls (buttons, inputs, links, tabs). Plain text and non-AX graphical icons have NO red boxes.
 Output ONLY compact JSON with NO "thought" field, NO markdown fences, and NO explanation.
 You may output ONE action object, OR a micro-batch {"actions": [action1, action2, ...]} (max 4 deterministic steps on the current window, e.g. click_id -> type_text -> done).
 
@@ -70,11 +70,16 @@ Allowed actions:
 
 Rules:
 - Prefer click_id or type_text(id=...) ONLY when a numbered red box ACTUALLY encloses the exact target button/input.
+- NEVER click or guess an ID from read-only Screen Text Context (OCR) — OCR text has NO clickability guarantee. If a target button/icon has no numbered red box, visually inspect the clean screenshot pixels and use {"action": "click", "x": <0..1000>, "y": <0..1000>, "count": 1}.
+- NEVER invent an ID not listed in UI Elements.
 - Pure graphical icon controls (such as a media player's circular play/pause triangle button ▶ / ||, previous/next track |◀ ▶|, modal dialog close ×, speaker/volume icon, or settings gear) frequently have NO numbered red box! When the target icon itself has NO red box around it, you MUST use {"action": "click", "x": <0..1000>, "y": <0..1000>, "count": 1} (or {"action": "annotate", "x": ..., "y": ..., ...} when guiding) aimed directly at the visual center of that icon — NEVER click or annotate a neighboring numbered box (such as loop/shuffle mode icons, song titles, or lyrics) as a substitute!
+- For search or text inputs WITHOUT a numbered red box: click the input box and immediately type in ONE micro-batch instead of splitting across turns: {"actions": [{"action": "click", "x": <0..1000>, "y": <0..1000>, "count": 1}, {"action": "type_text", "text": "...", "replace": true, "submit": true}]}. Do NOT emit a separate hotkey cmd+a step when "replace": true handles clearing.
 - When opening an app (e.g. "网易云音乐", "微信", "Spotify"), ALWAYS use {"action": "open_app", "name": "<app from Installed Apps>"} if it exists in Installed Apps. NEVER open its website via open_url unless the user explicitly asks for the website/browser ("网页"/"网站"/"浏览器") or the app is absent from Installed Apps.
 - In click_id or type_text, "id" MUST strictly come from the UI Elements list (1..80). NEVER mistake episode numbers or webpage text numbers (e.g. "204", "72") for a SoM element id.
 - When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.
 - When user asks to show/guide/point out where something is ("在哪", "指给我看", "教我怎么", "先别点"), output {"actions": [{"action": "annotate", "id": <id>, "label": "..."}, {"action": "done", "summary": "已标出位置"}]}.
+- When user asks a question about what is currently on screen without requesting any click/input (e.g. "现在是在暂停吗", "这是哪一集"), answer directly without clicking: {"action": "done", "summary": "<简洁中文回答>", "speak": true}.
+- If the utterance is obvious unrelated background chatter with no desktop control or screen-Q&A intent, output {"action": "done", "summary": "ignored_chatter", "ignored": true} without opening apps or clicking.
 - On music/video list rows where play buttons only appear on hover, output {"actions": [{"action": "hover", "id": ...}, {"action": "click_id", "id": ..., "count": 2}]} or hover first.
 - When multiple consecutive actions on the SAME visible screen are obvious (e.g. type_text into id 12 then done), return {"actions": [...]}.
 - Consult Recent Session Context and Scratchpad for follow-up pronouns ("刚才", "第三首", "查到的内容").
@@ -101,6 +106,8 @@ class VLMBrain:
         self._async_http_client: httpx.AsyncClient | None = None
         self._cached_remote_model: str | None = None
         self._remote_cooldown_until: float = 0.0
+        self._last_prewarm_apps_key: str = ""
+        self._last_prewarm_prefix_ts: float = 0.0
 
     @staticmethod
     def _is_remote_fallback_error(exc: Exception) -> bool:
@@ -258,6 +265,11 @@ class VLMBrain:
                 seen.add(low)
                 dedup.append(name)
 
+        # Keep Installed Apps byte-identical across tasks when everything fits within limit
+        # so vLLM prefix caching can reuse the system + apps KV block across different tasks.
+        if len(dedup) <= limit:
+            return sorted(dedup, key=str.lower)
+
         inst_low = instruction.lower()
         wants_netease = any(k in inst_low for k in ("网易", "netease", "音乐", "歌"))
         wants_browser = "浏览器" in inst_low
@@ -293,6 +305,26 @@ class VLMBrain:
             y = el.get("y", 0)
             lines.append(f"[{el_id}] ({role}/{src}) \"{t}\" @({x}, {y})")
         return "\n".join(lines) if lines else "(no UI elements)"
+
+    @staticmethod
+    def _format_ocr_context(ocr_elements: list[dict[str, Any]], limit: int = 20) -> str:
+        lines = []
+        for el in ocr_elements:
+            src = str(el.get("source", "ocr")).strip().lower()
+            role = str(el.get("role", "text")).strip().lower()
+            if src != "ocr" and role != "text":
+                continue
+            t = str(el.get("text", "")).replace("\n", " ").strip()
+            if not t:
+                continue
+            if len(t) > 50:
+                t = t[:47] + "..."
+            x = el.get("x", 0)
+            y = el.get("y", 0)
+            lines.append(f'- "{t}" @({x}, {y})')
+            if len(lines) >= limit:
+                break
+        return "\n".join(lines)
 
     @staticmethod
     def _extract_actions(raw_text: str) -> list[dict[str, Any]]:
@@ -331,8 +363,34 @@ class VLMBrain:
         win_title = screen_info.get("window_title", "")
         capture_mode = screen_info.get("capture_mode", "display")
         installed = screen_info.get("installed_apps", [])
-        raw_elements = screen_info.get("ui_elements") or screen_info.get("ocr_elements") or []
-        ui_text = self._format_ui_elements(raw_elements)
+        ui_elements = screen_info.get("ui_elements") or []
+        ocr_elements = screen_info.get("ocr_elements") or []
+        ui_text = (
+            self._format_ui_elements(ui_elements)
+            if ui_elements
+            else "(none — locate target visually on the screenshot and use click(x, y))"
+        )
+        ax_interactive_count = sum(
+            1 for e in ui_elements
+            if e.get("source") == "ax" and e.get("role") != "text"
+        )
+        ocr_section = ""
+        if ax_interactive_count < 12 and ocr_elements:
+            existing_keys = {
+                (str(e.get("text", "")).strip(), int(e.get("x", 0) or 0), int(e.get("y", 0) or 0))
+                for e in ui_elements
+                if int(e.get("id", 0) or 0) > 0
+            }
+            filtered_ocr = [
+                e for e in ocr_elements
+                if (str(e.get("text", "")).strip(), int(e.get("x", 0) or 0), int(e.get("y", 0) or 0)) not in existing_keys
+            ]
+            ocr_block = self._format_ocr_context(filtered_ocr, limit=20)
+            if ocr_block:
+                ocr_section = (
+                    "\n\nScreen Text Context (read-only OCR, NOT guaranteed clickable — visually verify on screenshot before clicking):\n"
+                    f"{ocr_block}"
+                )
         hist_lines = [
             f"- Step {h['step']}: {json.dumps(h['action'], ensure_ascii=False)} -> {json.dumps(h.get('result', {}), ensure_ascii=False)}"
             for h in history[-5:]
@@ -364,7 +422,8 @@ class VLMBrain:
             f"Current Step: {step_idx} | Capture Mode: {capture_mode}\n"
             f"Frontmost App: {frontmost} | Window Title: {win_title}\n"
             f"Recent Steps:\n{hist_str}\n\n"
-            f"UI Elements (SoM IDs & 0..1000 coordinates relative to image):\n{ui_text}\n\n"
+            f"UI Elements (SoM IDs & 0..1000 coordinates relative to image):\n{ui_text}"
+            f"{ocr_section}\n\n"
             f"Return ONLY the next JSON action object:"
         )
 
@@ -576,7 +635,11 @@ class VLMBrain:
                 )
                 self._remote_cooldown_until = 0.0
                 if isinstance(vlm_turns, list):
-                    vlm_turns.append({"user_content": curr_user_content, "assistant": raw_assistant})
+                    vlm_turns.append({
+                        "instruction": instruction,
+                        "user_content": curr_user_content,
+                        "assistant": raw_assistant,
+                    })
                 return acts, "vlm"
             except Exception as exc:
                 if not auto_fallback or not self._is_remote_fallback_error(exc):
@@ -715,7 +778,7 @@ class VLMBrain:
             self._processor,
             formatted,
             image=[screenshot_path] if has_img else None,
-            max_tokens=150,
+            max_tokens=220,
             temperature=0.0,
             verbose=False,
         )
@@ -731,12 +794,39 @@ class VLMBrain:
         step_idx: int,
         history: list[dict[str, Any]],
         screen_info: dict[str, Any],
+        updated_instruction: str | None = None,
     ) -> str:
         frontmost = screen_info.get("frontmost_app", "Unknown")
         win_title = screen_info.get("window_title", "")
         capture_mode = screen_info.get("capture_mode", "display")
-        raw_elements = screen_info.get("ui_elements") or screen_info.get("ocr_elements") or []
-        ui_text = self._format_ui_elements(raw_elements)
+        ui_elements = screen_info.get("ui_elements") or []
+        ocr_elements = screen_info.get("ocr_elements") or []
+        ui_text = (
+            self._format_ui_elements(ui_elements)
+            if ui_elements
+            else "(none — locate target visually on the screenshot and use click(x, y))"
+        )
+        ax_interactive_count = sum(
+            1 for e in ui_elements
+            if e.get("source") == "ax" and e.get("role") != "text"
+        )
+        ocr_section = ""
+        if ax_interactive_count < 12 and ocr_elements:
+            existing_keys = {
+                (str(e.get("text", "")).strip(), int(e.get("x", 0) or 0), int(e.get("y", 0) or 0))
+                for e in ui_elements
+                if int(e.get("id", 0) or 0) > 0
+            }
+            filtered_ocr = [
+                e for e in ocr_elements
+                if (str(e.get("text", "")).strip(), int(e.get("x", 0) or 0), int(e.get("y", 0) or 0)) not in existing_keys
+            ]
+            ocr_block = self._format_ocr_context(filtered_ocr, limit=20)
+            if ocr_block:
+                ocr_section = (
+                    "\n\nScreen Text Context (read-only OCR, NOT guaranteed clickable — visually verify on screenshot before clicking):\n"
+                    f"{ocr_block}"
+                )
         last_hist = history[-1:] if history else []
         hist_str = (
             "\n".join(
@@ -746,11 +836,18 @@ class VLMBrain:
             if last_hist
             else "(none yet)"
         )
+        steer_line = (
+            f"Updated User Task (Live Steer — follow this immediately): {updated_instruction}\n"
+            if updated_instruction
+            else ""
+        )
         return (
+            f"{steer_line}"
             f"Current Step: {step_idx} | Capture Mode: {capture_mode}\n"
             f"Frontmost App: {frontmost} | Window Title: {win_title}\n"
             f"Latest Action Result:\n{hist_str}\n\n"
-            f"Updated UI Elements:\n{ui_text}\n\n"
+            f"Updated UI Elements:\n{ui_text}"
+            f"{ocr_section}\n\n"
             f"Return ONLY the next JSON action object:"
         )
 
@@ -764,6 +861,7 @@ class VLMBrain:
         roi_b64: str | None = None,
         screen_info: dict[str, Any] | None = None,
         vlm_turns: list[dict[str, Any]] | None = None,
+        instruction: str = "",
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         img_b64 = screenshot_b64
         if not img_b64 and screenshot_path and os.path.exists(screenshot_path):
@@ -786,24 +884,41 @@ class VLMBrain:
             ], curr_content
 
         # Multi-turn prefix-cached conversation:
-        # Keep image_url on vlm_turns[-1] so 2 frames total remain in prompt (matching --limit-mm-per-prompt 2),
-        # while earlier turns drop image_url blocks.
+        # When roi_b64 is attached on Step >= 2, strip image_url from ALL prior turns so
+        # current full screenshot + 1:1 ROI stay within --limit-mm-per-prompt '{"image": 2}'.
+        # Otherwise keep image_url on vlm_turns[-1] so Call #2 shares Call #1's exact KV prefix.
+        has_roi = bool(roi_b64 and img_b64)
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         last_idx = len(vlm_turns) - 1
         for idx, turn in enumerate(vlm_turns):
             prior_content = turn.get("user_content") or []
-            if idx == last_idx:
+            if idx == last_idx and not has_roi:
                 preserved = list(prior_content)
             else:
                 preserved = [p for p in prior_content if isinstance(p, dict) and p.get("type") != "image_url"]
             messages.append({"role": "user", "content": preserved})
             messages.append({"role": "assistant", "content": str(turn.get("assistant", ""))})
 
-        inc_prompt = self._build_incremental_step_prompt(step_idx, history, screen_info or {})
+        prev_inst = str(vlm_turns[-1].get("instruction", ""))
+        updated_inst = instruction if (instruction and prev_inst and instruction != prev_inst) else None
+        inc_prompt = self._build_incremental_step_prompt(
+            step_idx,
+            history,
+            screen_info or {},
+            updated_instruction=updated_inst,
+        )
         curr_content = [{"type": "text", "text": inc_prompt}]
         if img_b64:
             curr_content.append(
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
+            )
+        if has_roi:
+            curr_content.append({
+                "type": "text",
+                "text": "Zoomed 1:1 ROI around previous target (inspect pixels carefully and pick a DIFFERENT target):",
+            })
+            curr_content.append(
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{roi_b64}"}}
             )
         messages.append({"role": "user", "content": curr_content})
         return messages, curr_content
@@ -832,11 +947,12 @@ class VLMBrain:
             roi_b64=roi_b64,
             screen_info=screen_info,
             vlm_turns=vlm_turns,
+            instruction=instruction,
         )
         payload = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 150,
+            "max_tokens": 220,
             "messages": messages,
         }
         resp = self._get_http_client().post(
@@ -855,33 +971,26 @@ class VLMBrain:
             or time.monotonic() < self._remote_cooldown_until
         ):
             return
-        img_b64 = str(obs.get("screenshot_b64") or "").strip()
-        if not img_b64:
-            p = obs.get("screenshot_path")
-            if p and os.path.exists(p):
-                img_b64 = base64.b64encode(Path(p).read_bytes()).decode("ascii")
-        if not img_b64:
-            return
         try:
+            installed = [str(a) for a in (obs.get("installed_apps") or [])]
+            selected_apps = self._select_prompt_installed_apps(partial_text, installed)
+            prefix = f"Installed Apps: {', '.join(selected_apps)}\n"
+            now = time.monotonic()
+            if prefix == self._last_prewarm_apps_key and (now - self._last_prewarm_prefix_ts) < 30.0:
+                return
+            self._last_prewarm_apps_key = prefix
+            self._last_prewarm_prefix_ts = now
+
             base_url = self._remote_base_url()
             api_key = self._remote_api_key()
             model = await self._resolve_remote_model_async()
-            installed = [str(a) for a in (obs.get("installed_apps") or [])]
-            selected_apps = self._select_prompt_installed_apps(partial_text, installed)
-            prefix = f"Installed Apps: {', '.join(selected_apps)}\nUser Task (speaking): {partial_text[:48]}"
             payload = {
                 "model": model,
                 "temperature": 0.0,
                 "max_tokens": 1,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prefix},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                        ],
-                    },
+                    {"role": "user", "content": [{"type": "text", "text": prefix}]},
                 ],
             }
             await self._get_async_http_client().post(
@@ -918,11 +1027,12 @@ class VLMBrain:
             roi_b64=roi_b64,
             screen_info=screen_info,
             vlm_turns=vlm_turns,
+            instruction=instruction,
         )
         payload = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 150,
+            "max_tokens": 220,
             "stream": True,
             "messages": messages,
         }
@@ -943,7 +1053,11 @@ class VLMBrain:
                 data = json.loads(body_bytes.decode("utf-8"))
                 raw = data["choices"][0]["message"]["content"]
                 if isinstance(vlm_turns, list):
-                    vlm_turns.append({"user_content": curr_content, "assistant": str(raw)})
+                    vlm_turns.append({
+                        "instruction": instruction,
+                        "user_content": curr_content,
+                        "assistant": str(raw),
+                    })
                 for act in self._extract_actions(raw):
                     yield act, "vlm"
                 return
@@ -993,11 +1107,19 @@ class VLMBrain:
                     yield act, "vlm_stream"
                 if extractor.yielded_count >= 4:
                     if isinstance(vlm_turns, list):
-                        vlm_turns.append({"user_content": curr_content, "assistant": extractor.buffer})
+                        vlm_turns.append({
+                            "instruction": instruction,
+                            "user_content": curr_content,
+                            "assistant": extractor.buffer,
+                        })
                     return
 
         if isinstance(vlm_turns, list) and extractor.buffer.strip():
-            vlm_turns.append({"user_content": curr_content, "assistant": extractor.buffer})
+            vlm_turns.append({
+                "instruction": instruction,
+                "user_content": curr_content,
+                "assistant": extractor.buffer,
+            })
 
         if not yielded_any:
             for act in self._extract_actions(extractor.buffer):

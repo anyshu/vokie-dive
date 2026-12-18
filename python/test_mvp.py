@@ -30,6 +30,9 @@ def test_1_swift_self_test() -> None:
     data = json.loads(res.stdout)
     print(json.dumps(data, indent=2, ensure_ascii=False))
     assert data["speechTranscriberAvailable"] is True, "SpeechTranscriber not available"
+    assert data.get("asrBackend") == "vokie-realtime-quic-opus", "Expected vokie-realtime-quic-opus ASR backend"
+    assert data.get("vokieOpusAvailable") is True, "AudioToolbox Opus encoder unavailable"
+    assert data.get("vokieAsrProtocolPassed") is True, "Vokie QUIC+Opus / VOPU / UtteranceSlicer self-test failed"
     assert data["syntheticSoMPassed"] is True, "Synthetic SoM test failed"
     assert data["windowCoordMappingPassed"] is True, "Window coordinate mapping test failed"
     assert data.get("multiChannelDownmixPassed") is True, "7-ch VPIO mono downmix test failed"
@@ -1789,13 +1792,13 @@ def test_9_round2_deixis_cursorless_and_multistep_skill() -> None:
                 assert vlm_counter["calls"] == vlm_before_macro + 1
 
                 skills_resp = (await client.get("http://127.0.0.1:18762/skills")).json()
-                play_skill = skills_resp["skills"].get("play_media")
+                play_skill = skills_resp["skills"].get("play_media:qqmusic:刘德华")
                 print(f"9B Run #1 compiled skill: {play_skill}")
                 assert play_skill is not None and len(play_skill.get("steps", [])) == 2
 
                 # Run #2: Instant 2-step replay with 0 VLM calls + cursorless=True forwarded
                 executed_before_r2 = len(executed_actions)
-                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "双击播放张学友"})
+                await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "双击播放刘德华"})
                 for _ in range(40):
                     st4 = (await client.get("http://127.0.0.1:18762/status")).json()
                     if len(st4["completed_history"]) >= 4:
@@ -3598,6 +3601,540 @@ def test_13_round6_bestway_parity() -> None:
     print("PASS: Test 13")
 
 
+def test_14_round7_perception_separation_and_guards() -> None:
+    print("\n=== Test 14: Round 7 OCR/AX Separation, Repeat-Click Circuit Breaker & Voice Chatter Filter ===")
+    from orchestrator import _is_same_ineffective_target, is_actionable_voice_command
+    from turbo_engine import fast_ground_ui_action
+    from vlm_brain import VLMBrain
+
+    # 14A: fast_ground_ui_action must NEVER blind-click OCR/text elements, only AX interactive controls
+    ocr_only_screen = {
+        "frontmost_app": "NeteaseMusic",
+        "installed_apps": ["NeteaseMusic"],
+        "ui_elements": [
+            {"id": 6, "source": "ocr", "role": "text", "text": "播放", "x": 415, "y": 949, "w": 30, "h": 20},
+        ],
+    }
+    assert fast_ground_ui_action("点击播放", 1, ocr_only_screen) is None, "Must not auto-click OCR text"
+
+    ax_button_screen = {
+        "frontmost_app": "NeteaseMusic",
+        "installed_apps": ["NeteaseMusic"],
+        "ui_elements": [
+            {"id": 6, "source": "ocr", "role": "text", "text": "播放", "x": 200, "y": 300, "w": 30, "h": 20},
+            {"id": 7, "source": "ax", "role": "button", "text": "播放", "x": 500, "y": 945, "w": 44, "h": 44},
+        ],
+    }
+    grounded = fast_ground_ui_action("点击播放", 1, ax_button_screen)
+    assert grounded is not None and grounded[0]["action"] == "click_id" and grounded[0]["id"] == 7, grounded
+
+    # 14B: VLMBrain._build_user_prompt separates sparse AX UI Elements and read-only Screen Text Context
+    brain = VLMBrain()
+    sparse_prompt = brain._build_user_prompt(
+        "播放音乐",
+        1,
+        [],
+        {
+            "frontmost_app": "NeteaseMusic",
+            "window_title": "网易云音乐",
+            "capture_mode": "window",
+            "installed_apps": ["NeteaseMusic"],
+            "ui_elements": [
+                {"id": 1, "source": "ax", "role": "search", "text": "搜索", "x": 200, "y": 50, "w": 180, "h": 28},
+            ],
+            "ocr_elements": [
+                {"id": 0, "source": "ocr", "role": "text", "text": "播放", "x": 500, "y": 940, "w": 30, "h": 20},
+            ],
+        },
+    )
+    assert "Screen Text Context (read-only OCR" in sparse_prompt, sparse_prompt
+    assert '- "播放" @(500, 940)' in sparse_prompt, sparse_prompt
+    assert "[0]" not in sparse_prompt, f"OCR context must not have [id] brackets: {sparse_prompt}"
+
+    abundant_ax = [
+        {"id": i + 1, "source": "ax", "role": "button", "text": f"Btn{i + 1}", "x": 100 + i * 30, "y": 100, "w": 24, "h": 24}
+        for i in range(12)
+    ]
+    abundant_prompt = brain._build_user_prompt(
+        "点击 Btn1",
+        1,
+        [],
+        {
+            "frontmost_app": "NeteaseMusic",
+            "window_title": "网易云音乐",
+            "capture_mode": "window",
+            "installed_apps": ["NeteaseMusic"],
+            "ui_elements": abundant_ax,
+            "ocr_elements": [
+                {"id": 0, "source": "ocr", "role": "text", "text": "无关歌词", "x": 500, "y": 600, "w": 80, "h": 20},
+            ],
+        },
+    )
+    assert "Screen Text Context" not in abundant_prompt, abundant_prompt
+
+    # 14C: Voice chatter filter rejects real leaked office chatter while accepting real commands
+    leaked_chatter = (
+        "你们几个有这个东西的这个是不是啊这是这是必有的后门就有这玩意你写的还是红写的红门的。我们就",
+        "这个哪个点这没有对啊没有这个安卓是没有对市委",
+        "低一点点是这样我点一下",
+        "但是安卓d怎么切键盘切切输入法呢",
+    )
+    for txt in leaked_chatter:
+        assert is_actionable_voice_command(txt, ["NeteaseMusic", "Google Chrome"], has_recent_context=True, speaker_verified=False)[0] is False, (
+            f"Expected chatter rejected (unverified): {txt!r}"
+        )
+        assert is_actionable_voice_command(txt, ["NeteaseMusic", "Google Chrome"], has_recent_context=True, speaker_verified=True)[0] is False, (
+            f"Expected chatter rejected (verified): {txt!r}"
+        )
+
+    assert is_actionable_voice_command("网易云音乐并播放音乐", ["NeteaseMusic", "Google Chrome"])[0] is True
+    assert is_actionable_voice_command("点这个", ["Google Chrome"], has_recent_context=True)[0] is True
+    assert is_actionable_voice_command("把刚才查到的写进去", ["Google Chrome"], has_recent_context=True)[0] is True
+    assert is_actionable_voice_command("切换输入法", ["Google Chrome"])[0] is True
+    assert is_actionable_voice_command("打开 Antigravity 并输入你好世界", ["Antigravity", "Google Chrome"])[0] is True
+    assert is_actionable_voice_command("帮我点一下", ["Google Chrome"], has_active_annotation=True)[0] is True
+    assert is_actionable_voice_command("翻页", ["Google Chrome"])[0] is True
+    assert is_actionable_voice_command("再滑一点", ["Google Chrome"])[0] is True
+
+    # 14D: Repeated-click helper + live orchestrator circuit breaker
+    assert _is_same_ineffective_target(
+        {"action": "click", "x": 845, "y": 67},
+        {"action": "click", "x": 845, "y": 67},
+        [],
+    ) is True
+    assert _is_same_ineffective_target(
+        {"action": "click", "x": 850, "y": 72},
+        {"action": "click_id", "id": 3},
+        [{"id": 3, "source": "ax", "role": "button", "text": "X", "x": 845, "y": 67}],
+    ) is True
+    assert _is_same_ineffective_target(
+        {"action": "click", "x": 500, "y": 940},
+        {"action": "click", "x": 845, "y": 67},
+        [],
+    ) is False
+
+    dummy_img = "/tmp/skydive_test14.jpg"
+    skill_path = Path("/tmp/skydive_test14_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+    Image.new("RGB", (640, 360), color=(236, 238, 242)).save(dummy_img)
+
+    seen_prompts: list[str] = []
+
+    class RepeatLoopMockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload.get("messages", [])
+            if msgs and isinstance(msgs[-1].get("content"), list):
+                seen_prompts.append(
+                    "\n".join(
+                        p.get("text", "")
+                        for p in msgs[-1]["content"]
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    )
+                )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': '{\"action\": \"click\", \"x\": 845, \"y\": 67, \"count\": 1}'}}]})}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), RepeatLoopMockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "0"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 14")
+
+        async def _run_14() -> None:
+            host_ready = asyncio.Event()
+            executed_actions: list[dict[str, Any]] = []
+            roi_requests: list[Any] = []
+
+            async def mock_host() -> None:
+                async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                    await ws.send(json.dumps({"type": "hello", "installed_apps": ["NeteaseMusic"]}))
+                    host_ready.set()
+                    while True:
+                        msg = json.loads(await ws.recv())
+                        mtype = msg.get("type")
+                        if mtype == "observe_request":
+                            roi_requests.append(msg.get("roi_focus"))
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "observe_response",
+                                        "request_id": msg["request_id"],
+                                        "screenshot_path": dummy_img,
+                                        "raw_screenshot_path": dummy_img,
+                                        "screenshot_b64": "",
+                                        "stream_active": True,
+                                        "frontmost_app": "NeteaseMusic",
+                                        "window_title": "网易云音乐",
+                                        "installed_apps": ["NeteaseMusic"],
+                                        "ui_elements": [
+                                            {"id": 1, "source": "ax", "role": "search", "text": "搜索", "x": 200, "y": 50, "w": 180, "h": 28},
+                                        ],
+                                        "ocr_elements": [
+                                            {"id": 0, "source": "ocr", "role": "text", "text": "播放", "x": 500, "y": 940, "w": 30, "h": 20},
+                                        ],
+                                    }
+                                )
+                            )
+                        elif mtype == "execute_action":
+                            executed_actions.append(msg.get("action") or {})
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "execute_result",
+                                        "request_id": msg["request_id"],
+                                        "result": {"ok": True, "settled": True},
+                                    }
+                                )
+                            )
+
+            host_task = asyncio.create_task(mock_host())
+            try:
+                await asyncio.wait_for(host_ready.wait(), timeout=5.0)
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "点击播放按钮"})
+                    st_done: dict[str, Any] = {}
+                    for _ in range(50):
+                        st_done = (await client.get("http://127.0.0.1:18762/status")).json()
+                        hist = st_done.get("completed_history", [])
+                        if hist:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert st_done.get("completed_history"), f"Task did not finish: {st_done}"
+                    t_res = st_done["completed_history"][0]
+                    assert t_res["status"] == "failed", t_res
+                    assert t_res["current_step"] <= 3, t_res
+                    assert "repeat_guard" in t_res["accel_tags"], t_res
+                    assert "repeat_circuit_breaker" in t_res["accel_tags"], t_res
+                    assert len(executed_actions) == 1, f"Expected only 1 host click before circuit breaker, got {executed_actions}"
+                    assert any(r == [845, 67] for r in roi_requests), f"Expected roi_focus=[845, 67] after blocked repeat: {roi_requests}"
+                    assert any("Screen Text Context (read-only OCR" in p for p in seen_prompts), seen_prompts
+                    print(f"14D Circuit breaker verified: steps={t_res['current_step']}, execs={len(executed_actions)}, tags={t_res['accel_tags']}")
+            finally:
+                host_task.cancel()
+                try:
+                    await host_task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(_run_14())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    print("PASS: Test 14")
+
+
+def test_15_round8_multistep_roi_ocr_steer_and_latency() -> None:
+    print("\n=== Test 15: Round 8 Multi-Step OCR/ROI/Steer, Cache Stability, Chatter Guard & Spoken Done ===")
+    import base64
+    from orchestrator import is_actionable_voice_command
+    from vlm_brain import VLMBrain
+
+    # 15A: _build_incremental_step_prompt includes OCR when AX < 12 and omits when AX >= 12
+    brain = VLMBrain()
+    sparse_screen = {
+        "frontmost_app": "NeteaseMusic",
+        "window_title": "网易云音乐",
+        "capture_mode": "window",
+        "installed_apps": ["NeteaseMusic"],
+        "ui_elements": [
+            {"id": 1, "source": "ax", "role": "search", "text": "搜索", "x": 200, "y": 50, "w": 180, "h": 28},
+        ],
+        "ocr_elements": [
+            {"id": 0, "source": "ocr", "role": "text", "text": "刘德华", "x": 310, "y": 210, "w": 50, "h": 20},
+        ],
+    }
+    inc_sparse = brain._build_incremental_step_prompt(2, [], sparse_screen)
+    assert "Screen Text Context (read-only OCR" in inc_sparse, inc_sparse
+    assert '- "刘德华" @(310, 210)' in inc_sparse, inc_sparse
+
+    abundant_screen = {
+        "frontmost_app": "Google Chrome",
+        "window_title": "Chrome",
+        "capture_mode": "window",
+        "installed_apps": ["Google Chrome"],
+        "ui_elements": [
+            {"id": i + 1, "source": "ax", "role": "button", "text": f"B{i + 1}", "x": 100 + i * 20, "y": 100, "w": 20, "h": 20}
+            for i in range(12)
+        ],
+        "ocr_elements": [
+            {"id": 0, "source": "ocr", "role": "text", "text": "IgnoredOCR", "x": 500, "y": 500, "w": 60, "h": 20},
+        ],
+    }
+    inc_abundant = brain._build_incremental_step_prompt(2, [], abundant_screen)
+    assert "Screen Text Context" not in inc_abundant, inc_abundant
+
+    # 15B: _build_remote_messages on Step >= 2 includes roi_b64 (<= 2 images total) and live steer instruction
+    dummy_img = "/tmp/skydive_test15.jpg"
+    skill_path = Path("/tmp/skydive_test15_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+    Image.new("RGB", (640, 360), color=(240, 240, 244)).save(dummy_img)
+    roi_b64 = base64.b64encode(Path(dummy_img).read_bytes()).decode("ascii")
+
+    vlm_turns = [
+        {
+            "instruction": "打开网易播放刘德华",
+            "user_content": [
+                {"type": "text", "text": "Turn 1 prompt"},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{roi_b64}"}},
+            ],
+            "assistant": '{"action": "click", "x": 500, "y": 940, "count": 1}',
+        }
+    ]
+    msgs_roi, _ = brain._build_remote_messages(
+        2,
+        [{"step": 1, "action": {"action": "click", "x": 500, "y": 940}, "result": {"ok": True, "screen_changed": False}}],
+        "full prompt unused on step 2",
+        dummy_img,
+        screenshot_b64=roi_b64,
+        roi_b64=roi_b64,
+        screen_info=sparse_screen,
+        vlm_turns=vlm_turns,
+        instruction="打开网易播放刘德华（实时纠偏：点第二个）",
+    )
+    img_parts = [
+        p
+        for m in msgs_roi
+        if isinstance(m.get("content"), list)
+        for p in m["content"]
+        if isinstance(p, dict) and p.get("type") == "image_url"
+    ]
+    assert len(img_parts) == 2, f"Expected 2 images (current + ROI), got {len(img_parts)}"
+    last_text = "\n".join(
+        p.get("text", "")
+        for p in msgs_roi[-1]["content"]
+        if isinstance(p, dict) and p.get("type") == "text"
+    )
+    assert "Zoomed 1:1 ROI" in last_text, last_text
+    assert "Updated User Task (Live Steer" in last_text and "点第二个" in last_text, last_text
+
+    # 15C: _select_prompt_installed_apps deterministic order when <= limit
+    apps_50 = [f"ZApp_{i}" for i in range(25)] + ["NeteaseMusic", "Antigravity"] + [f"AApp_{i}" for i in range(23)]
+    order_a = brain._select_prompt_installed_apps("打开网易云音乐", apps_50)
+    order_b = brain._select_prompt_installed_apps("打开谷歌浏览器", apps_50)
+    assert order_a == order_b, "Expected deterministic Installed Apps order when count <= 120"
+
+    # 15D: Voice command filter accepts natural song switching and rejects bare 这/那 chatter
+    for good_cmd in ("帮我切一下笨小孩这首歌", "帮我换首歌", "放这首歌"):
+        assert is_actionable_voice_command(good_cmd, ["NeteaseMusic", "Google Chrome"])[0] is True, (
+            f"Expected valid media command accepted: {good_cmd!r}"
+        )
+    for bad_chatter in (
+        "这块把那个OK的",
+        "这里啊这个是那个呀",
+        "这一个你们从上面都有手机吗对啊那个人",
+    ):
+        assert is_actionable_voice_command(bad_chatter, ["NeteaseMusic", "Google Chrome"], has_recent_context=True)[0] is False, (
+            f"Expected bare 这/那 chatter rejected: {bad_chatter!r}"
+        )
+
+    # 15E: Orchestrator end-to-end for done(ignored=True) and done(speak=True)
+    class Round8MockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload.get("messages", [])
+            user_txt = "\n".join(
+                p.get("text", "")
+                for m in msgs
+                if m.get("role") == "user" and isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if "现在是在暂停吗" in user_txt:
+                ans = json.dumps({"action": "done", "summary": "当前正在播放《世界第一等》", "speak": True}, ensure_ascii=False)
+            else:
+                ans = json.dumps({"action": "done", "summary": "ignored_chatter", "ignored": True}, ensure_ascii=False)
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': ans}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), Round8MockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "0"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get("http://127.0.0.1:18762/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 15")
+
+        async def _run_15() -> None:
+            host_ready = asyncio.Event()
+            spoken_texts: list[str] = []
+
+            async def mock_host() -> None:
+                async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                    await ws.send(json.dumps({"type": "hello", "installed_apps": ["NeteaseMusic"]}))
+                    host_ready.set()
+                    while True:
+                        msg = json.loads(await ws.recv())
+                        mtype = msg.get("type")
+                        if mtype == "observe_request":
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "observe_response",
+                                        "request_id": msg["request_id"],
+                                        "screenshot_path": dummy_img,
+                                        "raw_screenshot_path": dummy_img,
+                                        "screenshot_b64": "",
+                                        "stream_active": True,
+                                        "frontmost_app": "NeteaseMusic",
+                                        "window_title": "网易云音乐",
+                                        "installed_apps": ["NeteaseMusic"],
+                                        "ui_elements": [],
+                                        "ocr_elements": [],
+                                    }
+                                )
+                            )
+                        elif mtype == "voice_say":
+                            spoken_texts.append(str(msg.get("text", "")))
+
+            host_task = asyncio.create_task(mock_host())
+            try:
+                await asyncio.wait_for(host_ready.wait(), timeout=5.0)
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "无关闲聊测试"})
+                    for _ in range(40):
+                        st1 = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if len(st1.get("completed_history", [])) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    st1 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    assert st1["recent_memory_count"] == 0, f"Ignored chatter should not pollute session_memory: {st1}"
+                    assert st1["completed_history"][0]["summary"] == "已忽略非操控闲聊", st1
+
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "现在是在暂停吗"})
+                    for _ in range(40):
+                        st2 = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if len(st2.get("completed_history", [])) >= 2:
+                            break
+                        await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.05)
+                    st2 = (await client.get("http://127.0.0.1:18762/status")).json()
+                    assert st2["recent_memory_count"] == 1, st2
+                    assert any("世界第一等" in t for t in spoken_texts), f"Expected voice_say for Q&A done, got {spoken_texts}"
+            finally:
+                host_task.cancel()
+                try:
+                    await host_task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(_run_15())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    print("PASS: Test 15")
+
+
 if __name__ == "__main__":
     test_1_swift_self_test()
     test_2_jev_worker()
@@ -3612,4 +4149,6 @@ if __name__ == "__main__":
     test_11_round4_zero_observe_preflight_and_hot_fallback()
     test_12_round5_context_routing_viewport_som_and_bench()
     test_13_round6_bestway_parity()
-    print("\nALL 13 TESTS PASSED!")
+    test_14_round7_perception_separation_and_guards()
+    test_15_round8_multistep_roi_ocr_steer_and_latency()
+    print("\nALL 15 TESTS PASSED!")

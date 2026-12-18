@@ -265,6 +265,24 @@ final class ActionExecutor {
         return cur.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : cur
     }
 
+    private func isAppAlreadyFrontmost(names: [String], bundlePath: String? = nil) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        if let bp = bundlePath, !bp.isEmpty, front.bundleURL?.path == bp {
+            return true
+        }
+        let frontName = (front.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let frontBundleName = front.bundleURL?.deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        for raw in names {
+            let cand = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cand.isEmpty else { continue }
+            if cand == frontName || cand == frontBundleName {
+                return true
+            }
+        }
+        return false
+    }
+
     private func openApp(name: String, waitSettle: Bool = false) async -> [String: Any] {
         let cleanedName = stripAppModifiers(name)
         let lower = cleanedName.lowercased()
@@ -273,6 +291,9 @@ final class ActionExecutor {
         if lower.contains("网易") || lower.contains("netease") {
             if let resolved = SpeechContextCatalog.resolveApp(named: "网易云音乐")
                 ?? SpeechContextCatalog.resolveApp(named: "NeteaseMusic") {
+                if isAppAlreadyFrontmost(names: [resolved.displayName, "NeteaseMusic", "网易云音乐"], bundlePath: resolved.bundlePath) {
+                    return ["ok": true, "detail": "already_frontmost(\(resolved.displayName))", "settled": true]
+                }
                 return await runOpenProcess(
                     args: ["-a", resolved.bundlePath],
                     minWaitMs: 350,
@@ -283,6 +304,9 @@ final class ActionExecutor {
             }
             for candidatePath in ["/Applications/NeteaseMusic.app", NSHomeDirectory() + "/Applications/NeteaseMusic.app"] {
                 if FileManager.default.fileExists(atPath: candidatePath) {
+                    if isAppAlreadyFrontmost(names: ["NeteaseMusic", "网易云音乐"], bundlePath: candidatePath) {
+                        return ["ok": true, "detail": "already_frontmost(NeteaseMusic)", "settled": true]
+                    }
                     return await runOpenProcess(
                         args: ["-a", candidatePath],
                         minWaitMs: 350,
@@ -298,6 +322,9 @@ final class ActionExecutor {
         if lower == "浏览器" || lower == "browser" || lower == "chrome" || lower == "谷歌浏览器" {
             if let resolved = SpeechContextCatalog.resolveApp(named: "Google Chrome")
                 ?? SpeechContextCatalog.resolveApp(named: "Safari") {
+                if isAppAlreadyFrontmost(names: [resolved.displayName], bundlePath: resolved.bundlePath) {
+                    return ["ok": true, "detail": "already_frontmost(\(resolved.displayName))", "settled": true]
+                }
                 return await runOpenProcess(
                     args: ["-a", resolved.bundlePath],
                     minWaitMs: 350,
@@ -305,6 +332,9 @@ final class ActionExecutor {
                     waitSettle: waitSettle,
                     label: "open_app(\(resolved.displayName))"
                 )
+            }
+            if isAppAlreadyFrontmost(names: ["Safari"]) {
+                return ["ok": true, "detail": "already_frontmost(Safari)", "settled": true]
             }
             return await runOpenProcess(
                 args: ["-a", "Safari"],
@@ -316,6 +346,9 @@ final class ActionExecutor {
         }
 
         if let resolved = SpeechContextCatalog.resolveApp(named: cleanedName) {
+            if isAppAlreadyFrontmost(names: [resolved.displayName, cleanedName], bundlePath: resolved.bundlePath) {
+                return ["ok": true, "detail": "already_frontmost(\(resolved.displayName))", "settled": true]
+            }
             return await runOpenProcess(
                 args: ["-a", resolved.bundlePath],
                 minWaitMs: 350,
@@ -323,6 +356,10 @@ final class ActionExecutor {
                 waitSettle: waitSettle,
                 label: "open_app(\(resolved.displayName))"
             )
+        }
+
+        if isAppAlreadyFrontmost(names: [cleanedName]) {
+            return ["ok": true, "detail": "already_frontmost(\(cleanedName))", "settled": true]
         }
 
         let res = await runOpenProcess(
@@ -442,12 +479,12 @@ final class ActionExecutor {
             OverlayHUD.shared.dodgeIfOverlapping(at: pt)
             OverlayHUD.shared.flashClickIndicator(at: pt)
         }
-        let glided = await glideCursor(to: pt, durationMs: 50, pillText: pillText ?? "点击", cancelGen: gen)
+        let glided = await glideCursor(to: pt, durationMs: 35, pillText: pillText ?? "点击", cancelGen: gen)
         if !glided || isCancelled(since: gen) {
             return abortedResult()
         }
         let src = makeAIEventSource()
-        try? await Task.sleep(nanoseconds: 25_000_000)
+        try? await Task.sleep(nanoseconds: 12_000_000)
         for clickIdx in 1...count {
             if isCancelled(since: gen) {
                 return abortedResult()
@@ -460,14 +497,14 @@ final class ActionExecutor {
             postAIEvent(down)
             postAIEvent(up)
             setMouseDown(false)
-            try? await Task.sleep(nanoseconds: 30_000_000)
+            try? await Task.sleep(nanoseconds: 15_000_000)
         }
         if isCancelled(since: gen) {
             return abortedResult()
         }
         var out: [String: Any] = ["ok": true, "detail": "clicked (\(Int(x)), \(Int(y)))"]
         if waitSettle {
-            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 140, maxWaitMs: 700)
+            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 90, maxWaitMs: 450)
         }
         return out
     }
@@ -694,7 +731,7 @@ final class ActionExecutor {
             }
         }
 
-        try? await Task.sleep(nanoseconds: 75_000_000)
+        try? await Task.sleep(nanoseconds: 25_000_000)
         if isCancelled(since: gen) {
             return abortedResult()
         }
@@ -728,8 +765,20 @@ final class ActionExecutor {
         guard !query.isEmpty else {
             return ["ok": false, "error": "Empty click_text query"]
         }
-        let elements = ScreenObserver.shared.latestUIElements
-        let matches = elements.filter { $0.text.localizedCaseInsensitiveContains(query) }
+        let interactiveMatches = ScreenObserver.shared.latestUIElements.filter {
+            ScreenObserver.isInteractiveAX($0) && $0.text.localizedCaseInsensitiveContains(query)
+        }
+        let matches: [UIElement]
+        if !interactiveMatches.isEmpty {
+            matches = interactiveMatches
+        } else {
+            let fallbackUI = ScreenObserver.shared.latestUIElements.filter { $0.text.localizedCaseInsensitiveContains(query) }
+            if !fallbackUI.isEmpty {
+                matches = fallbackUI
+            } else {
+                matches = ScreenObserver.shared.latestOCRElements.filter { $0.text.localizedCaseInsensitiveContains(query) }
+            }
+        }
         guard !matches.isEmpty else {
             return ["ok": false, "error": "UI text not found: \(query)"]
         }
@@ -804,7 +853,7 @@ final class ActionExecutor {
             if isCancelled(since: gen) {
                 return abortedResult()
             }
-            try? await Task.sleep(nanoseconds: 90_000_000)
+            try? await Task.sleep(nanoseconds: 45_000_000)
         }
         if isCancelled(since: gen) {
             return abortedResult()
@@ -816,7 +865,7 @@ final class ActionExecutor {
             pb.setString(text, forType: .string)
             return (old, pb.changeCount)
         }
-        try? await Task.sleep(nanoseconds: 45_000_000)
+        try? await Task.sleep(nanoseconds: 25_000_000)
         if isCancelled(since: gen) {
             restoreClipboardIfUnchanged(pbInfo)
             return abortedResult()
@@ -831,7 +880,7 @@ final class ActionExecutor {
             aUp?.flags = .maskCommand
             postAIEvent(aDown)
             postAIEvent(aUp)
-            try? await Task.sleep(nanoseconds: 35_000_000)
+            try? await Task.sleep(nanoseconds: 20_000_000)
         }
 
         if isCancelled(since: gen) {
@@ -847,7 +896,7 @@ final class ActionExecutor {
         postAIEvent(vDown)
         postAIEvent(vUp)
 
-        try? await Task.sleep(nanoseconds: 180_000_000)
+        try? await Task.sleep(nanoseconds: 95_000_000)
 
         if submit {
             if isCancelled(since: gen) {
@@ -856,7 +905,7 @@ final class ActionExecutor {
             }
             postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true))
             postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false))
-            try? await Task.sleep(nanoseconds: 60_000_000)
+            try? await Task.sleep(nanoseconds: 40_000_000)
         }
 
         if let prev = pbInfo.prev {
@@ -927,10 +976,10 @@ final class ActionExecutor {
             }
         }
 
-        try? await Task.sleep(nanoseconds: 60_000_000)
+        try? await Task.sleep(nanoseconds: 30_000_000)
         var out: [String: Any] = ["ok": true, "detail": "hotkey \(keys.joined(separator: "+"))"]
         if waitSettle {
-            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 150, maxWaitMs: 600)
+            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 90, maxWaitMs: 400)
         }
         return out
     }

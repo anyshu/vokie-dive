@@ -3,7 +3,7 @@
 基于 OpenAI Skydive 思路复刻的 macOS 实时连续语音桌面操控智能体，结合 **macOS 原生感知与控制 + `Qwen-Audio-3.1-Jev-Tiny` + 双端可选视觉大脑（Mac 本地 MLX / 外部 RTX 5090 `Holo4-27B-NVFP4`）** 构建。
 
 ## 核心架构
-- **语音识别与硬件抗回声（macOS ANE + VPIO AEC）**：`SpeechAnalyzer` + `SpeechTranscriber`（`zh-CN` 离线流式识别，已按 `CMTimeRange` 去重叠词）配合 `AVAudioInputNode` 硬件级回声消除（AEC），播放网易云音乐/播报语音时自动抑制外放声音回灌麦克风
+- **Vokie 云端实时流式 ASR 与硬件抗回声（QUIC Datagram + 20ms Opus + VPIO AEC）**：内置原生 `Network.framework` QUIC（`ALPN = vokie-quic-v1`，12 字节帧头 + 16kHz 20ms `AudioToolbox` Opus 数据报 + `nack` Backfill 补包，Happy Eyeballs 自动回退 WSS `opus-frames-v1`），默认自动复用本机 Vokie 桌面端 OAuth 登录态换取实时凭证（亦支持 `.env` 覆盖 `VOKIE_ASR_QUIC_URL` / `VOKIE_ASR_TOKEN`），配合 `AVAudioInputNode` 硬件级回声消除（AEC）抑制外放声音回灌麦克风
 - **实时音频决策（Apple M4 GPU / MLX 独立进程 `127.0.0.1:18761`）**：`Qwen-Audio-3.1-Jev-Tiny` 负责 160 ms 流式 VAD（支持 `speech_onset` 瞬时开口检测）、Smart Turn Completion（最短 320 ms 话轮结束判断）、**机主声纹校验**，配合本地音频设备热插拔（AirPods / 蓝牙耳机）自动无感重连
 - **全双工流式执行与实时纠偏**：
   - **真多轮前缀 KV Cache + SSE 边吐边做（`stream=True`）**：RTX 5090 `vLLM` 复用历史对话与双帧上下文 KV Cache，并可在你说话尚未结束时提前做视觉 Prefill；流式第 1 个动作到达即滑鼠执行，`/stop` 与「停下」在 `< 50 ms` 内中断在途 HTTP

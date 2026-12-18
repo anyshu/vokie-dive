@@ -437,8 +437,18 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
 final class ScreenObserver: @unchecked Sendable {
     static let shared = ScreenObserver()
 
+    static let interactiveAXRoles: Set<String> = [
+        "button", "input", "search", "link", "menu", "checkbox",
+        "radio", "select", "combo", "tab", "radiogroup", "row", "cell"
+    ]
+
+    static func isInteractiveAX(_ el: UIElement) -> Bool {
+        return el.source == "ax" && interactiveAXRoles.contains(el.role)
+    }
+
     private let lock = NSLock()
     private var _latestUIElements: [UIElement] = []
+    private var _latestOCRElements: [UIElement] = []
     private var _latestAXRefsByID: [Int: AXUIElement] = [:]
     private var _latestCaptureRect: CGRect = CGDisplayBounds(CGMainDisplayID())
     private var _latestFilter: SCContentFilter?
@@ -476,6 +486,12 @@ final class ScreenObserver: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _latestUIElements
+    }
+
+    var latestOCRElements: [UIElement] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _latestOCRElements
     }
 
     var latestCaptureRect: CGRect {
@@ -518,10 +534,12 @@ final class ScreenObserver: @unchecked Sendable {
         elements: [UIElement],
         captureRect: CGRect,
         axRefs: [Int: AXUIElement] = [:],
-        filter: SCContentFilter? = nil
+        filter: SCContentFilter? = nil,
+        ocrElements: [UIElement] = []
     ) {
         lock.lock()
         _latestUIElements = elements
+        _latestOCRElements = ocrElements
         _latestCaptureRect = captureRect
         _latestAXRefsByID = axRefs
         if let f = filter {
@@ -628,7 +646,7 @@ final class ScreenObserver: @unchecked Sendable {
             let cfg = SCStreamConfiguration()
             cfg.width = targetWidth
             cfg.height = targetHeight
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 6)
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 12)
             cfg.queueDepth = 3
             cfg.showsCursor = true
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
@@ -651,7 +669,7 @@ final class ScreenObserver: @unchecked Sendable {
                 _streamOutput = handler
                 _isStreaming = true
             }
-            fputs("[ScreenObserver] Live SCStream started (\(targetWidth)x\(targetHeight) @ 6fps)\n", stderr)
+            fputs("[ScreenObserver] Live SCStream started (\(targetWidth)x\(targetHeight) @ 12fps)\n", stderr)
         } catch {
             fputs("[ScreenObserver] Failed to start SCStream: \(error.localizedDescription)\n", stderr)
         }
@@ -1124,13 +1142,7 @@ final class ScreenObserver: @unchecked Sendable {
         }
     }
 
-    private func mergeElementsCore(
-        ax: [(element: UIElement, ref: AXUIElement?)],
-        ocr: [UIElement]
-    ) -> (elements: [UIElement], axRefs: [Int: AXUIElement]) {
-        let maxTotal = 80
-        let preferredViewportCap = 68
-
+    private func deduplicateAX(_ ax: [(element: UIElement, ref: AXUIElement?)]) -> [(element: UIElement, ref: AXUIElement?)] {
         var dedupAX: [(element: UIElement, ref: AXUIElement?)] = []
         for item in ax {
             let el = item.element
@@ -1141,29 +1153,16 @@ final class ScreenObserver: @unchecked Sendable {
                 dedupAX.append(item)
             }
         }
+        return dedupAX
+    }
 
-        var extraOCR: [(element: UIElement, ref: AXUIElement?)] = []
-        for ocrEl in ocr {
-            if let idx = dedupAX.firstIndex(where: { abs($0.element.x - ocrEl.x) < 30 && abs($0.element.y - ocrEl.y) < 22 }) {
-                if dedupAX[idx].element.text.isEmpty && !ocrEl.text.isEmpty {
-                    let old = dedupAX[idx].element
-                    dedupAX[idx].element = UIElement(
-                        id: 0,
-                        source: old.source,
-                        role: old.role,
-                        text: String(ocrEl.text.prefix(40)),
-                        x: old.x,
-                        y: old.y,
-                        w: old.w,
-                        h: old.h
-                    )
-                }
-            } else {
-                extraOCR.append((element: ocrEl, ref: nil))
-            }
-        }
+    private func applyViewportQuotaAndAssignIDs(
+        _ items: [(element: UIElement, ref: AXUIElement?)]
+    ) -> (elements: [UIElement], axRefs: [Int: AXUIElement]) {
+        let maxTotal = 80
+        let preferredViewportCap = 68
 
-        var merged = dedupAX + extraOCR
+        var merged = items
         if merged.count > maxTotal {
             var viewportOrInput: [(element: UIElement, ref: AXUIElement?)] = []
             var topChrome: [(element: UIElement, ref: AXUIElement?)] = []
@@ -1220,6 +1219,104 @@ final class ScreenObserver: @unchecked Sendable {
         return (finalElements, finalRefs)
     }
 
+    private func mergeElementsCore(
+        ax: [(element: UIElement, ref: AXUIElement?)],
+        ocr: [UIElement]
+    ) -> (elements: [UIElement], axRefs: [Int: AXUIElement]) {
+        var dedupAX = deduplicateAX(ax)
+
+        var extraOCR: [(element: UIElement, ref: AXUIElement?)] = []
+        for ocrEl in ocr {
+            if let idx = dedupAX.firstIndex(where: { abs($0.element.x - ocrEl.x) < 30 && abs($0.element.y - ocrEl.y) < 22 }) {
+                if dedupAX[idx].element.text.isEmpty && !ocrEl.text.isEmpty {
+                    let old = dedupAX[idx].element
+                    dedupAX[idx].element = UIElement(
+                        id: 0,
+                        source: old.source,
+                        role: old.role,
+                        text: String(ocrEl.text.prefix(40)),
+                        x: old.x,
+                        y: old.y,
+                        w: old.w,
+                        h: old.h
+                    )
+                }
+            } else {
+                extraOCR.append((element: ocrEl, ref: nil))
+            }
+        }
+
+        return applyViewportQuotaAndAssignIDs(dedupAX + extraOCR)
+    }
+
+    private func mergeSeparatedElementsCore(
+        ax: [(element: UIElement, ref: AXUIElement?)],
+        ocr: [UIElement]
+    ) -> (interactive: [UIElement], ocrOnly: [UIElement], axRefs: [Int: AXUIElement]) {
+        var dedupAX = deduplicateAX(ax.filter { Self.isInteractiveAX($0.element) })
+        var ocrCandidates: [(element: UIElement, ref: AXUIElement?)] = []
+
+        for ocrEl in ocr {
+            if let idx = dedupAX.firstIndex(where: { abs($0.element.x - ocrEl.x) < 30 && abs($0.element.y - ocrEl.y) < 22 }) {
+                if dedupAX[idx].element.text.isEmpty && !ocrEl.text.isEmpty {
+                    let old = dedupAX[idx].element
+                    dedupAX[idx].element = UIElement(
+                        id: 0,
+                        source: old.source,
+                        role: old.role,
+                        text: String(ocrEl.text.prefix(40)),
+                        x: old.x,
+                        y: old.y,
+                        w: old.w,
+                        h: old.h
+                    )
+                }
+            } else {
+                let cleanOCR = UIElement(
+                    id: 0,
+                    source: "ocr",
+                    role: "text",
+                    text: String(ocrEl.text.prefix(50)),
+                    x: ocrEl.x,
+                    y: ocrEl.y,
+                    w: ocrEl.w,
+                    h: ocrEl.h
+                )
+                ocrCandidates.append((element: cleanOCR, ref: nil))
+            }
+        }
+
+        let interactiveResult = applyViewportQuotaAndAssignIDs(dedupAX)
+
+        sortByVisualReadingOrder(&ocrCandidates)
+        var seenOCRTexts = Set<String>()
+        var ocrOnly: [UIElement] = []
+        ocrOnly.reserveCapacity(25)
+        for item in ocrCandidates {
+            let trimmed = item.element.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenOCRTexts.insert(trimmed).inserted else { continue }
+            ocrOnly.append(item.element)
+            if ocrOnly.count >= 25 { break }
+        }
+
+        return (interactiveResult.elements, ocrOnly, interactiveResult.axRefs)
+    }
+
+    func mergeSeparatedElements(
+        ax: [(element: UIElement, ref: AXUIElement)],
+        ocr: [UIElement]
+    ) -> (interactive: [UIElement], ocrOnly: [UIElement], axRefs: [Int: AXUIElement]) {
+        return mergeSeparatedElementsCore(ax: ax.map { (element: $0.element, ref: Optional($0.ref)) }, ocr: ocr)
+    }
+
+    func mergeSeparatedElements(
+        ax: [UIElement],
+        ocr: [UIElement]
+    ) -> (interactive: [UIElement], ocrOnly: [UIElement]) {
+        let res = mergeSeparatedElementsCore(ax: ax.map { (element: $0, ref: nil) }, ocr: ocr)
+        return (res.interactive, res.ocrOnly)
+    }
+
     func mergeElementsWithRefs(
         ax: [(element: UIElement, ref: AXUIElement)],
         ocr: [UIElement]
@@ -1259,7 +1356,12 @@ final class ScreenObserver: @unchecked Sendable {
             .foregroundColor: NSColor.white
         ]
 
-        for el in elements {
+        let somMode = (ProcessInfo.processInfo.environment["SKYDIVE_SOM_MODE"] ?? "ax_only")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let drawElements = somMode == "legacy" ? elements : elements.filter { Self.isInteractiveAX($0) }
+
+        for el in drawElements {
             let boxW = max(12.0, CGFloat(el.w) / 1000.0 * CGFloat(width))
             let boxH = max(12.0, CGFloat(el.h) / 1000.0 * CGFloat(height))
             let topLeftX = max(0.0, min(CGFloat(width) - boxW, CGFloat(el.x) / 1000.0 * CGFloat(width) - boxW / 2.0))
@@ -1482,17 +1584,52 @@ final class ScreenObserver: @unchecked Sendable {
         }
 
         let useFastOCR = ProcessInfo.processInfo.environment["SKYDIVE_OCR_FAST"] == "1"
-        let ocrTask = Task.detached(priority: .userInitiated) {
-            ScreenObserver.shared.runVisionOCROnImage(capturedCG, fast: useFastOCR)
-        }
+        let somMode = (ProcessInfo.processInfo.environment["SKYDIVE_SOM_MODE"] ?? "ax_only")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         let axElements = extractAXElements(pid: frontPID, captureRect: captureRect)
-        let ocrElements = await ocrTask.value
-        let mergedResult = mergeElementsWithRefs(ax: axElements, ocr: ocrElements)
-        let merged = mergedResult.elements
-        updateLatestObservation(elements: merged, captureRect: captureRect, axRefs: mergedResult.axRefs, filter: activeFilter)
+        let interactiveAX = axElements.filter { Self.isInteractiveAX($0.element) }
+        let needsOCR = (somMode == "legacy")
+            || interactiveAX.count < 12
+            || interactiveAX.contains(where: { $0.element.text.isEmpty })
+        let ocrElements: [UIElement] = needsOCR
+            ? runVisionOCROnImage(rawDownscaled, fast: useFastOCR)
+            : []
+
+        let merged: [UIElement]
+        let ocrOnly: [UIElement]
+        let somImage: CGImage
+        if somMode == "legacy" {
+            let mergedResult = mergeElementsWithRefs(ax: axElements, ocr: ocrElements)
+            merged = mergedResult.elements
+            ocrOnly = merged
+            updateLatestObservation(
+                elements: merged,
+                captureRect: captureRect,
+                axRefs: mergedResult.axRefs,
+                filter: activeFilter,
+                ocrElements: ocrOnly
+            )
+            somImage = renderSoMImage(rawDownscaled, elements: merged) ?? rawDownscaled
+        } else {
+            let separated = mergeSeparatedElements(ax: axElements, ocr: ocrElements)
+            merged = separated.interactive
+            ocrOnly = separated.ocrOnly
+            updateLatestObservation(
+                elements: merged,
+                captureRect: captureRect,
+                axRefs: separated.axRefs,
+                filter: activeFilter,
+                ocrElements: ocrOnly
+            )
+            if somMode == "clean" {
+                somImage = rawDownscaled
+            } else {
+                somImage = renderSoMImage(rawDownscaled, elements: merged) ?? rawDownscaled
+            }
+        }
 
         let somPath = "/tmp/skydive_som_debug.jpg"
-        let somImage = renderSoMImage(rawDownscaled, elements: merged) ?? rawDownscaled
         let somRep = NSBitmapImageRep(cgImage: somImage)
         var somB64 = ""
         let maxBytes = isRemoteBackend ? 240_000 : 100_000
@@ -1536,7 +1673,7 @@ final class ScreenObserver: @unchecked Sendable {
             screen_height: Int(mainBounds.height),
             installed_apps: installedApps,
             ui_elements: merged,
-            ocr_elements: merged,
+            ocr_elements: ocrOnly,
             observation_epoch: snapState.epoch,
             frontmost_pid: frontPID
         )

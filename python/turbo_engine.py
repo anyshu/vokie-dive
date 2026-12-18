@@ -645,12 +645,18 @@ def extract_command_template(
     return None
 
 
+_INTERACTIVE_AX_ROLES = frozenset({
+    "button", "link", "tab", "menu", "checkbox", "radio",
+    "select", "combo", "row", "cell", "input", "search",
+})
+
+
 def fast_ground_ui_action(
     instruction: str,
     step_idx: int,
     screen_info: dict[str, Any],
 ) -> list[dict[str, Any]] | None:
-    ui_elements = screen_info.get("ui_elements") or screen_info.get("ocr_elements") or []
+    ui_elements = screen_info.get("ui_elements") or []
     if not ui_elements:
         return None
     installed = [str(a) for a in screen_info.get("installed_apps", [])]
@@ -661,12 +667,14 @@ def fast_ground_ui_action(
         return None
     tpl_key, slots = parsed
 
-    # Rule A: Direct Click by Label
+    # Rule A: Direct Click by Label (strictly AX-verified interactive controls; never blind-click OCR text)
     if tpl_key == "click_target":
         target = slots["target"].lower()
         count = int(slots.get("count", "1"))
         scored: list[tuple[int, dict[str, Any]]] = []
         for el in ui_elements:
+            if el.get("source") != "ax" or el.get("role") not in _INTERACTIVE_AX_ROLES:
+                continue
             el_text = str(el.get("text", "")).strip()
             if not el_text:
                 continue
