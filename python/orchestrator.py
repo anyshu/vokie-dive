@@ -16,6 +16,15 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel
 
+from continuous_stream import (
+    classify_action_stream_safety,
+    compute_unexecuted_delta,
+    extract_closed_executable_prefix,
+    has_open_parameter_tail,
+    is_possible_interrupt_prefix,
+    merge_session_instruction,
+    split_spoken_clauses,
+)
 from turbo_engine import (
     SkillCache,
     _resolve_app_name,
@@ -70,6 +79,7 @@ class TaskItem:
     exec_ms: int = 0
     accel_tags: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    is_continuous_session: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +98,7 @@ class TaskItem:
             "exec_ms": self.exec_ms,
             "accel_tags": self.accel_tags,
             "created_at": self.created_at,
+            "is_continuous_session": self.is_continuous_session,
         }
 
 
@@ -151,6 +162,18 @@ class OrchestratorState:
         self.pending_jev_turn_until: float = 0.0
         self.last_scroll_state: dict[str, Any] | None = None
 
+        # Continuous Streaming Execution (live session while speaking)
+        self.continuous_execution: bool = os.environ.get("SKYDIVE_CONTINUOUS_EXECUTION", "1") != "0"
+        self.live_session_task: TaskItem | None = None
+        self.live_session_turns: list[str] = []
+        self.live_session_steer_notes: list[str] = []
+        self.live_session_live_tail: str = ""
+        self.live_session_executed_prefix: str = ""
+        self.live_goal_version: int = 0
+        self.live_speech_settled: bool = True
+        self.live_update_event = asyncio.Event()
+        self.owner_verified_until: float = 0.0
+
 
 state = OrchestratorState()
 
@@ -171,6 +194,8 @@ def snapshot_dict() -> dict[str, Any]:
         "skill_cache_count": len(skill_cache.skills),
         "cursorless": state.cursorless,
         "dry_run": state.dry_run,
+        "continuous_execution": state.continuous_execution,
+        "live_session_active": state.live_session_task is not None,
         "listening_paused": state.listening_paused,
         "prefetched_app": (
             state.prefetched_obs.get("frontmost_app")
@@ -257,6 +282,7 @@ def metrics_dict() -> dict[str, Any]:
         "skill_cache_count": len(skill_cache.skills),
         "cursorless": state.cursorless,
         "dry_run": state.dry_run,
+        "continuous_execution": state.continuous_execution,
         "listening_paused": state.listening_paused,
     }
 
@@ -292,6 +318,7 @@ async def broadcast_hud_state(force: bool = False) -> None:
             "pending_confirmation": state.pending_confirmation.get("description") if state.pending_confirmation else None,
             "cursorless": state.cursorless,
             "dry_run": state.dry_run,
+            "continuous_execution": state.continuous_execution,
             "listening_paused": state.listening_paused,
         }
     )
@@ -324,6 +351,16 @@ async def enqueue_task(instruction: str, source: str = "voice") -> TaskItem:
     return item
 
 
+def _reset_live_session_state() -> None:
+    state.live_session_task = None
+    state.live_session_turns.clear()
+    state.live_session_steer_notes.clear()
+    state.live_session_live_tail = ""
+    state.live_session_executed_prefix = ""
+    state.live_speech_settled = True
+    state.live_update_event.set()
+
+
 async def trigger_stop(
     clear_queue: bool = False,
     reason: str = "stop",
@@ -338,10 +375,12 @@ async def trigger_stop(
         state.last_asr_is_final = False
         state.last_asr_change_ts = 0.0
         state.incomplete_hold_until = 0.0
+        state.pending_jev_turn_until = 0.0
     state.in_speech = False
     state.speech_prob = 0.0
     state.steer_instruction = None
     state.steer_event.clear()
+    _reset_live_session_state()
 
     if state.confirmation_future is not None and not state.confirmation_future.done():
         state.confirmation_future.set_result(False)
@@ -397,8 +436,18 @@ COMMAND_VERBS = (
     "顶部", "底部", "音量", "静音", "标签页",
     "第一", "第二", "第三", "第四", "第五",
     "下一首", "上一首", "换一首", "切歌", "下一个", "上一个", "下一集", "上一集", "换一个", "再来一次",
+    "下一页", "上一页", "回退", "找到", "进入", "发消息", "发一条", "发个", "开一个", "创建", "登录", "回复", "选择",
     "继续", "确认", "取消", "大声", "小声", "全屏", "最大化", "最小化",
     "分屏", "左半屏", "右半屏", "居中",
+)
+_LONG_TASK_VERBS = (
+    "打开", "搜索", "查找", "播放", "点击", "点开", "输入", "发送",
+    "发一条", "发消息", "发个", "找到", "进入", "开一个", "创建",
+    "切换", "切到", "登录", "回复", "选择", "关闭", "下载", "上传", "返回", "回退",
+)
+_SITE_WORDS = (
+    "b站", "哔哩", "bilibili", "youtube", "油管", "知乎", "淘宝", "京东",
+    "小红书", "抖音", "微信", "github", "谷歌", "百度", "浏览器",
 )
 BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击"}
 _CHATTER_OPENER_RE = re.compile(
@@ -410,7 +459,7 @@ _COMMAND_PREFIXES = (
     "搜索", "搜", "查找", "查", "播放", "放一首", "点播",
     "点击", "点一下", "点开", "点这", "点那", "双击",
     "输入", "打字", "写", "听", "发送", "帮我", "请", "给我", "麻烦", "把", "换",
-    "滚动", "往下", "往上", "翻页", "放大", "缩小", "返回", "刷新",
+    "滚动", "往下", "往上", "翻页", "放大", "缩小", "返回", "回退", "找到", "进入", "刷新",
     "撤销", "重做", "新建", "保存", "复制", "粘贴",
     "全屏", "最大化", "最小化", "分屏", "左半屏", "右半屏", "居中",
     "静音", "大声", "小声", "暂停", "继续",
@@ -583,6 +632,20 @@ def classify_utterance_regime(text: str, is_final: bool = False) -> str:
     return "neutral"
 
 
+def _looks_like_long_command(text: str, installed_apps: list[str] | None = None) -> bool:
+    t = re.sub(r"^(?:然后再|然后|接着|再|那就|那|就|嗯|啊|呃)+[，,\s]*", "", text.strip())
+    if not t:
+        return False
+    low = t.lower()
+    hits = sum(1 for v in _LONG_TASK_VERBS if v in low)
+    if re.match(r"^(?:请|帮我)?在\s*.{1,20}?(?:的)?\s*(?:里面|里边|里|上面|上|中)", t) and hits >= 1:
+        return True
+    has_target = any(len(a) >= 3 and a.lower() in low for a in (installed_apps or [])) or any(
+        sw in low for sw in _SITE_WORDS
+    )
+    return hits >= 3 or (hits >= 2 and has_target)
+
+
 def is_actionable_voice_command(
     text: str,
     installed_apps: list[str] | None = None,
@@ -619,7 +682,7 @@ def is_actionable_voice_command(
             return False, "疑似环境闲聊（对话开头）"
         if is_chatter_discussion:
             return False, "疑似环境闲聊（讨论/问句）"
-        if len(cleaned) > 22:
+        if len(cleaned) > 22 and not _looks_like_long_command(cleaned, installed_apps or []):
             return False, "疑似环境闲聊（过长且非指令开头）"
     if speaker_verified and len(cleaned) <= 24 and not is_chatter_opener and not is_chatter_discussion:
         return True, cleaned
@@ -642,7 +705,10 @@ def is_actionable_voice_command(
     return True, cleaned
 
 
-def is_midflight_steering_command(text: str) -> tuple[bool, str]:
+def is_midflight_steering_command(
+    text: str,
+    installed_apps: list[str] | None = None,
+) -> tuple[bool, str]:
     cleaned = normalize_command(text)
     if not cleaned or len(cleaned) <= 1:
         return False, cleaned
@@ -653,7 +719,18 @@ def is_midflight_steering_command(text: str) -> tuple[bool, str]:
         "不要这个", "别点这个", "点第", "选第", "下面那", "上面那", "旁边那",
         "等一下", "等等", "说错了", "我说错了", "其实", "重来", "重新来", "不是这个",
     )
-    if any(m in cleaned for m in steer_markers):
+    matched_pos = [cleaned.find(m) for m in steer_markers if m in cleaned]
+    if not matched_pos:
+        return False, cleaned
+    earliest = min(matched_pos)
+    if earliest <= 8 or len(cleaned) <= 14:
+        return True, cleaned
+    lower = cleaned.lower()
+    lower_for_kw = lower.replace("输入法", "")
+    has_kw = any(k in lower_for_kw for k in COMMAND_VERBS)
+    apps = state.installed_apps if installed_apps is None else installed_apps
+    has_app = any(len(a) >= 3 and a.lower() in lower for a in apps)
+    if has_kw or has_app:
         return True, cleaned
     return False, cleaned
 
@@ -687,8 +764,13 @@ async def commit_utterance(reason: str) -> None:
     spk_prob = state.last_speaker_prob
     state.last_speaker_verified = None
     state.last_speaker_prob = None
+    if spk_verified is True:
+        state.owner_verified_until = time.monotonic() + 15.0
 
     if not cleaned or cleaned in FILLER_WORDS or len(cleaned) <= 1:
+        if state.continuous_execution and state.live_session_task is not None and state.running_task is state.live_session_task:
+            state.live_speech_settled = True
+            state.live_update_event.set()
         print(f"[orchestrator] Ignored filler utterance ({reason}): {raw!r}", flush=True)
         return
 
@@ -716,6 +798,81 @@ async def commit_utterance(reason: str) -> None:
         print(f"[orchestrator] Rejected non-owner voice (prob={spk_prob}): {cleaned!r}", flush=True)
         return
 
+    if (
+        state.continuous_execution
+        and state.live_session_task is not None
+        and state.running_task is state.live_session_task
+        and state.pending_confirmation is None
+    ):
+        if cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES:
+            await trigger_stop(clear_queue=False, reason=f"voice_abandon:{cleaned}")
+            return
+        is_steer, steer_text = is_midflight_steering_command(cleaned)
+        if is_steer:
+            state.live_session_steer_notes.append(steer_text)
+            state.steer_instruction = steer_text
+            state.steer_event.set()
+            state.live_session_live_tail = ""
+            state.live_speech_settled = not state.in_speech
+            state.live_goal_version += 1
+            state.live_session_task.instruction = merge_session_instruction(
+                state.live_session_turns,
+                state.live_session_live_tail,
+                state.live_session_steer_notes,
+            )
+            state.live_update_event.set()
+            print(f"[orchestrator] Continuous session steer ({reason}): {steer_text}", flush=True)
+            await send_host_json({"type": "feedback_sound", "kind": "enqueued"})
+            await broadcast_hud_state(force=True)
+            return
+
+        has_ann = bool(
+            state.last_annotated_target is not None
+            and (time.monotonic() - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
+        )
+        actionable_ok = True
+        resolved_clean = cleaned
+        if os.environ.get("SKYDIVE_STRICT_VOICE_FILTER", "1") != "0":
+            ok, result_or_reason = is_actionable_voice_command(
+                cleaned,
+                state.installed_apps,
+                speaker_verified=bool(spk_verified is True),
+                has_recent_context=True,
+                has_active_annotation=has_ann,
+            )
+            actionable_ok = ok
+            if ok:
+                resolved_clean = result_or_reason
+
+        same_as_tail = bool(
+            state.live_session_live_tail
+            and (
+                resolved_clean == state.live_session_live_tail
+                or state.live_session_live_tail.startswith(resolved_clean)
+                or resolved_clean.startswith(state.live_session_live_tail)
+            )
+        )
+        if actionable_ok or same_as_tail:
+            if not state.live_session_turns or state.live_session_turns[-1] != resolved_clean:
+                state.live_session_turns.append(resolved_clean)
+            state.live_session_live_tail = ""
+            state.live_speech_settled = not state.in_speech
+            state.live_goal_version += 1
+            state.live_session_task.instruction = merge_session_instruction(
+                state.live_session_turns,
+                state.live_session_live_tail,
+                state.live_session_steer_notes,
+            )
+            state.last_committed_norm = resolved_clean
+            state.last_committed_ts = time.monotonic()
+            state.live_update_event.set()
+            await broadcast_hud_state(force=True)
+            print(f"[orchestrator] Continuous session absorbed turn ({reason}): {resolved_clean!r}", flush=True)
+        else:
+            state.live_speech_settled = not state.in_speech
+            state.live_update_event.set()
+        return
+
     if state.running_task is not None and state.pending_confirmation is None:
         if cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES:
             await trigger_stop(clear_queue=False, reason=f"voice_abandon:{cleaned}")
@@ -728,6 +885,49 @@ async def commit_utterance(reason: str) -> None:
             await send_host_json({"type": "feedback_sound", "kind": "enqueued"})
             await broadcast_hud_state(force=True)
             return
+
+        if state.continuous_execution and state.running_task.source.startswith("voice:"):
+            has_ann = bool(
+                state.last_annotated_target is not None
+                and (time.monotonic() - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
+            )
+            ok = True
+            resolved_clean = cleaned
+            if os.environ.get("SKYDIVE_STRICT_VOICE_FILTER", "1") != "0":
+                ok, result_or_reason = is_actionable_voice_command(
+                    cleaned,
+                    state.installed_apps,
+                    speaker_verified=bool(spk_verified is True),
+                    has_recent_context=True,
+                    has_active_annotation=has_ann,
+                )
+                if ok:
+                    resolved_clean = result_or_reason
+            if ok:
+                running = state.running_task
+                running.is_continuous_session = True
+                if "continuous_append" not in running.accel_tags:
+                    running.accel_tags.append("continuous_append")
+                state.live_session_task = running
+                state.live_session_turns = [running.instruction]
+                if state.live_session_turns[-1] != resolved_clean:
+                    state.live_session_turns.append(resolved_clean)
+                state.live_session_steer_notes = []
+                state.live_session_live_tail = ""
+                state.live_speech_settled = not state.in_speech
+                state.live_goal_version += 1
+                running.instruction = merge_session_instruction(
+                    state.live_session_turns,
+                    state.live_session_live_tail,
+                    state.live_session_steer_notes,
+                )
+                state.last_committed_norm = resolved_clean
+                state.last_committed_ts = time.monotonic()
+                state.live_update_event.set()
+                await send_host_json({"type": "feedback_sound", "kind": "enqueued"})
+                await broadcast_hud_state(force=True)
+                print(f"[orchestrator] Upgraded running task to continuous session ({reason}): {resolved_clean!r}", flush=True)
+                return
 
     if os.environ.get("SKYDIVE_STRICT_VOICE_FILTER", "1") != "0":
         has_ann = bool(
@@ -1012,6 +1212,18 @@ async def maybe_speculative_prewarm(partial_text: str) -> None:
 async def pause_briefly_if_user_speaking() -> None:
     if not state.in_speech or state.speech_onset_ts <= 0:
         return
+    if state.continuous_execution:
+        # In continuous mode, never blindly stall normal mid-speech execution;
+        # pause briefly only when the live text looks like an interrupt/steer cue.
+        if not is_possible_interrupt_prefix(state.current_utterance_text):
+            return
+        deadline = time.monotonic() + 0.22
+        while state.in_speech and not state.cancel_current_event.is_set() and not state.steer_event.is_set():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            await asyncio.sleep(min(0.04, rem))
+        return
     age = time.monotonic() - state.speech_onset_ts
     if age > 0.9:
         return
@@ -1021,6 +1233,137 @@ async def pause_briefly_if_user_speaking() -> None:
         if rem <= 0:
             break
         await asyncio.sleep(min(0.05, rem))
+
+
+async def maybe_advance_continuous_speech(trigger: str = "asr") -> None:
+    """Start or incrementally update a continuous live-voice session while the user is still speaking."""
+    _ = trigger
+    if (
+        not state.continuous_execution
+        or state.listening_paused
+        or state.voiceprint_armed
+        or state.pending_confirmation is not None
+    ):
+        return
+    now = time.monotonic()
+    if (now - state.last_stop_ts) < 0.75:
+        return
+
+    text = state.current_utterance_text.strip()
+    if not text:
+        return
+    cleaned = normalize_command(text)
+    if (
+        not cleaned
+        or cleaned in FILLER_WORDS
+        or len(cleaned) <= 1
+        or cleaned in STOP_COMMANDS
+        or cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES
+    ):
+        return
+
+    if state.voiceprint_enrolled and now > state.owner_verified_until:
+        return
+
+    # Case A: Active continuous session — stream live updates into the running session
+    if state.live_session_task is not None:
+        is_steer, steer_text = is_midflight_steering_command(cleaned)
+        if is_steer and (state.last_asr_is_final or (now - state.last_asr_change_ts) >= 0.25):
+            if steer_text != state.steer_instruction:
+                state.steer_instruction = steer_text
+                state.steer_event.set()
+                state.live_update_event.set()
+            return
+        if cleaned != state.live_session_live_tail:
+            is_tail_ok = (
+                len(cleaned) <= 6
+                or bool(re.match(r"^(?:然后|接着|再|并且|还有|顺便|另外)", cleaned))
+                or is_actionable_voice_command(
+                    cleaned,
+                    state.installed_apps,
+                    speaker_verified=bool(state.owner_verified_until >= now),
+                    has_recent_context=True,
+                )[0]
+            )
+            if not is_tail_ok:
+                return
+            state.live_session_live_tail = cleaned
+            state.live_speech_settled = bool(state.last_asr_is_final and not state.in_speech)
+            state.live_goal_version += 1
+            state.live_session_task.instruction = merge_session_instruction(
+                state.live_session_turns,
+                state.live_session_live_tail,
+                state.live_session_steer_notes,
+            )
+            state.live_update_event.set()
+            await broadcast_hud_state()
+        return
+
+    # Case B: A discrete task is currently running — leave steering/append to commit_utterance
+    if state.running_task is not None or not state.task_queue.empty():
+        return
+
+    # Case C: Idle — respect incomplete hold window if not actively speaking
+    if state.incomplete_hold_until > 0.0 and not state.in_speech:
+        return
+
+    stable_ms = max(0.0, (now - state.last_asr_change_ts) * 1000.0) if state.last_asr_change_ts > 0 else 0.0
+    dispatch_text, is_partial_prefix = extract_closed_executable_prefix(
+        text,
+        state.installed_apps,
+        in_speech=state.in_speech,
+        is_final=state.last_asr_is_final,
+        stable_ms=stable_ms,
+        classify_regime_fn=classify_utterance_regime,
+    )
+    if not dispatch_text:
+        return
+
+    resolved_dispatch = normalize_command(dispatch_text)
+    if os.environ.get("SKYDIVE_STRICT_VOICE_FILTER", "1") != "0":
+        has_ann = bool(
+            state.last_annotated_target is not None
+            and (now - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
+        )
+        ok, result_or_reason = is_actionable_voice_command(
+            resolved_dispatch,
+            state.installed_apps,
+            speaker_verified=bool(state.owner_verified_until >= now),
+            has_recent_context=bool(state.session_memory or state.scratchpad),
+            has_active_annotation=has_ann,
+        )
+        if not ok:
+            return
+        resolved_dispatch = result_or_reason
+
+    if resolved_dispatch == state.last_committed_norm and (now - state.last_committed_ts) < 2.8:
+        return
+
+    item = TaskItem(
+        id=uuid.uuid4().hex[:8],
+        instruction=resolved_dispatch,
+        source="voice:continuous_stream",
+        accel_tags=["continuous_stream"],
+        is_continuous_session=True,
+    )
+    state.live_session_task = item
+    state.live_session_turns = []
+    state.live_session_steer_notes = []
+    state.live_session_live_tail = cleaned
+    state.live_session_executed_prefix = ""
+    state.live_goal_version += 1
+    state.live_speech_settled = False
+    state.live_update_event.clear()
+
+    state.last_stop_ts = 0.0
+    state.queued_items.append(item)
+    await state.task_queue.put(item)
+    print(
+        f"[orchestrator] Started continuous session {item.id} (partial_prefix={is_partial_prefix}): {item.instruction}",
+        flush=True,
+    )
+    await send_host_json({"type": "feedback_sound", "kind": "enqueued"})
+    await broadcast_hud_state(force=True)
 
 
 def _build_deixis_followup_actions(
@@ -1118,6 +1461,37 @@ def _resolve_click_xy(action_obj: dict[str, Any], ui_elements: list[dict[str, An
     return None
 
 
+def _recent_identical_actions(
+    history: list[dict[str, Any]],
+    action_obj: dict[str, Any],
+    window: int = 6,
+) -> tuple[int, int]:
+    def _action_key(act: dict[str, Any]) -> str:
+        filtered = {
+            k: v
+            for k, v in act.items()
+            if k not in ("count", "wait_settle", "cursorless", "replace")
+        }
+        return json.dumps(filtered, sort_keys=True, ensure_ascii=False)
+
+    target_key = _action_key(action_obj)
+    total_identical = 0
+    ineffective_identical = 0
+    for h in history[-window:]:
+        prev_act = h.get("action") or {}
+        if _action_key(prev_act) != target_key:
+            continue
+        total_identical += 1
+        res = h.get("result") or {}
+        if isinstance(res, dict) and (
+            res.get("screen_changed") is False
+            or res.get("ok") is False
+            or res.get("blocked_repeat") is True
+        ):
+            ineffective_identical += 1
+    return total_identical, ineffective_identical
+
+
 def _is_same_ineffective_target(
     action_obj: dict[str, Any],
     prev_action: dict[str, Any],
@@ -1133,7 +1507,7 @@ def _is_same_ineffective_target(
         p1 = _resolve_click_xy(action_obj, ui_elements)
         p2 = _resolve_click_xy(prev_action, ui_elements)
         if p1 is not None and p2 is not None and p1[0] >= 0 and p2[0] >= 0:
-            if abs(p1[0] - p2[0]) <= 18 and abs(p1[1] - p2[1]) <= 18:
+            if abs(p1[0] - p2[0]) <= 30 and abs(p1[1] - p2[1]) <= 30:
                 return True
         return False
     if act1 == "click_text" and act2 == "click_text":
@@ -1149,11 +1523,103 @@ def _is_same_ineffective_target(
     return False
 
 
+async def wait_for_action_safety_gate(grade: str, seen_version: int) -> str:
+    """Wait for speech stabilization/settlement before executing stabilize/commit_gate actions."""
+    if grade == "immediate":
+        return "proceed"
+    start_ts = time.monotonic()
+    max_wait = 4.0 if grade == "commit_gate" else 2.2
+    while True:
+        if state.cancel_current_event.is_set():
+            return "cancelled"
+        if state.steer_event.is_set() or state.live_goal_version > seen_version:
+            return "replan"
+
+        now = time.monotonic()
+        elapsed_since_change = (now - state.last_asr_change_ts) if state.last_asr_change_ts > 0 else 999.0
+        cur_txt = state.current_utterance_text.strip()
+        if grade == "stabilize":
+            clauses = split_spoken_clauses(cur_txt)
+            clause_closed = bool(
+                cur_txt
+                and (
+                    cur_txt[-1] in "，,。！？!?;；"
+                    or len([c for c in clauses if c]) >= 2
+                )
+            )
+            if (
+                state.live_speech_settled
+                or not state.in_speech
+                or clause_closed
+                or elapsed_since_change >= 0.65
+                or (now - start_ts) >= max_wait
+            ):
+                return "proceed"
+        else:
+            if (
+                state.live_speech_settled
+                or (not state.in_speech and elapsed_since_change >= 0.45)
+                or (now - start_ts) >= max_wait
+            ):
+                return "proceed"
+
+        state.live_update_event.clear()
+        try:
+            await asyncio.wait_for(state.live_update_event.wait(), timeout=0.05)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def wait_for_live_continuation(seen_version: int) -> bool:
+    """Hold a continuous session open across sub-goals while the user is still speaking."""
+    if state.running_task is not None:
+        state.running_task.step_text = "🎙 边说边做中，继续聆听..."
+        await broadcast_hud_state(force=True)
+
+    idle_since: float | None = None
+    while True:
+        if state.cancel_current_event.is_set():
+            return False
+        if state.steer_event.is_set() or state.live_goal_version > seen_version:
+            return True
+        if state.live_speech_settled and not state.in_speech:
+            return False
+
+        now = time.monotonic()
+        cur_txt = state.current_utterance_text.strip()
+        if not state.in_speech:
+            if cur_txt and state.last_asr_change_ts > 0:
+                elapsed = now - state.last_asr_change_ts
+                regime = classify_utterance_regime(cur_txt, is_final=state.last_asr_is_final)
+                cutoff = 0.35 if state.last_asr_is_final else (1.4 if regime == "incomplete" else 1.1)
+                if elapsed >= cutoff:
+                    state.live_speech_settled = True
+                    return False
+            else:
+                if idle_since is None:
+                    idle_since = now
+                elif (now - idle_since) >= 0.45:
+                    state.live_speech_settled = True
+                    return False
+        else:
+            idle_since = None
+
+        state.live_update_event.clear()
+        try:
+            await asyncio.wait_for(state.live_update_event.wait(), timeout=0.06)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def task_runner_loop() -> None:
-    base_max_steps = int(os.environ.get("SKYDIVE_MAX_STEPS", "8"))
+    base_max_steps = int(os.environ.get("SKYDIVE_MAX_STEPS", "25"))
+    continuous_max_steps = int(os.environ.get("SKYDIVE_CONTINUOUS_MAX_STEPS", "30"))
+    task_max_sec = float(os.environ.get("SKYDIVE_TASK_MAX_SEC", "240"))
     action_timeout = float(os.environ.get("SKYDIVE_ACTION_TIMEOUT", "20.0"))
     while True:
         task = await state.task_queue.get()
+        t_task_start = time.monotonic()
+        history: list[dict[str, Any]] = []
         try:
             if task in state.queued_items:
                 state.queued_items.remove(task)
@@ -1185,7 +1651,9 @@ async def task_runner_loop() -> None:
 
             history: list[dict[str, Any]] = []
             vlm_turns: list[dict[str, Any]] = []
+            task_memos: list[str] = []
             consecutive_waits = 0
+            total_wait_sec = 0.0
             prev_raw_frame: np.ndarray | None = None
             last_frontmost_app = ""
             last_ui_elements: list[dict[str, Any]] = []
@@ -1196,63 +1664,188 @@ async def task_runner_loop() -> None:
             uncertain_reobserve_used = False
             consecutive_blocked_repeats = 0
             consecutive_no_change_clicks = 0
-            max_steps = base_max_steps
+            max_steps = continuous_max_steps if task.is_continuous_session else base_max_steps
             step_idx = 1
 
-            is_deixis_followup = bool(
-                state.last_annotated_target is not None
-                and (time.monotonic() - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
-                and _normalize_deixis_phrase(working_instruction) in DEIXIS_ACT_PHRASES
-            )
-            preflight = (
-                try_zero_observe_preflight(
-                    working_instruction,
+            processed_goal_version = state.live_goal_version if task.is_continuous_session else 0
+            executed_prefix = ""
+            delta_instruction = working_instruction
+            subgoal_completed = False
+            session_subgoals: list[dict[str, Any]] = []
+
+            def _sync_live_session_goal() -> str:
+                nonlocal working_instruction, delta_instruction, processed_goal_version, max_steps
+                if not task.is_continuous_session or state.live_session_task is not task:
+                    delta_instruction = compute_unexecuted_delta(working_instruction, executed_prefix) if executed_prefix else working_instruction
+                    return delta_instruction
+                full_live = merge_session_instruction(
+                    state.live_session_turns,
+                    state.live_session_live_tail,
+                    state.live_session_steer_notes,
+                )
+                if not full_live:
+                    full_live = working_instruction
+                effective_goal = full_live
+                if state.in_speech and not state.live_speech_settled and state.live_session_live_tail:
+                    now_sync = time.monotonic()
+                    stable_ms_sync = (
+                        max(0.0, (now_sync - state.last_asr_change_ts) * 1000.0)
+                        if state.last_asr_change_ts > 0
+                        else 0.0
+                    )
+                    prefix_cand, is_partial = extract_closed_executable_prefix(
+                        state.live_session_live_tail,
+                        state.installed_apps,
+                        in_speech=state.in_speech,
+                        is_final=state.last_asr_is_final,
+                        stable_ms=stable_ms_sync,
+                        classify_regime_fn=classify_utterance_regime,
+                    )
+                    if prefix_cand and is_partial:
+                        effective_goal = merge_session_instruction(
+                            state.live_session_turns,
+                            prefix_cand,
+                            state.live_session_steer_notes,
+                        )
+                working_instruction = effective_goal
+                task.instruction = full_live
+                delta_instruction = (
+                    compute_unexecuted_delta(effective_goal, executed_prefix)
+                    if executed_prefix
+                    else effective_goal
+                )
+                state.live_session_executed_prefix = executed_prefix
+                processed_goal_version = state.live_goal_version
+                state.live_update_event.clear()
+                max_steps = min(continuous_max_steps, max(max_steps, step_idx + 4))
+                return delta_instruction
+
+            def _record_session_memory(summary_txt: str) -> None:
+                state.session_memory.append(
+                    {
+                        "instruction": task.instruction,
+                        "frontmost_app": last_frontmost_app,
+                        "summary": summary_txt,
+                        "ts": time.monotonic(),
+                    }
+                )
+                if len(state.session_memory) > 5:
+                    del state.session_memory[:-5]
+
+            async def _try_run_preflight(target_inst: str) -> bool:
+                """Run zero-observe preflight for initial or chained continuous sub-goal. Returns True if handled."""
+                nonlocal finished, ttfa_recorded, step_idx, executed_prefix, subgoal_completed, delta_instruction, working_instruction
+                if not target_inst or state.dry_run or is_deixis_followup:
+                    return False
+                effective_recent = (state.session_memory + session_subgoals)[-5:]
+                matched_inst = target_inst
+                preflight = try_zero_observe_preflight(
+                    target_inst,
                     state.installed_apps,
-                    recent_memory=state.session_memory,
+                    recent_memory=effective_recent,
                     recent_scroll=state.last_scroll_state,
                 )
-                if (not state.dry_run and not is_deixis_followup)
-                else None
-            )
-            if preflight is not None:
+                if preflight is None and task.is_continuous_session:
+                    sub_clauses = [c for c in split_spoken_clauses(target_inst) if c]
+                    if len(sub_clauses) >= 2:
+                        first_pf = try_zero_observe_preflight(
+                            sub_clauses[0],
+                            state.installed_apps,
+                            recent_memory=effective_recent,
+                            recent_scroll=state.last_scroll_state,
+                        )
+                        if first_pf is not None:
+                            preflight = first_pf
+                            matched_inst = sub_clauses[0]
+                if preflight is None:
+                    return False
+
                 state.prefetched_obs = None
                 preflight_actions, preflight_tag = preflight
                 for tag in ("zero_observe", preflight_tag):
                     if tag not in task.accel_tags:
                         task.accel_tags.append(tag)
-                task.current_step = 1
-                task.observe_ms = 0
+                task.current_step = step_idx
+                if step_idx == 1:
+                    task.observe_ms = 0
+
                 for action_obj in preflight_actions:
                     if state.cancel_current_event.is_set():
                         task.status = "cancelled"
-                        break
+                        finished = True
+                        return True
                     act_name = action_obj.get("action")
+                    if act_name == "done":
+                        summary_str = str(action_obj.get("summary", "done"))
+                        if matched_inst == target_inst:
+                            executed_prefix = working_instruction
+                        else:
+                            executed_prefix = (
+                                f"{executed_prefix}，{matched_inst}".strip("，")
+                                if executed_prefix
+                                else matched_inst
+                            )
+                        state.live_session_executed_prefix = executed_prefix
+                        subgoal_completed = True
+                        session_subgoals.append(
+                            {
+                                "instruction": matched_inst,
+                                "frontmost_app": last_frontmost_app,
+                                "summary": summary_str,
+                                "ts": time.monotonic(),
+                            }
+                        )
+                        if matched_inst != target_inst:
+                            step_idx += 1
+                            return True
+                        if task.is_continuous_session and (
+                            state.in_speech
+                            or not state.live_speech_settled
+                            or state.live_goal_version > processed_goal_version
+                        ):
+                            should_cont = await wait_for_live_continuation(processed_goal_version)
+                            if should_cont:
+                                step_idx += 1
+                                return True
+                        if state.cancel_current_event.is_set():
+                            task.status = "cancelled"
+                            finished = True
+                            return True
+                        task.status = "completed"
+                        task.summary = summary_str
+                        task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                        task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×{task.vlm_calls})"
+                        _record_session_memory(task.summary)
+                        await send_host_json({"type": "feedback_sound", "kind": "done"})
+                        finished = True
+                        return True
+
+                    if task.is_continuous_session and (state.in_speech or not state.live_speech_settled):
+                        safety_grade = classify_action_stream_safety(
+                            action_obj,
+                            last_ui_elements,
+                            target_inst,
+                            is_high_risk=False,
+                            is_commit_action=_is_commit_or_send_action(action_obj, last_ui_elements),
+                        )
+                        if safety_grade != "immediate":
+                            gate = await wait_for_action_safety_gate(safety_grade, processed_goal_version)
+                            if gate == "cancelled":
+                                task.status = "cancelled"
+                                finished = True
+                                return True
+                            if gate == "replan":
+                                if "stream_replan" not in task.accel_tags:
+                                    task.accel_tags.append("stream_replan")
+                                return True
+
                     task.fast_hits += 1
-                    task.step_text = format_step_label(1, action_obj)
+                    task.step_text = format_step_label(step_idx, action_obj)
                     await broadcast_hud_state(force=True)
                     print(
                         f"[task {task.id}] ({preflight_tag}+zero_observe) {task.step_text} -> {json.dumps(action_obj, ensure_ascii=False)}",
                         flush=True,
                     )
-                    if act_name == "done":
-                        task.status = "completed"
-                        task.summary = str(action_obj.get("summary", "done"))
-                        task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
-                        task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×0)"
-                        state.session_memory.append(
-                            {
-                                "instruction": task.instruction,
-                                "frontmost_app": last_frontmost_app,
-                                "summary": task.summary,
-                                "ts": time.monotonic(),
-                            }
-                        )
-                        if len(state.session_memory) > 5:
-                            del state.session_memory[:-5]
-                        await send_host_json({"type": "feedback_sound", "kind": "done"})
-                        finished = True
-                        break
-
                     if not ttfa_recorded:
                         task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
                         ttfa_recorded = True
@@ -1266,6 +1859,15 @@ async def task_runner_loop() -> None:
                         result_obj = {"ok": False, "error": str(exc)}
                     finally:
                         task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+
+                    history.append(
+                        {
+                            "step": step_idx,
+                            "action": action_obj,
+                            "result": result_obj,
+                            "ui_elements": last_ui_elements,
+                        }
+                    )
                     if act_name == "scroll" and not (isinstance(result_obj, dict) and result_obj.get("ok") is False):
                         state.last_scroll_state = {
                             "dy": int(action_obj.get("dy", -480)),
@@ -1275,12 +1877,28 @@ async def task_runner_loop() -> None:
                         task.status = "failed"
                         task.summary = str(result_obj.get("error", "Preflight execute failed"))
                         finished = True
-                        break
+                        return True
                 if task.status == "running":
                     task.status = "cancelled" if state.cancel_current_event.is_set() else "completed"
                 finished = True
+                return True
+
+            is_deixis_followup = bool(
+                state.last_annotated_target is not None
+                and (time.monotonic() - float(state.last_annotated_target.get("ts", 0.0))) <= 60.0
+                and _normalize_deixis_phrase(working_instruction) in DEIXIS_ACT_PHRASES
+            )
+            await _try_run_preflight(working_instruction)
 
             while step_idx <= max_steps and not finished:
+                if task_max_sec > 0 and (time.monotonic() - t_task_start) > task_max_sec:
+                    task.status = "failed"
+                    task.summary = f"超过时间预算({int(task_max_sec)}s)仍未完成"
+                    task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                    await send_host_json({"type": "feedback_sound", "kind": "stopped"})
+                    finished = True
+                    break
+
                 if state.cancel_current_event.is_set() or finished:
                     if state.cancel_current_event.is_set():
                         task.status = "cancelled"
@@ -1291,12 +1909,41 @@ async def task_runner_loop() -> None:
                     state.steer_event.clear()
                     state.steer_instruction = None
                     if steer_txt:
-                        working_instruction = f"{task.instruction}（实时纠偏：{steer_txt}）"
+                        if task.is_continuous_session and state.live_session_task is task:
+                            if steer_txt not in state.live_session_steer_notes:
+                                state.live_session_steer_notes.append(steer_txt)
+                            _sync_live_session_goal()
+                        else:
+                            working_instruction = f"{task.instruction}（实时纠偏：{steer_txt}）"
+                            delta_instruction = working_instruction
                         task.step_text = f"⚡ 实时纠偏: {steer_txt}"
                         if "live_steer" not in task.accel_tags:
                             task.accel_tags.append("live_steer")
-                        max_steps = max(max_steps, step_idx + 2)
+                        max_steps = min(continuous_max_steps if task.is_continuous_session else max_steps + 2, max(max_steps, step_idx + 2))
                         await broadcast_hud_state(force=True)
+                elif task.is_continuous_session and (state.live_goal_version > processed_goal_version or subgoal_completed):
+                    _sync_live_session_goal()
+                    if subgoal_completed:
+                        if not delta_instruction:
+                            if state.in_speech or not state.live_speech_settled:
+                                should_cont = await wait_for_live_continuation(processed_goal_version)
+                                if should_cont:
+                                    continue
+                            task.status = "completed"
+                            task.summary = task.summary or "已完成"
+                            task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                            task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×{task.vlm_calls})"
+                            _record_session_memory(task.summary)
+                            await send_host_json({"type": "feedback_sound", "kind": "done"})
+                            finished = True
+                            break
+                        if classify_utterance_regime(delta_instruction, is_final=state.last_asr_is_final) == "incomplete" and state.in_speech:
+                            should_cont = await wait_for_live_continuation(processed_goal_version)
+                            if should_cont:
+                                continue
+                        subgoal_completed = False
+                        if await _try_run_preflight(delta_instruction):
+                            continue
 
                 if step_idx == 1 and state.prewarm_lock.locked():
                     with contextlib.suppress(asyncio.TimeoutError):
@@ -1304,7 +1951,7 @@ async def task_runner_loop() -> None:
                         state.prewarm_lock.release()
 
                 obs_extra: dict[str, Any] = {}
-                if step_idx > 1 and history:
+                if step_idx > 1 and history and consecutive_no_change_clicks <= 1:
                     last_h = history[-1]
                     last_res = last_h.get("result") or {}
                     last_act = last_h.get("action") or {}
@@ -1320,6 +1967,7 @@ async def task_runner_loop() -> None:
                                 obs_extra["roi_focus"] = [int(el.get("x", 500)), int(el.get("y", 500))]
 
                 obs: dict[str, Any]
+                step_observe_ms = 0
                 if step_idx == 1 and state.prefetched_obs is not None and (time.monotonic() - state.prefetched_ts) <= 3.5:
                     obs = state.prefetched_obs
                     state.prefetched_obs = None
@@ -1331,11 +1979,13 @@ async def task_runner_loop() -> None:
                     try:
                         obs = await host_rpc("observe_request", extra=obs_extra or None, timeout=15.0)
                     except Exception as exc:
-                        task.observe_ms += max(0, int((time.monotonic() - t_obs0) * 1000))
+                        step_observe_ms = max(0, int((time.monotonic() - t_obs0) * 1000))
+                        task.observe_ms += step_observe_ms
                         task.status = "failed"
                         task.summary = f"Observe failed: {exc}"
                         break
-                    task.observe_ms += max(0, int((time.monotonic() - t_obs0) * 1000))
+                    step_observe_ms = max(0, int((time.monotonic() - t_obs0) * 1000))
+                    task.observe_ms += step_observe_ms
 
                 if state.cancel_current_event.is_set():
                     task.status = "cancelled"
@@ -1359,10 +2009,17 @@ async def task_runner_loop() -> None:
                             if not res.get("blocked_repeat") and history[-1]["action"].get("action") in ("click", "click_id", "click_text"):
                                 consecutive_no_change_clicks += 1
                             if not res.get("uncertain_write") and not res.get("stale_observation") and not res.get("blocked_repeat"):
-                                res["note"] = (
-                                    f"CRITICAL: Previous action had NO visible effect (diff={diff_score:.4f}, screen_changed=false). "
-                                    "You MUST NOT repeat the same target/coordinates; inspect the zoomed ROI and pick a DIFFERENT target, scroll, or return done."
-                                )
+                                if consecutive_no_change_clicks >= 2:
+                                    res["note"] = (
+                                        "CRITICAL: Multiple consecutive clicks had NO visible effect (screen_changed=false). "
+                                        "STOP nudging coordinates near the same blank/dark region! Inspect the FULL screenshot and change strategy: "
+                                        "click the actual video title text or centered play icon ▶, press hotkey ['space'] / ['k'] on a video player page, or scroll."
+                                    )
+                                else:
+                                    res["note"] = (
+                                        f"CRITICAL: Previous action had NO visible effect (diff={diff_score:.4f}, screen_changed=false). "
+                                        "You MUST NOT repeat the same target/coordinates; inspect the zoomed ROI and pick a DIFFERENT target, scroll, or return done."
+                                    )
                     elif diff_score >= 0.008:
                         consecutive_no_change_clicks = 0
                         consecutive_blocked_repeats = 0
@@ -1381,10 +2038,19 @@ async def task_runner_loop() -> None:
                     "roi_b64": roi_b64,
                 }
                 session_context = {
-                    "recent_tasks": state.session_memory[-3:],
+                    "recent_tasks": (state.session_memory + session_subgoals)[-3:],
                     "scratchpad": state.scratchpad,
                     "vlm_turns": vlm_turns,
+                    "memos": task_memos[-3:],
                 }
+                if task.is_continuous_session:
+                    session_context["live_voice_state"] = {
+                        "is_continuous": True,
+                        "in_speech": state.in_speech,
+                        "speech_settled": state.live_speech_settled,
+                        "executed_prefix": executed_prefix,
+                        "latest_delta": delta_instruction,
+                    }
 
                 task.current_step = step_idx
                 task.step_text = f"Step {step_idx}: 思考决策中..."
@@ -1411,7 +2077,7 @@ async def task_runner_loop() -> None:
                             yield d_act, "deixis_followup"
                         return
                     async for act_item, tag_item in brain.decide_next_actions_stream(
-                        working_instruction,
+                        delta_instruction if (task.is_continuous_session and executed_prefix and delta_instruction and not vlm_turns) else working_instruction,
                         step_idx,
                         history,
                         screenshot_path,
@@ -1422,13 +2088,18 @@ async def task_runner_loop() -> None:
                     ):
                         yield act_item, tag_item
 
+                t_vlm_step0 = time.monotonic()
+                vlm_first_action_ms: int | None = None
                 try:
                     for attempt in range(2):
                         executed_in_step = 0
                         prev_exec_result: dict[str, Any] | None = None
                         need_skill_fallback = False
+                        need_stream_replan = False
 
                         async for action_obj, source_tag in _iter_step_actions(attempt):
+                            if vlm_first_action_ms is None:
+                                vlm_first_action_ms = max(0, int((time.monotonic() - t_vlm_step0) * 1000))
                             if state.cancel_current_event.is_set():
                                 task.status = "cancelled"
                                 finished = True
@@ -1497,26 +2168,46 @@ async def task_runner_loop() -> None:
                                     finished = True
                                     break
 
-                                task.status = "completed"
-                                task.summary = str(action_obj.get("summary", "done"))
-                                task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×{task.vlm_calls})"
+                                done_summary = str(action_obj.get("summary", "done"))
                                 if action_obj.get("note"):
                                     state.scratchpad = str(action_obj["note"]).strip()
-                                state.session_memory.append(
-                                    {
-                                        "instruction": task.instruction,
-                                        "frontmost_app": last_frontmost_app,
-                                        "summary": task.summary,
-                                        "ts": time.monotonic(),
-                                    }
-                                )
-                                if len(state.session_memory) > 5:
-                                    del state.session_memory[:-5]
+
+                                if task.is_continuous_session and (
+                                    state.in_speech
+                                    or not state.live_speech_settled
+                                    or state.live_goal_version > processed_goal_version
+                                ):
+                                    executed_prefix = working_instruction
+                                    state.live_session_executed_prefix = executed_prefix
+                                    subgoal_completed = True
+                                    session_subgoals.append(
+                                        {
+                                            "instruction": delta_instruction or working_instruction,
+                                            "frontmost_app": last_frontmost_app,
+                                            "summary": done_summary,
+                                            "ts": time.monotonic(),
+                                        }
+                                    )
+                                    task.summary = done_summary
+                                    should_cont = await wait_for_live_continuation(processed_goal_version)
+                                    if should_cont:
+                                        max_steps = min(continuous_max_steps, max(max_steps, step_idx + 4))
+                                        break
+                                    if state.cancel_current_event.is_set():
+                                        task.status = "cancelled"
+                                        finished = True
+                                        break
+
+                                task.status = "completed"
+                                task.summary = done_summary
+                                task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×{task.vlm_calls})"
+                                _record_session_memory(task.summary)
                                 if (
                                     task.vlm_calls > 0
                                     and not state.dry_run
                                     and not task_write_uncertain
                                     and "dry_run" not in task.accel_tags
+                                    and "continuous_append" not in task.accel_tags
                                     and os.environ.get("SKYDIVE_SKILL_CACHE", "1") != "0"
                                 ):
                                     skill_cache.record_success(
@@ -1543,10 +2234,26 @@ async def task_runner_loop() -> None:
 
                             if act_name == "wait":
                                 consecutive_waits += 1
-                                if (step_idx == 1 and executed_in_step == 0 and not history) or consecutive_waits >= 2:
+                                total_wait_sec += float(action_obj.get("seconds", 1.0) or 1.0)
+                                first_noop = step_idx == 1 and executed_in_step == 0 and not history
+                                if first_noop and task.is_continuous_session:
+                                    should_cont = await wait_for_live_continuation(processed_goal_version)
+                                    if should_cont or state.live_goal_version > processed_goal_version:
+                                        need_stream_replan = True
+                                        if "partial_prefix_replan" not in task.accel_tags:
+                                            task.accel_tags.append("partial_prefix_replan")
+                                        break
+                                if first_noop:
                                     task.status = "completed"
                                     task.summary = "无需额外操作"
                                     task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                                    finished = True
+                                    break
+                                if consecutive_waits >= 4 or total_wait_sec >= 8.0:
+                                    task.status = "failed"
+                                    task.summary = "页面长时间无变化，已停止"
+                                    task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                                    await send_host_json({"type": "feedback_sound", "kind": "stopped"})
                                     finished = True
                                     break
                             else:
@@ -1558,6 +2265,16 @@ async def task_runner_loop() -> None:
                                 finished = True
                                 break
                             if state.steer_event.is_set():
+                                break
+
+                            if act_name in ("click", "click_id", "click_text") and consecutive_no_change_clicks >= 3:
+                                if "repeat_circuit_breaker" not in task.accel_tags:
+                                    task.accel_tags.append("repeat_circuit_breaker")
+                                task.status = "failed"
+                                task.summary = "连续多次点击界面无变化，已自动停止避免无效循环"
+                                task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                                await send_host_json({"type": "feedback_sound", "kind": "stopped"})
+                                finished = True
                                 break
 
                             if act_name in ("click", "click_id", "click_text", "open_app") and history:
@@ -1615,9 +2332,65 @@ async def task_runner_loop() -> None:
                                     )
                                     break
 
+                            if act_name not in ("scroll", "wait", "hotkey", "done", "save_note", "annotate") and history:
+                                total_id, ineffective_id = _recent_identical_actions(history, action_obj, window=6)
+                                if ineffective_id >= 1 or total_id >= 2:
+                                    consecutive_blocked_repeats += 1
+                                    if "repeat_guard" not in task.accel_tags:
+                                        task.accel_tags.append("repeat_guard")
+                                    if consecutive_blocked_repeats >= 2:
+                                        if "repeat_circuit_breaker" not in task.accel_tags:
+                                            task.accel_tags.append("repeat_circuit_breaker")
+                                        task.status = "failed"
+                                        task.summary = "同一动作重复无进展，已自动停止"
+                                        task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                                        await send_host_json({"type": "feedback_sound", "kind": "stopped"})
+                                        finished = True
+                                        break
+                                    history.append(
+                                        {
+                                            "step": step_idx,
+                                            "action": action_obj,
+                                            "result": {
+                                                "ok": False,
+                                                "blocked_repeat": True,
+                                                "screen_changed": False,
+                                                "note": (
+                                                    "CRITICAL: This exact action was already executed (repeat/no progress). "
+                                                    "Choose a DIFFERENT action or element, or return done explaining why."
+                                                ),
+                                            },
+                                            "ui_elements": ui_elements,
+                                        }
+                                    )
+                                    print(
+                                        f"[task {task.id}] Repeat guard blocked duplicate {act_name} at step {step_idx}",
+                                        flush=True,
+                                    )
+                                    break
+
                             need_confirm, confirm_desc, target_el = requires_safety_confirmation(
                                 action_obj, ui_elements, task.instruction
                             )
+                            if task.is_continuous_session and (state.in_speech or not state.live_speech_settled):
+                                safety_grade = classify_action_stream_safety(
+                                    action_obj,
+                                    ui_elements,
+                                    working_instruction,
+                                    is_high_risk=need_confirm,
+                                    is_commit_action=_is_commit_or_send_action(action_obj, ui_elements),
+                                )
+                                if safety_grade != "immediate":
+                                    gate = await wait_for_action_safety_gate(safety_grade, processed_goal_version)
+                                    if gate == "cancelled":
+                                        task.status = "cancelled"
+                                        finished = True
+                                        break
+                                    if gate == "replan":
+                                        need_stream_replan = True
+                                        if "stream_replan" not in task.accel_tags:
+                                            task.accel_tags.append("stream_replan")
+                                        break
                             if need_confirm:
                                 loop = asyncio.get_running_loop()
                                 state.confirmation_future = loop.create_future()
@@ -1788,7 +2561,13 @@ async def task_runner_loop() -> None:
                                     need_skill_fallback = True
                                 break
 
-                        if not need_skill_fallback or finished or state.cancel_current_event.is_set() or state.steer_event.is_set():
+                        if (
+                            not need_skill_fallback
+                            or need_stream_replan
+                            or finished
+                            or state.cancel_current_event.is_set()
+                            or state.steer_event.is_set()
+                        ):
                             break
                 except Exception as exc:
                     if state.cancel_current_event.is_set():
@@ -1799,6 +2578,23 @@ async def task_runner_loop() -> None:
                         task.summary = f"Brain error: {exc}"
                         finished = True
 
+                if vlm_counted_this_step and vlm_turns:
+                    step_memo = VLMBrain._extract_memo(str(vlm_turns[-1].get("assistant", "")))
+                    if step_memo and (not task_memos or task_memos[-1] != step_memo):
+                        task_memos.append(step_memo)
+
+                prompt_tok = (
+                    (brain.last_usage or {}).get("prompt_tokens")
+                    if vlm_counted_this_step and isinstance(brain.last_usage, dict)
+                    else None
+                )
+                print(
+                    f"[task {task.id}] step {step_idx} perf: observe_ms={step_observe_ms} "
+                    f"vlm_first_action_ms={vlm_first_action_ms if vlm_first_action_ms is not None else '-'} "
+                    f"prompt_tokens={prompt_tok if prompt_tok is not None else '-'}",
+                    flush=True,
+                )
+
                 if finished:
                     break
 
@@ -1807,8 +2603,8 @@ async def task_runner_loop() -> None:
                     continue
 
                 if step_idx == max_steps:
-                    task.status = "completed"
-                    task.summary = f"Reached max steps ({max_steps})"
+                    task.status = "failed"
+                    task.summary = f"达到最大步数({max_steps})仍未完成"
                     task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
                     state.session_memory.append(
                         {
@@ -1820,6 +2616,7 @@ async def task_runner_loop() -> None:
                     )
                     if len(state.session_memory) > 5:
                         del state.session_memory[:-5]
+                    await send_host_json({"type": "feedback_sound", "kind": "stopped"})
                     break
 
                 step_idx += 1
@@ -1828,6 +2625,24 @@ async def task_runner_loop() -> None:
                     task.status = "cancelled"
                     break
         finally:
+            if state.live_session_task is task:
+                had_physical_action = any(
+                    (h.get("action") or {}).get("action") not in (None, "done", "wait", "save_note")
+                    for h in history
+                )
+                if task.status == "completed" and had_physical_action and state.current_utterance_text.strip():
+                    final_norm = normalize_command(state.current_utterance_text)
+                    if final_norm:
+                        state.last_committed_norm = final_norm
+                        state.last_committed_ts = time.monotonic()
+                    async with state.utterance_lock:
+                        state.current_utterance_text = ""
+                        state.last_asr_is_final = False
+                        state.last_asr_change_ts = 0.0
+                        state.incomplete_hold_until = 0.0
+                        state.pending_jev_turn_until = 0.0
+                    asyncio.create_task(send_host_json({"type": "commit_utterance"}))
+                _reset_live_session_state()
             if task.elapsed_ms == 0:
                 task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
             if state.running_task is task:
@@ -1875,8 +2690,17 @@ async def jev_client_loop() -> None:
                             state.incomplete_hold_until = 0.0
                             state.pending_jev_turn_until = 0.0
                             await send_host_json({"type": "voice_stop"})
+                            if state.live_session_task is not None:
+                                state.live_speech_settled = False
+                                state.live_update_event.set()
                             if state.running_task is not None and state.pending_confirmation is None:
-                                state.running_task.step_text = "👂 检测到开口，准备实时调整..."
+                                state.running_task.step_text = (
+                                    "🎙 边听边做中..."
+                                    if state.live_session_task is not None
+                                    else "👂 检测到开口，准备实时调整..."
+                                )
+                        elif not state.in_speech and prev_in and state.live_session_task is not None:
+                            state.live_update_event.set()
                         elif (
                             state.speech_prob < 0.42
                             and state.current_utterance_text.strip()
@@ -1902,8 +2726,14 @@ async def jev_client_loop() -> None:
                         if evt.get("turn_complete") is True:
                             state.last_speaker_prob = evt.get("speaker_prob")
                             state.last_speaker_verified = evt.get("speaker_verified")
+                            if state.last_speaker_verified is True:
+                                state.owner_verified_until = time.monotonic() + 15.0
                             forced = bool(evt.get("forced", False))
                             cur_txt = state.current_utterance_text.strip()
+                            if state.live_session_task is not None and not cur_txt:
+                                state.live_speech_settled = True
+                                state.live_update_event.set()
+                                continue
                             if state.incomplete_hold_until > 0.0:
                                 state.incomplete_hold_until = 0.0
                                 state.pending_jev_turn_until = 0.0
@@ -1948,6 +2778,8 @@ async def asr_watchdog_loop() -> None:
         if not text or state.last_asr_change_ts <= 0:
             state.incomplete_hold_until = 0.0
             continue
+        if state.continuous_execution:
+            await maybe_advance_continuous_speech("watchdog")
         if state.pending_jev_turn_until > 0.0 and not state.in_speech:
             if state.last_asr_is_final or (now - state.last_asr_change_ts) >= 0.18:
                 state.pending_jev_turn_until = 0.0
@@ -2052,6 +2884,7 @@ async def post_confirm(body: ConfirmBody) -> dict[str, Any]:
 class ModeBody(BaseModel):
     cursorless: bool | None = None
     dry_run: bool | None = None
+    continuous_execution: bool | None = None
 
 
 @app.post("/mode")
@@ -2060,8 +2893,15 @@ async def post_mode(body: ModeBody) -> dict[str, Any]:
         state.cursorless = bool(body.cursorless)
     if body.dry_run is not None:
         state.dry_run = bool(body.dry_run)
+    if body.continuous_execution is not None:
+        state.continuous_execution = bool(body.continuous_execution)
     await broadcast_hud_state(force=True)
-    return {"ok": True, "cursorless": state.cursorless, "dry_run": state.dry_run}
+    return {
+        "ok": True,
+        "cursorless": state.cursorless,
+        "dry_run": state.dry_run,
+        "continuous_execution": state.continuous_execution,
+    }
 
 
 @app.get("/voiceprint")
@@ -2166,6 +3006,10 @@ async def host_ws(ws: WebSocket) -> None:
                     ):
                         state.incomplete_hold_until = 0.0
                         await commit_utterance("jev_turn_held")
+                    elif state.continuous_execution and text.strip():
+                        await maybe_advance_continuous_speech("asr")
+                        if not is_final and state.live_session_task is None and state.running_task is None:
+                            asyncio.create_task(maybe_speculative_prewarm(text))
                     elif not is_final and text.strip():
                         asyncio.create_task(maybe_speculative_prewarm(text))
                 elif mtype == "manual_instruction":
@@ -2208,6 +3052,7 @@ async def host_ws(ws: WebSocket) -> None:
                             state.incomplete_hold_until = 0.0
                         state.in_speech = False
                         state.speech_prob = 0.0
+                        _reset_live_session_state()
                         if state.jev_ws is not None:
                             with contextlib.suppress(Exception):
                                 await state.jev_ws.send(json.dumps({"type": "reset"}))
@@ -2217,6 +3062,7 @@ async def host_ws(ws: WebSocket) -> None:
                         state.incomplete_hold_until = 0.0
                         state.in_speech = False
                         state.speech_prob = 0.0
+                        _reset_live_session_state()
                         if state.jev_ws is not None:
                             with contextlib.suppress(Exception):
                                 await state.jev_ws.send(json.dumps({"type": "reset"}))
@@ -2227,6 +3073,8 @@ async def host_ws(ws: WebSocket) -> None:
                         state.cursorless = bool(data["cursorless"])
                     if data.get("dry_run") is not None:
                         state.dry_run = bool(data["dry_run"])
+                    if data.get("continuous_execution") is not None:
+                        state.continuous_execution = bool(data["continuous_execution"])
                     await broadcast_hud_state(force=True)
                 elif mtype in ("observe_response", "execute_result"):
                     req_id = str(data.get("request_id", ""))

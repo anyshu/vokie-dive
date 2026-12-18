@@ -21,6 +21,7 @@ from turbo_engine import (
     find_netease_app,
     has_explicit_local_app_intent,
     parse_bilibili_intent,
+    site_home_url,
     strip_app_modifiers,
     strip_leading_spoken_filler,
 )
@@ -77,6 +78,7 @@ Rules:
 - When opening an app (e.g. "网易云音乐", "微信", "Spotify"), ALWAYS use {"action": "open_app", "name": "<app from Installed Apps>"} if it exists in Installed Apps. NEVER open its website via open_url unless the user explicitly asks for the website/browser ("网页"/"网站"/"浏览器") or the app is absent from Installed Apps.
 - In click_id or type_text, "id" MUST strictly come from the UI Elements list (1..80). NEVER mistake episode numbers or webpage text numbers (e.g. "204", "72") for a SoM element id.
 - When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.
+- On a video watch page (e.g. YouTube/Bilibili) where the player is black/paused with a centered play icon ▶, click the exact center of the ▶ button OR press {"action": "hotkey", "keys": ["space"]} / ["k"] instead of clicking blank dark areas. Never repeat tiny +/-25px coordinate nudges on an unresponsive region.
 - When user asks to show/guide/point out where something is ("在哪", "指给我看", "教我怎么", "先别点"), output {"actions": [{"action": "annotate", "id": <id>, "label": "..."}, {"action": "done", "summary": "已标出位置"}]}.
 - When user asks a question about what is currently on screen without requesting any click/input (e.g. "现在是在暂停吗", "这是哪一集"), answer directly without clicking: {"action": "done", "summary": "<简洁中文回答>", "speak": true}.
 - If the utterance is obvious unrelated background chatter with no desktop control or screen-Q&A intent, output {"action": "done", "summary": "ignored_chatter", "ignored": true} without opening apps or clicking.
@@ -85,7 +87,13 @@ Rules:
 - Consult Recent Session Context and Scratchpad for follow-up pronouns ("刚才", "第三首", "查到的内容").
 - If a previous step reports "screen_changed": false, do NOT repeat that same action; pick a different id/text or coordinates.
 - Do NOT output "wait" unless a webpage is actively blank/loading; if the goal is already visible or complete, output "done".
-- For "打开 Antigravity 并输入X": once Antigravity is frontmost, pick the chat/prompt input box id and return {"actions": [{"action": "type_text", "id": <id>, "text": "X", "submit": true}, {"action": "done", "summary": "已输入"}]}."""
+- For "打开 Antigravity 并输入X": once Antigravity is frontmost, pick the chat/prompt input box id and return {"actions": [{"action": "type_text", "id": <id>, "text": "X", "submit": true}, {"action": "done", "summary": "已输入"}]}.
+- In continuous live-voice mode (when Live Voice Status / New Spoken Delta is provided): execute already-clear steps immediately, NEVER repeat actions that already succeeded in Recent Steps, and continue executing newly added instructions instead of returning done early.
+- If Live Voice Status indicates the user is STILL SPEAKING and a search/text parameter looks cut off mid-phrase, prefer focusing the field or executing prior setup steps rather than submitting a half-spoken string.
+- Long tasks may span many screens (open app -> navigate -> search -> open result -> act). Output "done" ONLY when the ENTIRE User Task is visibly complete; NEVER output "done" after an intermediate sub-step.
+- Consult Progress Log (oldest first): NEVER redo completed sub-steps. If the log shows an action failing or causing no visible change, switch strategy (different element, scroll, hotkey, or open_url).
+- "type_text" MUST carry the COMPLETE target text in ONE action. NEVER split a word or phrase across multiple type_text actions.
+- Optionally append "memo" (<=30 Chinese chars) AFTER "actions" describing current progress and next sub-goal, e.g. {"actions":[...],"memo":"已进入B站搜索结果，下一步点第一集"}."""
 
 
 class VLMBrain:
@@ -108,6 +116,39 @@ class VLMBrain:
         self._remote_cooldown_until: float = 0.0
         self._last_prewarm_apps_key: str = ""
         self._last_prewarm_prefix_ts: float = 0.0
+        self.last_usage: dict[str, Any] | None = None
+
+    @staticmethod
+    def _history_mode() -> str:
+        mode = os.environ.get("SKYDIVE_VLM_HISTORY_MODE", "stateless").strip().lower()
+        return "multiturn" if mode == "multiturn" else "stateless"
+
+    @staticmethod
+    def _max_history_turns() -> int:
+        try:
+            return max(1, int(os.environ.get("SKYDIVE_VLM_MAX_TURNS", "3") or "3"))
+        except ValueError:
+            return 3
+
+    @classmethod
+    def _turn_record(
+        cls,
+        instruction: str,
+        curr_content: list[dict[str, Any]],
+        raw_assistant: str,
+    ) -> dict[str, Any]:
+        if cls._history_mode() == "stateless":
+            stored = [
+                p for p in curr_content
+                if isinstance(p, dict) and p.get("type") != "image_url"
+            ]
+        else:
+            stored = curr_content
+        return {
+            "instruction": instruction,
+            "user_content": stored,
+            "assistant": raw_assistant,
+        }
 
     @staticmethod
     def _is_remote_fallback_error(exc: Exception) -> bool:
@@ -296,14 +337,19 @@ class VLMBrain:
         lines = []
         for el in elements[:limit]:
             t = str(el.get("text", "")).replace("\n", " ").strip()
-            if len(t) > 40:
-                t = t[:37] + "..."
+            if len(t) > 24:
+                t = t[:21] + "..."
             el_id = el.get("id", 0)
-            role = el.get("role", "text")
-            src = el.get("source", "ocr")
+            role = str(el.get("role", "text") or "text").strip()
+            if role.startswith("AX"):
+                role = role[2:]
+            role = role.lower() or "text"
             x = el.get("x", 0)
             y = el.get("y", 0)
-            lines.append(f"[{el_id}] ({role}/{src}) \"{t}\" @({x}, {y})")
+            if t:
+                lines.append(f'[{el_id}] {role} "{t}" @({x},{y})')
+            else:
+                lines.append(f"[{el_id}] {role} @({x},{y})")
         return "\n".join(lines) if lines else "(no UI elements)"
 
     @staticmethod
@@ -351,6 +397,107 @@ class VLMBrain:
     def _extract_json(raw_text: str) -> dict[str, Any]:
         return VLMBrain._extract_actions(raw_text)[0]
 
+    @staticmethod
+    def _extract_memo(raw_text: str) -> str:
+        m = re.search(r'"memo"\s*:\s*"((?:[^"\\]|\\.){0,200})"', str(raw_text or ""))
+        if not m:
+            return ""
+        raw_group = m.group(1)
+        try:
+            decoded = json.loads(f'"{raw_group}"')
+        except Exception:
+            decoded = raw_group
+        return str(decoded).strip()[:80]
+
+    @staticmethod
+    def _format_progress_log(history: list[dict[str, Any]], limit: int = 12) -> str:
+        if not history:
+            return "(none yet)"
+        omitted = max(0, len(history) - limit)
+        entries = history[-limit:] if limit > 0 else []
+        lines: list[str] = []
+        if omitted > 0:
+            lines.append(f"({omitted} earlier steps omitted)")
+        last_idx = len(entries) - 1
+        for idx, h in enumerate(entries):
+            step_num = h.get("step", idx + 1)
+            act = h.get("action") or {}
+            act_name = str(act.get("action") or "unknown")
+            ui_els = h.get("ui_elements") or []
+
+            if act_name == "click_id":
+                tid = act.get("id")
+                el = next((e for e in ui_els if e.get("id") == tid), None)
+                el_txt = str(el.get("text", "")).replace("\n", " ").strip()[:16] if el else ""
+                act_desc = f'click_id #{tid} "{el_txt}"' if el_txt else f"click_id #{tid}"
+            elif act_name == "click":
+                act_desc = f"click ({act.get('x', 0)},{act.get('y', 0)})"
+            elif act_name == "type_text":
+                txt = str(act.get("text", "")).replace("\n", " ")[:20]
+                submit_flag = " +submit" if act.get("submit") else ""
+                act_desc = f'type_text "{txt}"{submit_flag}'
+            elif act_name == "open_app":
+                act_desc = f"open_app {act.get('name', '')}"
+            elif act_name == "open_url":
+                act_desc = f"open_url {str(act.get('url', ''))[:60]}"
+            elif act_name == "hotkey":
+                keys = "+".join(str(k) for k in (act.get("keys") or []))
+                act_desc = f"hotkey {keys}"
+            elif act_name == "scroll":
+                act_desc = f"scroll dy={act.get('dy', 0)}"
+            elif act_name == "drag":
+                act_desc = f"drag ({act.get('x1', 0)},{act.get('y1', 0)})->({act.get('x2', 0)},{act.get('y2', 0)})"
+            elif act_name == "wait":
+                act_desc = f"wait {act.get('seconds', 1)}s"
+            elif act_name == "done":
+                act_desc = f'done "{str(act.get("summary", ""))[:30]}"'
+            elif act_name == "save_note":
+                act_desc = "save_note"
+            else:
+                act_desc = act_name
+
+            res = h.get("result") or {}
+            if not isinstance(res, dict):
+                res_desc = "ok"
+            elif res.get("stale_observation") is True:
+                res_desc = "stale, not executed"
+            elif res.get("blocked_repeat") is True:
+                res_desc = "BLOCKED duplicate"
+            elif res.get("uncertain_write") is True:
+                res_desc = f"uncertain_write (FAILED: {str(res.get('error', 'error'))[:50]})"
+            elif res.get("ok") is False:
+                res_desc = f"FAILED: {str(res.get('error', 'error'))[:60]}"
+            elif res.get("screen_changed") is False:
+                res_desc = "no visible change"
+            else:
+                res_desc = "ok"
+
+            line = f"- Step {step_num}: {act_desc} -> {res_desc}"
+            if idx == last_idx and isinstance(res, dict) and res.get("note"):
+                line += f" | Note: {res['note']}"
+            lines.append(line)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_live_voice_block(live_voice_state: dict[str, Any] | None) -> str:
+        if not isinstance(live_voice_state, dict) or not live_voice_state.get("is_continuous"):
+            return ""
+        in_speech = bool(live_voice_state.get("in_speech"))
+        settled = bool(live_voice_state.get("speech_settled"))
+        status_str = (
+            "STILL SPEAKING (stream may continue)"
+            if (in_speech or not settled)
+            else "SPEECH FINALIZED"
+        )
+        lines = [f"Live Voice Status: {status_str}"]
+        executed_prefix = str(live_voice_state.get("executed_prefix") or "").strip()
+        if executed_prefix:
+            lines.append(f"Already Executed Portion: {executed_prefix}")
+        latest_delta = str(live_voice_state.get("latest_delta") or "").strip()
+        if latest_delta:
+            lines.append(f"New Spoken Delta (execute next): {latest_delta}")
+        return "\n".join(lines) + "\n"
+
     def _build_user_prompt(
         self,
         instruction: str,
@@ -391,16 +538,13 @@ class VLMBrain:
                     "\n\nScreen Text Context (read-only OCR, NOT guaranteed clickable — visually verify on screenshot before clicking):\n"
                     f"{ocr_block}"
                 )
-        hist_lines = [
-            f"- Step {h['step']}: {json.dumps(h['action'], ensure_ascii=False)} -> {json.dumps(h.get('result', {}), ensure_ascii=False)}"
-            for h in history[-5:]
-        ]
-        hist_str = "\n".join(hist_lines) if hist_lines else "(none yet)"
+        progress_log = self._format_progress_log(history)
 
         ctx_block = ""
         if session_context:
             recent = session_context.get("recent_tasks") or []
             scratchpad = str(session_context.get("scratchpad") or "").strip()
+            memos = [str(m).strip() for m in (session_context.get("memos") or []) if str(m).strip()]
             ctx_parts = []
             if recent:
                 rec_lines = [
@@ -410,21 +554,30 @@ class VLMBrain:
                 ctx_parts.append("Recent Session Tasks:\n" + "\n".join(rec_lines))
             if scratchpad:
                 ctx_parts.append(f"Scratchpad (saved info): {scratchpad[:400]}")
+            if memos:
+                ctx_parts.append(
+                    "Agent Memos (your own progress notes, newest last):\n"
+                    + "\n".join(f"  - {m}" for m in memos[-3:])
+                )
             if ctx_parts:
                 ctx_block = "\n".join(ctx_parts) + "\n\n"
+        live_block = self._format_live_voice_block(
+            session_context.get("live_voice_state") if isinstance(session_context, dict) else None
+        )
 
         # Order stable prefix fields first to maximize vLLM --enable-prefix-caching KV hits
         selected_apps = self._select_prompt_installed_apps(instruction, [str(a) for a in installed])
         return (
             f"Installed Apps: {', '.join(selected_apps)}\n"
             f"User Task: {instruction}\n"
+            f"{live_block}"
             f"{ctx_block}"
             f"Current Step: {step_idx} | Capture Mode: {capture_mode}\n"
             f"Frontmost App: {frontmost} | Window Title: {win_title}\n"
-            f"Recent Steps:\n{hist_str}\n\n"
+            f"Progress Log (oldest first):\n{progress_log}\n\n"
             f"UI Elements (SoM IDs & 0..1000 coordinates relative to image):\n{ui_text}"
             f"{ocr_section}\n\n"
-            f"Return ONLY the next JSON action object:"
+            f'Return ONLY the next JSON (one action, or {{"actions": [...], "memo": "..."}}):'
         )
 
     def _try_fast_route(
@@ -515,6 +668,15 @@ class VLMBrain:
         if m_web:
             query = clean_search_query(m_web.group(1))
             if query:
+                site_hit = site_home_url(query)
+                if site_hit is not None:
+                    site_url, site_name = site_hit
+                    if step_idx == 1:
+                        return {"action": "open_url", "url": site_url}
+                    if step_idx == 2 and history and history[-1]["action"].get("action") == "open_url":
+                        if history[-1].get("result", {}).get("ok") is not False:
+                            return {"action": "done", "summary": f"已打开{site_name}"}
+                    return None
                 win_title = str(screen_info.get("window_title", "")).lower()
                 explicit_web = any(w in inst.lower() for w in _EXPLICIT_WEB_SEARCH_MARKERS)
                 in_bili_win = ("bilibili" in win_title or "哔哩" in win_title) and not explicit_web
@@ -576,7 +738,13 @@ class VLMBrain:
             if matched_app:
                 if step_idx == 1 and frontmost.lower() != matched_app.lower():
                     return {"action": "open_app", "name": matched_app}
-                if not trailing and step_idx == 2 and history and history[-1]["action"].get("action") == "open_app":
+                if (
+                    not trailing
+                    and step_idx == 2
+                    and history
+                    and history[-1]["action"].get("action") == "open_app"
+                    and str(history[-1]["action"].get("name", "")).lower() == matched_app.lower()
+                ):
                     if history[-1].get("result", {}).get("ok") is not False:
                         return {"action": "done", "summary": f"已打开 {matched_app}"}
 
@@ -632,16 +800,43 @@ class VLMBrain:
                     roi_b64=roi_b64,
                     screen_info=screen_info,
                     vlm_turns=vlm_turns,
+                    live_voice_state=session_context.get("live_voice_state") if isinstance(session_context, dict) else None,
                 )
                 self._remote_cooldown_until = 0.0
                 if isinstance(vlm_turns, list):
-                    vlm_turns.append({
-                        "instruction": instruction,
-                        "user_content": curr_user_content,
-                        "assistant": raw_assistant,
-                    })
+                    vlm_turns.append(self._turn_record(instruction, curr_user_content, raw_assistant))
                 return acts, "vlm"
             except Exception as exc:
+                if (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response is not None
+                    and exc.response.status_code == 400
+                ):
+                    print("[vlm_brain] 400 from remote; retrying with slim prompt", flush=True)
+                    slim_screen = dict(screen_info)
+                    slim_screen["ui_elements"] = (screen_info.get("ui_elements") or [])[:40]
+                    slim_screen["ocr_elements"] = []
+                    slim_screen["roi_b64"] = None
+                    slim_history = history[-4:]
+                    slim_prompt = self._build_user_prompt(
+                        instruction, step_idx, slim_history, slim_screen, session_context=session_context
+                    )
+                    acts, curr_user_content, raw_assistant = self._decide_remote_batch(
+                        instruction,
+                        step_idx,
+                        slim_history,
+                        slim_prompt,
+                        screenshot_path,
+                        screenshot_b64=screenshot_b64,
+                        roi_b64=None,
+                        screen_info=slim_screen,
+                        vlm_turns=vlm_turns,
+                        live_voice_state=session_context.get("live_voice_state") if isinstance(session_context, dict) else None,
+                    )
+                    self._remote_cooldown_until = 0.0
+                    if isinstance(vlm_turns, list):
+                        vlm_turns.append(self._turn_record(instruction, curr_user_content, raw_assistant))
+                    return acts, "vlm"
                 if not auto_fallback or not self._is_remote_fallback_error(exc):
                     raise
                 retry_sec = float(os.environ.get("SKYDIVE_REMOTE_RETRY_SEC", "15.0"))
@@ -712,6 +907,7 @@ class VLMBrain:
                         screen_info=screen_info,
                         vlm_turns=vlm_turns,
                         cancel_event=cancel_event,
+                        live_voice_state=session_context.get("live_voice_state") if isinstance(session_context, dict) else None,
                     ):
                         yielded_any = True
                         self._remote_cooldown_until = 0.0
@@ -719,6 +915,39 @@ class VLMBrain:
                     self._remote_cooldown_until = 0.0
                     return
                 except Exception as exc:
+                    if (
+                        not yielded_any
+                        and isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response is not None
+                        and exc.response.status_code == 400
+                    ):
+                        print("[vlm_brain] 400 from remote; retrying with slim prompt", flush=True)
+                        slim_screen = dict(screen_info)
+                        slim_screen["ui_elements"] = (screen_info.get("ui_elements") or [])[:40]
+                        slim_screen["ocr_elements"] = []
+                        slim_screen["roi_b64"] = None
+                        slim_history = history[-4:]
+                        slim_prompt = self._build_user_prompt(
+                            instruction, step_idx, slim_history, slim_screen, session_context=session_context
+                        )
+                        async for act, tag in self._decide_remote_stream(
+                            instruction,
+                            step_idx,
+                            slim_history,
+                            slim_prompt,
+                            screenshot_path,
+                            screenshot_b64=screenshot_b64,
+                            roi_b64=None,
+                            screen_info=slim_screen,
+                            vlm_turns=vlm_turns,
+                            cancel_event=cancel_event,
+                            live_voice_state=session_context.get("live_voice_state") if isinstance(session_context, dict) else None,
+                        ):
+                            yielded_any = True
+                            self._remote_cooldown_until = 0.0
+                            yield act, tag
+                        self._remote_cooldown_until = 0.0
+                        return
                     if yielded_any or not auto_fallback or not self._is_remote_fallback_error(exc):
                         raise
                     retry_sec = float(os.environ.get("SKYDIVE_REMOTE_RETRY_SEC", "15.0"))
@@ -778,7 +1007,7 @@ class VLMBrain:
             self._processor,
             formatted,
             image=[screenshot_path] if has_img else None,
-            max_tokens=220,
+            max_tokens=260,
             temperature=0.0,
             verbose=False,
         )
@@ -795,6 +1024,7 @@ class VLMBrain:
         history: list[dict[str, Any]],
         screen_info: dict[str, Any],
         updated_instruction: str | None = None,
+        live_voice_state: dict[str, Any] | None = None,
     ) -> str:
         frontmost = screen_info.get("frontmost_app", "Unknown")
         win_title = screen_info.get("window_title", "")
@@ -841,8 +1071,10 @@ class VLMBrain:
             if updated_instruction
             else ""
         )
+        live_block = self._format_live_voice_block(live_voice_state)
         return (
             f"{steer_line}"
+            f"{live_block}"
             f"Current Step: {step_idx} | Capture Mode: {capture_mode}\n"
             f"Frontmost App: {frontmost} | Window Title: {win_title}\n"
             f"Latest Action Result:\n{hist_str}\n\n"
@@ -862,19 +1094,24 @@ class VLMBrain:
         screen_info: dict[str, Any] | None = None,
         vlm_turns: list[dict[str, Any]] | None = None,
         instruction: str = "",
+        live_voice_state: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         img_b64 = screenshot_b64
         if not img_b64 and screenshot_path and os.path.exists(screenshot_path):
             img_b64 = base64.b64encode(Path(screenshot_path).read_bytes()).decode("ascii")
 
-        if not vlm_turns:
+        has_roi = bool(roi_b64 and img_b64)
+        if self._history_mode() != "multiturn" or not vlm_turns:
             curr_content: list[dict[str, Any]] = [{"type": "text", "text": full_user_prompt}]
             if img_b64:
                 curr_content.append(
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
                 )
-            if roi_b64 and img_b64:
-                curr_content.append({"type": "text", "text": "Zoomed 1:1 ROI around previous target:"})
+            if has_roi:
+                curr_content.append({
+                    "type": "text",
+                    "text": "Zoomed 1:1 ROI around previous target (inspect pixels carefully and pick a DIFFERENT target):",
+                })
                 curr_content.append(
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{roi_b64}"}}
                 )
@@ -883,14 +1120,15 @@ class VLMBrain:
                 {"role": "user", "content": curr_content},
             ], curr_content
 
-        # Multi-turn prefix-cached conversation:
+        # Multi-turn prefix-cached conversation (bounded to last SKYDIVE_VLM_MAX_TURNS turns):
         # When roi_b64 is attached on Step >= 2, strip image_url from ALL prior turns so
         # current full screenshot + 1:1 ROI stay within --limit-mm-per-prompt '{"image": 2}'.
-        # Otherwise keep image_url on vlm_turns[-1] so Call #2 shares Call #1's exact KV prefix.
-        has_roi = bool(roi_b64 and img_b64)
+        # Otherwise keep image_url on recent_turns[-1] so Call #2 shares Call #1's exact KV prefix.
+        max_turns = self._max_history_turns()
+        recent_turns = vlm_turns[-max_turns:]
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-        last_idx = len(vlm_turns) - 1
-        for idx, turn in enumerate(vlm_turns):
+        last_idx = len(recent_turns) - 1
+        for idx, turn in enumerate(recent_turns):
             prior_content = turn.get("user_content") or []
             if idx == last_idx and not has_roi:
                 preserved = list(prior_content)
@@ -899,13 +1137,14 @@ class VLMBrain:
             messages.append({"role": "user", "content": preserved})
             messages.append({"role": "assistant", "content": str(turn.get("assistant", ""))})
 
-        prev_inst = str(vlm_turns[-1].get("instruction", ""))
+        prev_inst = str(recent_turns[-1].get("instruction", ""))
         updated_inst = instruction if (instruction and prev_inst and instruction != prev_inst) else None
         inc_prompt = self._build_incremental_step_prompt(
             step_idx,
             history,
             screen_info or {},
             updated_instruction=updated_inst,
+            live_voice_state=live_voice_state,
         )
         curr_content = [{"type": "text", "text": inc_prompt}]
         if img_b64:
@@ -934,6 +1173,7 @@ class VLMBrain:
         roi_b64: str | None = None,
         screen_info: dict[str, Any] | None = None,
         vlm_turns: list[dict[str, Any]] | None = None,
+        live_voice_state: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         base_url = self._remote_base_url()
         api_key = self._remote_api_key()
@@ -948,11 +1188,13 @@ class VLMBrain:
             screen_info=screen_info,
             vlm_turns=vlm_turns,
             instruction=instruction,
+            live_voice_state=live_voice_state,
         )
+        self.last_usage = None
         payload = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 220,
+            "max_tokens": 260,
             "messages": messages,
         }
         resp = self._get_http_client().post(
@@ -961,7 +1203,10 @@ class VLMBrain:
             json=payload,
         )
         resp.raise_for_status()
-        raw = resp.json()["choices"][0]["message"]["content"]
+        resp_json = resp.json()
+        if isinstance(resp_json.get("usage"), dict):
+            self.last_usage = resp_json["usage"]
+        raw = resp_json["choices"][0]["message"]["content"]
         return self._extract_actions(raw), curr_content, str(raw)
 
     async def prewarm_visual_kv(self, obs: dict[str, Any], partial_text: str) -> None:
@@ -1014,6 +1259,7 @@ class VLMBrain:
         screen_info: dict[str, Any] | None = None,
         vlm_turns: list[dict[str, Any]] | None = None,
         cancel_event: asyncio.Event | None = None,
+        live_voice_state: dict[str, Any] | None = None,
     ) -> AsyncIterator[tuple[dict[str, Any], str]]:
         base_url = self._remote_base_url()
         api_key = self._remote_api_key()
@@ -1028,12 +1274,15 @@ class VLMBrain:
             screen_info=screen_info,
             vlm_turns=vlm_turns,
             instruction=instruction,
+            live_voice_state=live_voice_state,
         )
+        self.last_usage = None
         payload = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 220,
+            "max_tokens": 260,
             "stream": True,
+            "stream_options": {"include_usage": True},
             "messages": messages,
         }
 
@@ -1046,18 +1295,18 @@ class VLMBrain:
             headers={"Authorization": f"Bearer {api_key}"},
             json=payload,
         ) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
             resp.raise_for_status()
             ctype = resp.headers.get("content-type", "").lower()
             if "text/event-stream" not in ctype:
                 body_bytes = await resp.aread()
                 data = json.loads(body_bytes.decode("utf-8"))
+                if isinstance(data.get("usage"), dict):
+                    self.last_usage = data["usage"]
                 raw = data["choices"][0]["message"]["content"]
                 if isinstance(vlm_turns, list):
-                    vlm_turns.append({
-                        "instruction": instruction,
-                        "user_content": curr_content,
-                        "assistant": str(raw),
-                    })
+                    vlm_turns.append(self._turn_record(instruction, curr_content, str(raw)))
                 for act in self._extract_actions(raw):
                     yield act, "vlm"
                 return
@@ -1095,6 +1344,8 @@ class VLMBrain:
                     chunk_json = json.loads(payload_str)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(chunk_json.get("usage"), dict):
+                    self.last_usage = chunk_json["usage"]
                 choices = chunk_json.get("choices") or []
                 if not choices:
                     continue
@@ -1107,19 +1358,11 @@ class VLMBrain:
                     yield act, "vlm_stream"
                 if extractor.yielded_count >= 4:
                     if isinstance(vlm_turns, list):
-                        vlm_turns.append({
-                            "instruction": instruction,
-                            "user_content": curr_content,
-                            "assistant": extractor.buffer,
-                        })
+                        vlm_turns.append(self._turn_record(instruction, curr_content, extractor.buffer))
                     return
 
         if isinstance(vlm_turns, list) and extractor.buffer.strip():
-            vlm_turns.append({
-                "instruction": instruction,
-                "user_content": curr_content,
-                "assistant": extractor.buffer,
-            })
+            vlm_turns.append(self._turn_record(instruction, curr_content, extractor.buffer))
 
         if not yielded_any:
             for act in self._extract_actions(extractor.buffer):

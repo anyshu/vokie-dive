@@ -21,6 +21,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     var onSubmitInstruction: ((String) -> Void)?
     var onToggleCursorless: ((Bool) -> Void)?
     var onToggleDryRun: ((Bool) -> Void)?
+    var onToggleContinuousExecution: ((Bool) -> Void)?
     var onSelectMicrophone: ((String) -> Void)?
     var onSelectOutputSpeaker: ((String) -> Void)?
 
@@ -42,11 +43,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     private var isAIRunningTask = false
     private var isCursorless = false
     private var isDryRun = false
+    private var isContinuousExecution = true
     private var statusItem: NSStatusItem?
     private var micSubmenu: NSMenu?
     private var speakerSubmenu: NSMenu?
     private var cursorlessMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
+    private var continuousMenuItem: NSMenuItem?
     private var muteMenuItem: NSMenuItem?
     private var stopMenuItem: NSMenuItem?
     private var lastEscTime: TimeInterval = 0
@@ -90,11 +93,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         }
     }
 
-    func updateModes(cursorless: Bool, dryRun: Bool) {
+    func updateModes(cursorless: Bool, dryRun: Bool, continuousExecution: Bool = true) {
         isCursorless = cursorless
         isDryRun = dryRun
+        isContinuousExecution = continuousExecution
         cursorlessMenuItem?.state = cursorless ? .on : .off
         dryRunMenuItem?.state = dryRun ? .on : .off
+        continuousMenuItem?.state = continuousExecution ? .on : .off
     }
 
     private func refreshStatusBarTitle() {
@@ -159,6 +164,16 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         dryRunItem.state = isDryRun ? .on : .off
         menu.addItem(dryRunItem)
         dryRunMenuItem = dryRunItem
+
+        let continuousItem = NSMenuItem(
+            title: "持续边说边做模式 (Continuous)",
+            action: #selector(handleMenuToggleContinuousExecution),
+            keyEquivalent: ""
+        )
+        continuousItem.target = self
+        continuousItem.state = isContinuousExecution ? .on : .off
+        menu.addItem(continuousItem)
+        continuousMenuItem = continuousItem
 
         menu.addItem(NSMenuItem.separator())
 
@@ -457,6 +472,10 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     @objc private func handleMenuToggleDryRun() {
         onToggleDryRun?(!isDryRun)
+    }
+
+    @objc private func handleMenuToggleContinuousExecution() {
+        onToggleContinuousExecution?(!isContinuousExecution)
     }
 
     @objc private func handleMenuQuit() {

@@ -1051,78 +1051,103 @@ final class ScreenObserver: @unchecked Sendable {
         }
         guard let startEl = rootWindow else { return [] }
 
-        var queue: [(el: AXUIElement, depth: Int)] = [(startEl, 0)]
-        var head = 0
+        var chromeQueue: [(el: AXUIElement, depth: Int)] = [(startEl, 0)]
+        var chromeHead = 0
+        var webQueue: [(el: AXUIElement, depth: Int)] = []
+        var webHead = 0
         var visited = 0
-        let maxVisited = 850
+        let maxVisited = 1200
         let maxDepth = 16
-        let deadline = CFAbsoluteTimeGetCurrent() + 0.26
+        let webMaxDepth = 28
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.34
         var rawAX: [(element: UIElement, ref: AXUIElement)] = []
 
-        while head < queue.count && visited < maxVisited {
+        while (webHead < webQueue.count || chromeHead < chromeQueue.count) && visited < maxVisited {
             if CFAbsoluteTimeGetCurrent() > deadline {
                 break
             }
-            let (current, depth) = queue[head]
-            head += 1
+            let inWebArea: Bool
+            let current: AXUIElement
+            let depth: Int
+            if webHead < webQueue.count {
+                inWebArea = true
+                (current, depth) = webQueue[webHead]
+                webHead += 1
+            } else {
+                inWebArea = false
+                (current, depth) = chromeQueue[chromeHead]
+                chromeHead += 1
+            }
             visited += 1
 
+            var nodeRoleRaw: String? = nil
             if let attrs = copyAXNodeAttributes(current),
-               let roleRaw = trimmedString(from: attrs[kAXRoleAttribute]),
-               let shortRole = axRoleShort(roleRaw),
-               let pos = cgPoint(from: attrs[kAXPositionAttribute]),
-               let size = cgSize(from: attrs[kAXSizeAttribute]),
-               size.width >= 10, size.height >= 10,
-               size.width <= captureRect.width * 0.96,
-               size.height <= captureRect.height * 0.88 {
+               let roleRaw = trimmedString(from: attrs[kAXRoleAttribute]) {
+                nodeRoleRaw = roleRaw
+                if let shortRole = axRoleShort(roleRaw),
+                   let pos = cgPoint(from: attrs[kAXPositionAttribute]),
+                   let size = cgSize(from: attrs[kAXSizeAttribute]),
+                   size.width >= 10, size.height >= 10,
+                   size.width <= captureRect.width * 0.96,
+                   size.height <= captureRect.height * 0.88 {
 
-                let midX = pos.x + size.width / 2.0
-                let midY = pos.y + size.height / 2.0
-                if captureRect.contains(CGPoint(x: midX, y: midY)) {
-                    let normX = max(0, min(1000, Int(((midX - captureRect.origin.x) / captureRect.width * 1000.0).rounded())))
-                    let normY = max(0, min(1000, Int(((midY - captureRect.origin.y) / captureRect.height * 1000.0).rounded())))
-                    let normW = max(1, min(1000, Int((size.width / captureRect.width * 1000.0).rounded())))
-                    let normH = max(1, min(1000, Int((size.height / captureRect.height * 1000.0).rounded())))
+                    let midX = pos.x + size.width / 2.0
+                    let midY = pos.y + size.height / 2.0
+                    if captureRect.contains(CGPoint(x: midX, y: midY)) {
+                        let normX = max(0, min(1000, Int(((midX - captureRect.origin.x) / captureRect.width * 1000.0).rounded())))
+                        let normY = max(0, min(1000, Int(((midY - captureRect.origin.y) / captureRect.height * 1000.0).rounded())))
+                        let normW = max(1, min(1000, Int((size.width / captureRect.width * 1000.0).rounded())))
+                        let normH = max(1, min(1000, Int((size.height / captureRect.height * 1000.0).rounded())))
 
-                    let subroleRaw = trimmedString(from: attrs[kAXSubroleAttribute])
-                    let sanitized = Self.sanitizeAXLabel(
-                        role: roleRaw,
-                        subrole: subroleRaw,
-                        title: attrs[kAXTitleAttribute] as? String,
-                        desc: attrs[kAXDescriptionAttribute] as? String,
-                        placeholder: attrs[kAXPlaceholderValueAttribute] as? String,
-                        value: attrs[kAXValueAttribute] as? String
-                    )
-                    let clipped = String(sanitized.label.replacingOccurrences(of: "\n", with: " ").prefix(40))
-
-                    let skipStaticText = (shortRole == "text") && (clipped.isEmpty || clipped.count > 32 || size.height > 48)
-                    // Skip giant unlabeled rows & verbose non-interactive static blocks
-                    if !(shortRole == "row" && clipped.isEmpty) && !skipStaticText {
-                        let el = UIElement(
-                            id: 0,
-                            source: "ax",
-                            role: shortRole,
-                            text: clipped,
-                            x: normX,
-                            y: normY,
-                            w: normW,
-                            h: normH
+                        let subroleRaw = trimmedString(from: attrs[kAXSubroleAttribute])
+                        let sanitized = Self.sanitizeAXLabel(
+                            role: roleRaw,
+                            subrole: subroleRaw,
+                            title: attrs[kAXTitleAttribute] as? String,
+                            desc: attrs[kAXDescriptionAttribute] as? String,
+                            placeholder: attrs[kAXPlaceholderValueAttribute] as? String,
+                            value: attrs[kAXValueAttribute] as? String
                         )
-                        rawAX.append((element: el, ref: current))
+                        let clipped = String(sanitized.label.replacingOccurrences(of: "\n", with: " ").prefix(40))
+
+                        let skipStaticText = (shortRole == "text") && (clipped.isEmpty || clipped.count > 32 || size.height > 48)
+                        // Skip giant unlabeled rows & verbose non-interactive static blocks
+                        if !(shortRole == "row" && clipped.isEmpty) && !skipStaticText {
+                            let el = UIElement(
+                                id: 0,
+                                source: "ax",
+                                role: shortRole,
+                                text: clipped,
+                                x: normX,
+                                y: normY,
+                                w: normW,
+                                h: normH
+                            )
+                            rawAX.append((element: el, ref: current))
+                        }
                     }
                 }
             }
 
-            if depth < maxDepth {
+            let isWebRoot = (nodeRoleRaw == "AXWebArea")
+            let isWebNode = inWebArea || isWebRoot
+            let depthLimit = isWebNode ? webMaxDepth : maxDepth
+            let childDepth = isWebRoot ? 0 : depth
+            if childDepth < depthLimit {
                 var childrenRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                    let children = childrenRef as? [AXUIElement] {
-                    let orderedChildren = (depth <= 4 && children.count > 1)
+                    let orderedChildren = (!isWebNode && childDepth <= 4 && children.count > 1)
                         ? prioritizeAXChildren(children, captureRect: captureRect)
                         : children
-                    for child in orderedChildren.prefix(55) {
-                        if queue.count >= maxVisited { break }
-                        queue.append((child, depth + 1))
+                    let childCap = (nodeRoleRaw == "AXTabGroup") ? 12 : 55
+                    for child in orderedChildren.prefix(childCap) {
+                        if (webQueue.count + chromeQueue.count) >= maxVisited { break }
+                        if isWebNode {
+                            webQueue.append((child, childDepth + 1))
+                        } else {
+                            chromeQueue.append((child, childDepth + 1))
+                        }
                     }
                 }
             }

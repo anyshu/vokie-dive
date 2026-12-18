@@ -295,8 +295,34 @@ _BROWSER_APP_NAMES = frozenset({
 })
 
 
+SITE_HOME_URLS: dict[str, tuple[str, str]] = {
+    "b站": ("https://www.bilibili.com", "哔哩哔哩"),
+    "哔哩哔哩": ("https://www.bilibili.com", "哔哩哔哩"),
+    "哔哩": ("https://www.bilibili.com", "哔哩哔哩"),
+    "bilibili": ("https://www.bilibili.com", "哔哩哔哩"),
+    "youtube": ("https://www.youtube.com", "YouTube"),
+    "油管": ("https://www.youtube.com", "YouTube"),
+    "知乎": ("https://www.zhihu.com", "知乎"),
+    "淘宝": ("https://www.taobao.com", "淘宝"),
+    "京东": ("https://www.jd.com", "京东"),
+    "小红书": ("https://www.xiaohongshu.com", "小红书"),
+    "抖音": ("https://www.douyin.com", "抖音"),
+    "github": ("https://github.com", "GitHub"),
+}
+
+
 def clean_search_query(raw: str) -> str:
     return raw.strip().strip(" ，,。？！?!《》\"'“”‘’「」").strip()
+
+
+def site_home_url(query: str) -> tuple[str, str] | None:
+    s = clean_search_query(query)
+    s = re.sub(r"^(?:上|去|进|到|打开|进入)+", "", s)
+    s = re.sub(r"(?:网站|网页|首页|官网)+$", "", s)
+    s = s.strip().lower()
+    if not s:
+        return None
+    return SITE_HOME_URLS.get(s)
 
 
 def parse_bilibili_intent(instruction: str) -> tuple[str, str, bool] | None:
@@ -428,6 +454,16 @@ def try_zero_observe_preflight(
     if m_web:
         clean_q = clean_search_query(m_web.group(1))
         if clean_q:
+            site_hit = site_home_url(clean_q)
+            if site_hit is not None:
+                site_url, site_name = site_hit
+                return (
+                    [
+                        {"action": "open_url", "url": site_url},
+                        {"action": "done", "summary": f"已打开{site_name}"},
+                    ],
+                    "zero_obs_launch",
+                )
             explicit_web = any(w in inst.lower() for w in _EXPLICIT_WEB_SEARCH_MARKERS)
             if not explicit_web and recent_memory:
                 last = recent_memory[-1]
@@ -649,6 +685,7 @@ _INTERACTIVE_AX_ROLES = frozenset({
     "button", "link", "tab", "menu", "checkbox", "radio",
     "select", "combo", "row", "cell", "input", "search",
 })
+_DESCRIPTIVE_CLICK_MARKERS = ("的", "一条", "一个", "这个", "那个", "里面", "上面", "下面", "新闻", "视频", "歌曲")
 
 
 def fast_ground_ui_action(
@@ -671,6 +708,7 @@ def fast_ground_ui_action(
     if tpl_key == "click_target":
         target = slots["target"].lower()
         count = int(slots.get("count", "1"))
+        has_descriptive_phrase = any(m in target for m in _DESCRIPTIVE_CLICK_MARKERS)
         scored: list[tuple[int, dict[str, Any]]] = []
         for el in ui_elements:
             if el.get("source") != "ax" or el.get("role") not in _INTERACTIVE_AX_ROLES:
@@ -682,7 +720,9 @@ def fast_ground_ui_action(
             score = 0
             if low == target:
                 score = 100
-            elif target in low or (len(low) >= 2 and low in target):
+            elif not has_descriptive_phrase and (
+                target in low or (len(low) >= 2 and low in target and len(low) >= len(target) * 0.6)
+            ):
                 score = 70
             if score == 0:
                 continue

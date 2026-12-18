@@ -261,7 +261,7 @@ def test_3_vlm_brain() -> None:
         assert captured_requests[0]["model"] == "holo4-27b", "Expected auto-discovered holo4-27b"
         user_parts = captured_requests[0]["messages"][1]["content"]
         assert any(p.get("type") == "image_url" for p in user_parts), "Expected base64 image_url in vLLM request"
-        assert "[12] (input/ax)" in user_parts[0]["text"], "Expected SoM ui_elements in prompt"
+        assert '[12] input "Ask anything..."' in user_parts[0]["text"], "Expected SoM ui_elements in prompt"
         assert "上海晴 22度" in user_parts[0]["text"], "Expected Scratchpad / Session Memory in prompt"
     finally:
         server.shutdown()
@@ -1032,12 +1032,13 @@ def test_7_skydive_parity_and_self_healing() -> None:
     port_a = srv_a.server_address[1]
     threading.Thread(target=srv_a.serve_forever, daemon=True).start()
 
-    old_env = {k: os.environ.get(k) for k in ("SKYDIVE_VLM_BACKEND", "SKYDIVE_VLM_URL", "SKYDIVE_VLM_MODEL", "SKYDIVE_FAST_GROUND")}
+    old_env = {k: os.environ.get(k) for k in ("SKYDIVE_VLM_BACKEND", "SKYDIVE_VLM_URL", "SKYDIVE_VLM_MODEL", "SKYDIVE_FAST_GROUND", "SKYDIVE_VLM_HISTORY_MODE")}
     try:
         os.environ["SKYDIVE_VLM_BACKEND"] = "vllm"
         os.environ["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{port_a}/v1"
         os.environ["SKYDIVE_VLM_MODEL"] = "holo4-27b"
         os.environ["SKYDIVE_FAST_GROUND"] = "0"
+        os.environ["SKYDIVE_VLM_HISTORY_MODE"] = "multiturn"
 
         brain = VLMBrain()
         vlm_turns: list[dict[str, Any]] = []
@@ -3938,17 +3939,25 @@ def test_15_round8_multistep_roi_ocr_steer_and_latency() -> None:
             "assistant": '{"action": "click", "x": 500, "y": 940, "count": 1}',
         }
     ]
-    msgs_roi, _ = brain._build_remote_messages(
-        2,
-        [{"step": 1, "action": {"action": "click", "x": 500, "y": 940}, "result": {"ok": True, "screen_changed": False}}],
-        "full prompt unused on step 2",
-        dummy_img,
-        screenshot_b64=roi_b64,
-        roi_b64=roi_b64,
-        screen_info=sparse_screen,
-        vlm_turns=vlm_turns,
-        instruction="打开网易播放刘德华（实时纠偏：点第二个）",
-    )
+    old_hist_mode = os.environ.get("SKYDIVE_VLM_HISTORY_MODE")
+    os.environ["SKYDIVE_VLM_HISTORY_MODE"] = "multiturn"
+    try:
+        msgs_roi, _ = brain._build_remote_messages(
+            2,
+            [{"step": 1, "action": {"action": "click", "x": 500, "y": 940}, "result": {"ok": True, "screen_changed": False}}],
+            "full prompt unused on step 2",
+            dummy_img,
+            screenshot_b64=roi_b64,
+            roi_b64=roi_b64,
+            screen_info=sparse_screen,
+            vlm_turns=vlm_turns,
+            instruction="打开网易播放刘德华（实时纠偏：点第二个）",
+        )
+    finally:
+        if old_hist_mode is None:
+            os.environ.pop("SKYDIVE_VLM_HISTORY_MODE", None)
+        else:
+            os.environ["SKYDIVE_VLM_HISTORY_MODE"] = old_hist_mode
     img_parts = [
         p
         for m in msgs_roi
@@ -3984,6 +3993,26 @@ def test_15_round8_multistep_roi_ocr_steer_and_latency() -> None:
         assert is_actionable_voice_command(bad_chatter, ["NeteaseMusic", "Google Chrome"], has_recent_context=True)[0] is False, (
             f"Expected bare 这/那 chatter rejected: {bad_chatter!r}"
         )
+
+    # 15D2: fast_ground_ui_action rejects descriptive substring hijacks & _is_same_ineffective_target catches 25px drift
+    from orchestrator import _is_same_ineffective_target
+    from turbo_engine import fast_ground_ui_action
+
+    yt_tab_screen = {
+        "frontmost_app": "Google Chrome",
+        "installed_apps": ["Google Chrome"],
+        "ui_elements": [
+            {"id": 37, "source": "ax", "role": "radio", "text": "YouTube", "x": 799, "y": 21, "w": 80, "h": 24},
+        ],
+    }
+    assert fast_ground_ui_action("点击三次一个YouTube上的一条新闻", 1, yt_tab_screen) is None
+    direct_yt = fast_ground_ui_action("点击YouTube", 1, yt_tab_screen)
+    assert direct_yt is not None and direct_yt[0]["action"] == "click_id" and direct_yt[0]["id"] == 37, direct_yt
+    assert _is_same_ineffective_target(
+        {"action": "click", "x": 299, "y": 700},
+        {"action": "click", "x": 299, "y": 725},
+        [],
+    ) is True
 
     # 15E: Orchestrator end-to-end for done(ignored=True) and done(speak=True)
     class Round8MockVLLMHandler(BaseHTTPRequestHandler):
@@ -4135,6 +4164,521 @@ def test_15_round8_multistep_roi_ocr_steer_and_latency() -> None:
     print("PASS: Test 15")
 
 
+def test_16_continuous_streaming_execution() -> None:
+    print("\n=== Test 16: Continuous Streaming Execution (Mid-Speech Execution, Safety Gate, Continuous Merge & Mode Toggle) ===")
+    from continuous_stream import (
+        classify_action_stream_safety,
+        compute_unexecuted_delta,
+        extract_closed_executable_prefix,
+        has_open_parameter_tail,
+        is_possible_interrupt_prefix,
+        merge_session_instruction,
+        split_spoken_clauses,
+    )
+    from orchestrator import classify_utterance_regime
+
+    # 16A: Pure unit checks for continuous_stream.py
+    assert split_spoken_clauses("打开 B 站并搜索凡人修仙传，然后往下滑") == [
+        "打开 B 站",
+        "搜索凡人修仙传",
+        "往下滑",
+    ]
+    assert split_spoken_clauses("再滑一点") == ["再滑一点"]
+    assert split_spoken_clauses("打开 Chrome 然后") == ["打开 Chrome", ""]
+
+    assert has_open_parameter_tail("搜索凡人") is True
+    assert has_open_parameter_tail("在 Antigravity 输入你") is True
+    assert has_open_parameter_tail("打开哔哩哔哩") is False
+    assert has_open_parameter_tail("暂停播放") is False
+    assert has_open_parameter_tail("搜索量子计算。") is False
+
+    p1, is_part1 = extract_closed_executable_prefix(
+        "打开哔哩哔哩，搜索凡",
+        ["Google Chrome"],
+        in_speech=True,
+        is_final=False,
+        stable_ms=0.0,
+        classify_regime_fn=classify_utterance_regime,
+    )
+    assert p1 == "打开哔哩哔哩" and is_part1 is True, (p1, is_part1)
+
+    p2, is_part2 = extract_closed_executable_prefix(
+        "打开 Chrome",
+        ["Google Chrome"],
+        in_speech=True,
+        is_final=False,
+        stable_ms=250.0,
+        classify_regime_fn=classify_utterance_regime,
+    )
+    assert p2 == "打开 Chrome" and is_part2 is False, (p2, is_part2)
+
+    p3, _ = extract_closed_executable_prefix(
+        "搜索凡人",
+        ["Google Chrome"],
+        in_speech=True,
+        is_final=False,
+        stable_ms=100.0,
+        classify_regime_fn=classify_utterance_regime,
+    )
+    assert p3 is None, f"Open search tail should wait for stability, got {p3!r}"
+
+    # Regression guards for Test 13A-2 and Test 5C when in_speech=False
+    assert extract_closed_executable_prefix(
+        "打开 Chrome 然后",
+        ["Google Chrome"],
+        in_speech=False,
+        is_final=False,
+        stable_ms=500.0,
+        classify_regime_fn=classify_utterance_regime,
+    ) == (None, False)
+    assert extract_closed_executable_prefix(
+        "打开 Antigravity 并输入",
+        ["Antigravity"],
+        in_speech=False,
+        is_final=False,
+        stable_ms=500.0,
+        classify_regime_fn=classify_utterance_regime,
+    ) == (None, False)
+
+    assert compute_unexecuted_delta("打开哔哩哔哩，搜索凡人修仙传，然后往下滑", "打开哔哩哔哩") == "搜索凡人修仙传，然后往下滑"
+    assert compute_unexecuted_delta("打开哔哩哔哩，搜索凡人修仙传，然后往下滑", "打开哔哩哔哩，搜索凡人修仙传") == "往下滑"
+    assert compute_unexecuted_delta("打开哔哩哔哩，再滑一点", "打开哔哩哔哩") == "再滑一点"
+
+    assert classify_action_stream_safety({"action": "open_app", "name": "Antigravity"}, [], "打开 Antigravity") == "immediate"
+    assert classify_action_stream_safety({"action": "scroll", "dy": -480}, [], "往下滑") == "immediate"
+    assert classify_action_stream_safety({"action": "type_text", "id": 12, "text": "你", "submit": True}, [], "输入你") == "stabilize"
+    assert classify_action_stream_safety(
+        {"action": "click_id", "id": 5},
+        [{"id": 5, "text": "确认删除"}],
+        "点击删除",
+        is_high_risk=True,
+    ) == "commit_gate"
+    assert classify_action_stream_safety({"action": "hotkey", "keys": ["cmd", "w"]}, [], "关闭标签") == "commit_gate"
+    assert is_possible_interrupt_prefix("停下") is True
+    assert is_possible_interrupt_prefix("不对改成第二个") is True
+    assert is_possible_interrupt_prefix("搜索凡人修仙传") is False
+    assert merge_session_instruction(["打开哔哩哔哩"], "搜索凡人修仙传", []) == "打开哔哩哔哩，搜索凡人修仙传"
+
+    # 16B, 16C, 16D: End-to-end tests with mock VLLM + mock Jev WS + mock Host WS
+    dummy_img = "/tmp/skydive_test16.jpg"
+    skill_path = Path("/tmp/skydive_test16_skills.json")
+    if skill_path.exists():
+        skill_path.unlink()
+    Image.new("RGB", (640, 360), color=(238, 242, 246)).save(dummy_img)
+
+    seen_prompts: list[str] = []
+
+    class ContinuousMockVLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"object": "list", "data": [{"id": "holo4-27b", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_sse(self, txt: str) -> None:
+            line = f"data: {json.dumps({'choices': [{'delta': {'content': txt}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            msgs = payload.get("messages", [])
+            last_user_txt = ""
+            if msgs and isinstance(msgs[-1].get("content"), list):
+                last_user_txt = "\n".join(
+                    p.get("text", "")
+                    for p in msgs[-1]["content"]
+                    if isinstance(p, dict) and p.get("type") == "text"
+                )
+            all_user_txt = "\n".join(
+                p.get("text", "")
+                for m in msgs
+                if m.get("role") == "user" and isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+            seen_prompts.append(last_user_txt)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            if "慢速连续合流测试" in last_user_txt and "点击下一步" not in last_user_txt:
+                self._send_sse('{"actions": [{"action": "hover", "id": 12}, ')
+                time.sleep(0.55)
+                self._send_sse('{"action": "done", "summary": "第一步完成"}]}')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            elif "点击下一步" in last_user_txt:
+                ans = json.dumps(
+                    {"actions": [{"action": "click_id", "id": 15, "count": 1}, {"action": "done", "summary": "已点击下一步"}]},
+                    ensure_ascii=False,
+                )
+            elif "输入你好世界" in last_user_txt or ("输入你好世界" in all_user_txt and "慢速连续合流测试" not in all_user_txt and "点击下一步" not in all_user_txt):
+                ans = json.dumps(
+                    {"actions": [{"action": "type_text", "id": 12, "text": "你好世界", "submit": True}, {"action": "done", "summary": "已输入你好世界"}]},
+                    ensure_ascii=False,
+                )
+            elif "输入你" in last_user_txt:
+                ans = json.dumps(
+                    {"actions": [{"action": "type_text", "id": 12, "text": "你", "submit": True}, {"action": "done", "summary": "已输入你"}]},
+                    ensure_ascii=False,
+                )
+            else:
+                ans = json.dumps({"actions": [{"action": "done", "summary": "continuous_ok"}]}, ensure_ascii=False)
+
+            self._send_sse(ans)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), ContinuousMockVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    jev_ws_ready = threading.Event()
+    jev_port_box: dict[str, int] = {}
+    jev_loop_box: dict[str, asyncio.AbstractEventLoop] = {}
+    jev_conn_box: dict[str, Any] = {"ws": None}
+    jev_stop_evt_holder: dict[str, asyncio.Event] = {}
+
+    def _run_mock_jev() -> None:
+        async def _serve() -> None:
+            stop_evt = asyncio.Event()
+            jev_stop_evt_holder["evt"] = stop_evt
+
+            async def _handler(ws: Any) -> None:
+                jev_conn_box["ws"] = ws
+                try:
+                    async for _ in ws:
+                        pass
+                except Exception:
+                    pass
+
+            async with websockets.serve(_handler, "127.0.0.1", 0) as srv:
+                jev_port_box["port"] = srv.sockets[0].getsockname()[1]
+                jev_loop_box["loop"] = asyncio.get_running_loop()
+                jev_ws_ready.set()
+                await stop_evt.wait()
+
+        asyncio.run(_serve())
+
+    jev_thread = threading.Thread(target=_run_mock_jev, daemon=True)
+    jev_thread.start()
+    assert jev_ws_ready.wait(timeout=5.0), "Mock Jev WS failed to start"
+
+    async def _send_jev_evt(payload: dict[str, Any]) -> None:
+        for _ in range(40):
+            if jev_conn_box["ws"] is not None:
+                break
+            await asyncio.sleep(0.05)
+        ws = jev_conn_box["ws"]
+        assert ws is not None, "Orchestrator never connected to mock Jev WS"
+        fut = asyncio.run_coroutine_threadsafe(ws.send(json.dumps(payload)), jev_loop_box["loop"])
+        await asyncio.wrap_future(fut)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_orch:
+        s_orch.bind(("127.0.0.1", 0))
+        orch_port = s_orch.getsockname()[1]
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_ORCHESTRATOR_PORT"] = str(orch_port)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["JEV_WS_URL"] = f"ws://127.0.0.1:{jev_port_box['port']}/stream"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "0"
+    env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
+    env["SKYDIVE_CONTINUOUS_EXECUTION"] = "1"
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                r = httpx.get(f"http://127.0.0.1:{orch_port}/status", timeout=2.0)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("orchestrator failed to start for Test 16")
+
+        async def _run_16() -> None:
+            host_ready = asyncio.Event()
+            executed_actions: list[dict[str, Any]] = []
+            host_ws_holder: dict[str, Any] = {"ws": None}
+
+            async def mock_host() -> None:
+                async with websockets.connect(f"ws://127.0.0.1:{orch_port}/host") as ws:
+                    host_ws_holder["ws"] = ws
+                    await ws.send(json.dumps({"type": "hello", "installed_apps": ["Google Chrome", "Antigravity"]}))
+                    host_ready.set()
+                    while True:
+                        msg = json.loads(await ws.recv())
+                        mtype = msg.get("type")
+                        if mtype == "observe_request":
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "observe_response",
+                                        "request_id": msg["request_id"],
+                                        "screenshot_path": dummy_img,
+                                        "raw_screenshot_path": dummy_img,
+                                        "screenshot_b64": "",
+                                        "stream_active": True,
+                                        "frontmost_app": "Antigravity",
+                                        "window_title": "Antigravity",
+                                        "installed_apps": ["Google Chrome", "Antigravity"],
+                                        "ui_elements": [
+                                            {"id": 12, "source": "ax", "role": "input", "text": "Ask anything", "x": 400, "y": 820, "w": 300, "h": 50},
+                                            {"id": 15, "source": "ax", "role": "button", "text": "下一步", "x": 540, "y": 420, "w": 80, "h": 36},
+                                        ],
+                                        "ocr_elements": [],
+                                    }
+                                )
+                            )
+                        elif mtype == "execute_action":
+                            executed_actions.append(msg.get("action") or {})
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "execute_result",
+                                        "request_id": msg["request_id"],
+                                        "result": {"ok": True, "settled": True},
+                                    }
+                                )
+                            )
+
+            host_task = asyncio.create_task(mock_host())
+            try:
+                await asyncio.wait_for(host_ready.wait(), timeout=5.0)
+                ws_conn = host_ws_holder["ws"]
+                assert ws_conn is not None
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{orch_port}", timeout=10.0) as client:
+                    st_init = (await client.get("/status")).json()
+                    assert st_init.get("continuous_execution") is True, st_init
+
+                    # 16B: Execute while speaking BEFORE turn_eval!
+                    await _send_jev_evt({"event": "vad", "speech_prob": 0.92, "in_speech": True, "speech_onset": True})
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "打开哔哩哔哩", "is_final": False}))
+                    for _ in range(25):
+                        if any(a.get("action") == "open_url" and "bilibili.com" in a.get("url", "") for a in executed_actions):
+                            break
+                        await asyncio.sleep(0.04)
+                    assert any(
+                        a.get("action") == "open_url" and "bilibili.com" in a.get("url", "")
+                        for a in executed_actions
+                    ), f"16B expected bilibili homepage open WHILE still speaking: {executed_actions}"
+
+                    # Still speaking: append search clause + trailing incomplete scroll clause
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "打开哔哩哔哩，搜索凡人修仙传，然后往下", "is_final": False}))
+                    for _ in range(25):
+                        if any(a.get("action") == "open_url" and "search.bilibili.com" in a.get("url", "") for a in executed_actions):
+                            break
+                        await asyncio.sleep(0.04)
+                    assert any(
+                        a.get("action") == "open_url" and "search.bilibili.com" in a.get("url", "")
+                        for a in executed_actions
+                    ), f"16B expected bilibili search WHILE still speaking: {executed_actions}"
+
+                    # Finish the scroll clause and complete the turn
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "打开哔哩哔哩，搜索凡人修仙传，然后往下滑", "is_final": True}))
+                    await _send_jev_evt({"event": "vad", "speech_prob": 0.08, "in_speech": False})
+                    await _send_jev_evt({"event": "turn_eval", "turn_complete": True, "forced": False})
+                    st_16b: dict[str, Any] = {}
+                    for _ in range(40):
+                        st_16b = (await client.get("/status")).json()
+                        if len(st_16b.get("completed_history", [])) >= 1 and st_16b.get("running_task") is None:
+                            break
+                        await asyncio.sleep(0.05)
+
+                    assert len(st_16b.get("completed_history", [])) == 1, st_16b
+                    t_16b = st_16b["completed_history"][0]
+                    assert t_16b["status"] == "completed", t_16b
+                    assert t_16b.get("is_continuous_session") is True, t_16b
+                    assert "continuous_stream" in t_16b["accel_tags"], t_16b
+                    assert len(st_16b.get("queued_tasks", [])) == 0, st_16b
+                    bili_home_count = sum(1 for a in executed_actions if a.get("url") == "https://www.bilibili.com")
+                    bili_search_count = sum(1 for a in executed_actions if "search.bilibili.com" in str(a.get("url", "")))
+                    scroll_count = sum(1 for a in executed_actions if a.get("action") == "scroll")
+                    assert bili_home_count == 1 and bili_search_count == 1 and scroll_count == 1, executed_actions
+                    print(f"16B Mid-speech multi-clause execution verified: actions={executed_actions}")
+
+                    # 16C: Safety-graded stabilization & replan for half-spoken type_text(submit=True)
+                    exec_start_16c = len(executed_actions)
+                    await _send_jev_evt({"event": "vad", "speech_prob": 0.90, "in_speech": True, "speech_onset": True})
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "在 Antigravity 输入你", "is_final": False}))
+                    await asyncio.sleep(0.50)
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "在 Antigravity 输入你好世界", "is_final": False}))
+                    await asyncio.sleep(0.15)
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "在 Antigravity 输入你好世界", "is_final": True}))
+                    await _send_jev_evt({"event": "vad", "speech_prob": 0.05, "in_speech": False})
+                    await _send_jev_evt({"event": "turn_eval", "turn_complete": True, "forced": False})
+                    st_16c: dict[str, Any] = {}
+                    for _ in range(50):
+                        st_16c = (await client.get("/status")).json()
+                        if len(st_16c.get("completed_history", [])) >= 2 and st_16c.get("running_task") is None:
+                            break
+                        await asyncio.sleep(0.05)
+                    execs_16c = executed_actions[exec_start_16c:]
+                    typed_16c = [a.get("text") for a in execs_16c if a.get("action") == "type_text"]
+                    assert "你" not in typed_16c, f"Half-spoken '你' should NOT be submitted: {typed_16c}"
+                    assert typed_16c == ["你好世界"], f"Expected single replanned submit ['你好世界'], got {typed_16c}"
+                    t_16c = st_16c["completed_history"][1]
+                    assert t_16c["status"] == "completed", t_16c
+                    print(f"16C Safety-graded deferral & replan verified: typed={typed_16c}, tags={t_16c['accel_tags']}")
+
+                    # 16D: Mid-flight non-steer follow-up merges into running session + /mode toggle back to discrete
+                    exec_start_16d = len(executed_actions)
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "点击慢速连续合流测试", "is_final": True}))
+                    await _send_jev_evt({"event": "turn_eval", "turn_complete": True, "forced": False})
+                    for _ in range(30):
+                        st_mid = (await client.get("/status")).json()
+                        if st_mid.get("running_task") is not None:
+                            break
+                        await asyncio.sleep(0.03)
+                    await _send_jev_evt({"event": "vad", "speech_prob": 0.90, "in_speech": True, "speech_onset": True})
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "点击下一步", "is_final": True}))
+                    await _send_jev_evt({"event": "vad", "speech_prob": 0.05, "in_speech": False})
+                    await _send_jev_evt({"event": "turn_eval", "turn_complete": True, "forced": False})
+                    st_16d: dict[str, Any] = {}
+                    for _ in range(50):
+                        st_16d = (await client.get("/status")).json()
+                        if len(st_16d.get("completed_history", [])) >= 3 and st_16d.get("running_task") is None:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert len(st_16d.get("completed_history", [])) == 3, st_16d
+                    t_16d = st_16d["completed_history"][2]
+                    execs_16d = executed_actions[exec_start_16d:]
+                    assert t_16d["status"] == "completed", t_16d
+                    assert "continuous_append" in t_16d["accel_tags"], t_16d
+                    assert any(a.get("action") == "click_id" and a.get("id") == 15 for a in execs_16d), execs_16d
+
+                    # Mode toggle to discrete (continuous_execution=false)
+                    r_mode = await client.post("/mode", json={"continuous_execution": False})
+                    assert r_mode.status_code == 200 and r_mode.json()["continuous_execution"] is False
+                    await _send_jev_evt({"event": "vad", "speech_prob": 0.90, "in_speech": True, "speech_onset": True})
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "打开 Chrome", "is_final": False}))
+                    await asyncio.sleep(0.35)
+                    st_disc = (await client.get("/status")).json()
+                    assert st_disc.get("continuous_execution") is False
+                    assert st_disc.get("running_task") is None, f"Discrete mode should NOT start mid-speech: {st_disc}"
+                    assert (await client.get("/metrics")).json().get("continuous_execution") is False
+                    print("16D Continuous merge & /mode toggle verified!")
+
+                    # 16E: Regression checks (MCP skydive_set_mode, 13A-2 hold, 5C prewarm, 12F dedup) with continuous_execution=True
+                    await _send_jev_evt({"event": "vad", "speech_prob": 0.05, "in_speech": False})
+                    import mcp_server
+
+                    old_mcp_url = os.environ.get("SKYDIVE_ORCHESTRATOR_HTTP")
+                    os.environ["SKYDIVE_ORCHESTRATOR_HTTP"] = f"http://127.0.0.1:{orch_port}"
+                    try:
+                        with httpx.Client(timeout=5.0) as sync_mcp_client:
+                            mcp_resp = mcp_server.handle_request(
+                                sync_mcp_client,
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": 99,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "skydive_set_mode",
+                                        "arguments": {"continuous_execution": True},
+                                    },
+                                },
+                            )
+                            assert mcp_resp is not None and mcp_resp["result"]["isError"] is False, mcp_resp
+                            mcp_payload = json.loads(mcp_resp["result"]["content"][0]["text"])
+                            assert mcp_payload.get("continuous_execution") is True, mcp_payload
+                    finally:
+                        if old_mcp_url is None:
+                            os.environ.pop("SKYDIVE_ORCHESTRATOR_HTTP", None)
+                        else:
+                            os.environ["SKYDIVE_ORCHESTRATOR_HTTP"] = old_mcp_url
+
+                    # 13A-2 incomplete hold (in_speech=False)
+                    hist_before_13a = len((await client.get("/status")).json().get("completed_history", []))
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "打开 Chrome 然后", "is_final": False}))
+                    await asyncio.sleep(0.05)
+                    await _send_jev_evt({"event": "turn_eval", "turn_complete": True, "forced": False})
+                    await asyncio.sleep(0.25)
+                    st_hold = (await client.get("/status")).json()
+                    assert st_hold.get("running_task") is None and len(st_hold.get("completed_history", [])) == hist_before_13a, st_hold
+                    for _ in range(30):
+                        st_hold_done = (await client.get("/status")).json()
+                        if len(st_hold_done.get("completed_history", [])) > hist_before_13a:
+                            break
+                        await asyncio.sleep(0.05)
+                    t_hold = st_hold_done["completed_history"][hist_before_13a]
+                    assert t_hold["source"] == "voice:jev_turn_held", t_hold
+
+                    # 5C speculative prewarm (in_speech=False, is_final=False)
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "打开 Antigravity 并输入", "is_final": False}))
+                    prefetched_16e = None
+                    for _ in range(20):
+                        st_pw = (await client.get("/status")).json()
+                        if st_pw.get("prefetched_app"):
+                            prefetched_16e = st_pw["prefetched_app"]
+                            break
+                        await asyncio.sleep(0.04)
+                    st_pw_after = (await client.get("/status")).json()
+                    assert prefetched_16e == "Antigravity" and st_pw_after.get("running_task") is None, st_pw_after
+
+                    # 12F deduplication: clear pending ASR first, then send "刷新页面" twice within < 2.8s
+                    await ws_conn.send(json.dumps({"type": "emergency_stop", "clear_queue": True, "reason": "test_16e_reset"}))
+                    await asyncio.sleep(0.85)
+                    refresh_before = sum(1 for a in executed_actions if a.get("action") == "hotkey" and a.get("keys") == ["cmd", "r"])
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "刷新页面", "is_final": True}))
+                    for _ in range(30):
+                        if sum(1 for a in executed_actions if a.get("action") == "hotkey" and a.get("keys") == ["cmd", "r"]) >= refresh_before + 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "刷新页面", "is_final": True}))
+                    await asyncio.sleep(0.65)
+                    refresh_after = sum(1 for a in executed_actions if a.get("action") == "hotkey" and a.get("keys") == ["cmd", "r"])
+                    assert refresh_after == refresh_before + 1, f"Expected deduplicated single refresh, got {refresh_after - refresh_before}"
+                    print("16E Regression checks (MCP set_mode, 13A-2 hold, 5C prewarm, 12F dedup) verified!")
+            finally:
+                host_task.cancel()
+                try:
+                    await host_task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(_run_16())
+    finally:
+        if "evt" in jev_stop_evt_holder and "loop" in jev_loop_box:
+            jev_loop_box["loop"].call_soon_threadsafe(jev_stop_evt_holder["evt"].set)
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        for p in (dummy_img, str(skill_path)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    print("PASS: Test 16")
+
+
 if __name__ == "__main__":
     test_1_swift_self_test()
     test_2_jev_worker()
@@ -4151,4 +4695,5 @@ if __name__ == "__main__":
     test_13_round6_bestway_parity()
     test_14_round7_perception_separation_and_guards()
     test_15_round8_multistep_roi_ocr_steer_and_latency()
-    print("\nALL 15 TESTS PASSED!")
+    test_16_continuous_streaming_execution()
+    print("\nALL 16 TESTS PASSED!")

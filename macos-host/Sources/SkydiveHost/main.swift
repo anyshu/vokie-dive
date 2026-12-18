@@ -92,6 +92,9 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         OverlayHUD.shared.onToggleDryRun = { [weak self] enabled in
             self?.sendJSON(["type": "set_mode", "dry_run": enabled])
         }
+        OverlayHUD.shared.onToggleContinuousExecution = { [weak self] enabled in
+            self?.sendJSON(["type": "set_mode", "continuous_execution": enabled])
+        }
         OverlayHUD.shared.onSelectMicrophone = { [weak self] uid in
             self?.speechEngine.selectInputDevice(uid: uid)
         }
@@ -286,6 +289,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             let pendingConfirm = json["pending_confirmation"] as? String
             let cursorless = json["cursorless"] as? Bool ?? false
             let dryRun = json["dry_run"] as? Bool ?? false
+            let continuousExecution = json["continuous_execution"] as? Bool ?? true
             let micOK = speechEngine.hasMicrophonePermission()
             let screenOK = ScreenObserver.shared.hasScreenCapturePermission()
             let axOK = ActionExecutor.shared.hasAccessibilityPermission()
@@ -294,7 +298,11 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 OverlayHUD.shared.updatePermissions(mic: micOK, screen: screenOK, ax: axOK)
                 OverlayHUD.shared.updateVAD(speechProb: speechProb, inSpeech: inSpeech)
                 OverlayHUD.shared.updateVoiceprint(enrolled: vpEnrolled, armed: vpArmed)
-                OverlayHUD.shared.updateModes(cursorless: cursorless, dryRun: dryRun)
+                OverlayHUD.shared.updateModes(
+                    cursorless: cursorless,
+                    dryRun: dryRun,
+                    continuousExecution: continuousExecution
+                )
                 OverlayHUD.shared.updateTasks(
                     running: running,
                     stepText: stepText,

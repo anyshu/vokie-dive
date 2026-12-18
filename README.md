@@ -112,6 +112,11 @@
 - **陈旧观察自动重观察 & 写操作未明防重发护栏**：执行返回 `stale_observation` 时立即截断微批次剩余动作并触发 `stale_reobserve` 下一轮重采样（不误删 `SkillCache`）；发送/提交/支付类动作执行超时或失联时触发粘性 `uncertain_write_guard`，截断批次、禁用自动重放并向模型注入 `CRITICAL` 核验提示。
 - **执行中口头放弃与纠偏词表扩展**：执行途中说「算了 / 不要了 / 不用了 / never mind / scratch that」直接触发 `voice_abandon` 刹停任务而不浪费 VLM 推理；同步扩充「等一下 / 说错了 / 其实 / 重来 / 不是这个」实时纠偏识别。
 
+## 持续边说边做模式（Continuous Streaming Execution）
+- **边说边执行，无需等说完才起步（`python/continuous_stream.py`）**：默认开启（`SKYDIVE_CONTINUOUS_EXECUTION=1`），说话过程中每当出现可执行的闭合子句或稳定短指令（如「打开哔哩哔哩，搜索凡…」），立即启动持续执行会话并在不打断收音的情况下执行前置动作；后续继续说出的新子句或下一句话会自动通过增量游标（`compute_unexecuted_delta`）合并进同一会话，复用 `vlm_turns` KV Cache 连续推进，直到说话定稿且全部目标完成。
+- **动作安全分级与防半截误提交**：`classify_action_stream_safety` 将动作实时分为 `immediate`（打开应用/网页、滚动、悬停、分屏、音量等可逆动作立即执行）、`stabilize`（`type_text` / 搜索请求 / 回车等开放参数动作等待短暂停稳，期间若 ASR 继续增长则自动 `stream_replan` 重规划，绝不提交半截词）与 `commit_gate`（发送、提交、删除、付款、`Cmd+W/Q` 等高危/提交动作等待说话结束与安全确认）。
+- **随时切换回离散模式**：支持通过状态栏菜单「**持续边说边做模式 (Continuous)**」、`POST /mode {"continuous_execution": false}`、MCP `skydive_set_mode` 或环境变量 `SKYDIVE_CONTINUOUS_EXECUTION=0` 切换回传统的逐句离散排队模式。
+
 ## 基准评测（`python/bench_vlm.py`）
 
 ```bash

@@ -66,7 +66,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "skydive_set_mode",
-        "description": "Configure Skydive execution modes: cursorless (direct AX actions) and dry_run (cyan preview without input) (POST /mode).",
+        "description": "Configure Skydive execution modes: cursorless (direct AX actions), dry_run (cyan preview without input), and continuous_execution (live mid-speech streaming execution) (POST /mode).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -77,6 +77,10 @@ TOOLS: list[dict[str, Any]] = [
                 "dry_run": {
                     "type": "boolean",
                     "description": "Enable or disable safe dry-run preview mode.",
+                },
+                "continuous_execution": {
+                    "type": "boolean",
+                    "description": "Enable or disable continuous live-speech execution mode.",
                 },
             },
             "additionalProperties": False,
@@ -159,6 +163,8 @@ def _call_tool(client: httpx.Client, name: str, arguments: dict[str, Any]) -> di
             body["cursorless"] = bool(arguments["cursorless"])
         if "dry_run" in arguments and arguments["dry_run"] is not None:
             body["dry_run"] = bool(arguments["dry_run"])
+        if "continuous_execution" in arguments and arguments["continuous_execution"] is not None:
+            body["continuous_execution"] = bool(arguments["continuous_execution"])
         r = client.post(f"{base}/mode", json=body)
         r.raise_for_status()
         return r.json()
