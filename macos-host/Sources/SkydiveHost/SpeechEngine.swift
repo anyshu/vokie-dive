@@ -21,7 +21,7 @@ final class SpeechEngine: @unchecked Sendable {
     var onStatusChange: ((String) -> Void)?
     var onDevicesChanged: (([AudioInputDeviceInfo], String) -> Void)?
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private var analyzer: SpeechAnalyzer?
     private var transcriber: SpeechTranscriber?
     private var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
@@ -205,6 +205,10 @@ final class SpeechEngine: @unchecked Sendable {
         onDevicesChanged?(devices, resolvedUID)
         if running {
             reconfigureAudioInput()
+        } else if hasMicrophonePermission() {
+            Task {
+                try? await self.start()
+            }
         }
     }
 
@@ -272,8 +276,70 @@ final class SpeechEngine: @unchecked Sendable {
         }
     }
 
-    @discardableResult
-    private func bindSelectedInputDevice(on inputNode: AVAudioInputNode) -> String {
+    private static func setInputDevice(_ deviceID: AudioDeviceID, on inputNode: AVAudioInputNode) -> OSStatus {
+        guard deviceID != AudioDeviceID(kAudioObjectUnknown), deviceID != 0 else {
+            return noErr
+        }
+        var dev = deviceID
+        return inputNode.withAudioUnit { au in
+            guard let au = au else { return kAudioUnitErr_InvalidElement }
+            return AudioUnitSetProperty(
+                au,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &dev,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+        }
+    }
+
+    private func cleanupCurrentAudioEngine() {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+
+    private func buildAndTapInput(on targetEngine: AVAudioEngine) throws -> AVAudioFormat {
+        let inputNode = targetEngine.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+            throw NSError(domain: "SpeechEngine", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid audio input format"])
+        }
+        guard let monoFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let pcmConv = AVAudioConverter(from: monoFmt, to: targetPCMFormat) else {
+            throw NSError(domain: "SpeechEngine", code: 4, userInfo: [NSLocalizedDescriptionKey: "Cannot create PCM converter"])
+        }
+        updateAudioConverters(monoFormat: monoFmt, pcmConverter: pcmConv)
+
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, when in
+            self?.processAudioBuffer(buffer, at: when)
+        }
+        return hwFormat
+    }
+
+    private func finalizeMountedEngine(_ newEng: AVAudioEngine) {
+        self.engine = newEng
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: newEng,
+            queue: nil
+        ) { [weak self] _ in
+            self?.scheduleAudioReconfigure()
+        }
+    }
+
+    private func mountAndStartAudioHardware(reason: String) throws -> String {
+        cleanupCurrentAudioEngine()
+
         let selUID = currentSelectedDeviceUID
         let devices = Self.listInputDevices()
         let defaultID = Self.defaultInputDeviceID()
@@ -283,41 +349,112 @@ final class SpeechEngine: @unchecked Sendable {
         } else {
             matched = devices.first(where: { $0.id == defaultID }) ?? devices.first
         }
-        let targetID: AudioDeviceID = matched?.id ?? defaultID
-        let deviceName = matched?.name ?? "系统默认"
+        let resolvedID: AudioDeviceID = matched?.id ?? defaultID
+        let resolvedName = matched?.name ?? "系统默认"
 
-        configureVoiceProcessingIfSupported(on: inputNode)
+        if selUID.isEmpty {
+            // Mode A: System default — try VPIO without overriding CurrentDevice
+            let vpioEng = AVAudioEngine()
+            configureVoiceProcessingIfSupported(on: vpioEng.inputNode)
+            if isAECEnabled {
+                do {
+                    _ = try buildAndTapInput(on: vpioEng)
+                    vpioEng.prepare()
+                    try vpioEng.start()
+                    finalizeMountedEngine(vpioEng)
+                    return resolvedName
+                } catch {
+                    fputs("[SpeechEngine] VPIO start failed (\(reason)): \(error.localizedDescription); falling back to pure AUHAL input\n", stderr)
+                    vpioEng.inputNode.removeTap(onBus: 0)
+                    vpioEng.stop()
+                    isAECEnabled = false
+                }
+            }
 
-        guard targetID != AudioDeviceID(kAudioObjectUnknown), targetID != 0 else {
-            return deviceName
+            // Fallback (or SKYDIVE_AEC=0): pure AUHAL input without VPIO / *outputNode
+            let auhalEng = AVAudioEngine()
+            isAECEnabled = false
+            let fallbackStatus = Self.setInputDevice(defaultID, on: auhalEng.inputNode)
+            if fallbackStatus != noErr {
+                fputs("[SpeechEngine] Pure AUHAL default bind (\(resolvedName)) status=\(fallbackStatus)\n", stderr)
+            }
+            _ = try buildAndTapInput(on: auhalEng)
+            auhalEng.prepare()
+            try auhalEng.start()
+            finalizeMountedEngine(auhalEng)
+            return resolvedName
         }
 
-        let setCurrentDevice: () -> OSStatus = {
-            var dev = targetID
-            return inputNode.withAudioUnit { au in
-                guard let au = au else { return kAudioUnitErr_InvalidElement }
-                return AudioUnitSetProperty(
-                    au,
-                    kAudioOutputUnitProperty_CurrentDevice,
-                    kAudioUnitScope_Global,
-                    0,
-                    &dev,
-                    UInt32(MemoryLayout<AudioDeviceID>.size)
-                )
+        // Mode B: Explicit mic selected — pure AUHAL input without VPIO to prevent -10875 *outputNode conflict
+        let auhalEng = AVAudioEngine()
+        isAECEnabled = false
+        let bindStatus = Self.setInputDevice(resolvedID, on: auhalEng.inputNode)
+        if bindStatus != noErr {
+            fputs("[SpeechEngine] AudioUnitSetProperty(CurrentDevice=\(resolvedName)) status=\(bindStatus)\n", stderr)
+        }
+        _ = try buildAndTapInput(on: auhalEng)
+        auhalEng.prepare()
+        try auhalEng.start()
+        finalizeMountedEngine(auhalEng)
+        return resolvedName
+    }
+
+    static func verifyAudioEngineBoot() -> Bool {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            return true
+        }
+        let selUID = UserDefaults.standard.string(forKey: selectedMicDefaultsKey) ?? ""
+        let devices = listInputDevices()
+        let defaultID = defaultInputDeviceID()
+        let matched: AudioInputDeviceInfo?
+        if !selUID.isEmpty, let found = devices.first(where: { $0.uid == selUID }) {
+            matched = found
+        } else {
+            matched = devices.first(where: { $0.id == defaultID }) ?? devices.first
+        }
+        let targetID = matched?.id ?? defaultID
+
+        if selUID.isEmpty && ProcessInfo.processInfo.environment["SKYDIVE_AEC"] != "0" {
+            let vpioEng = AVAudioEngine()
+            do {
+                try vpioEng.inputNode.setVoiceProcessingEnabled(true)
+                let fmt = vpioEng.inputNode.outputFormat(forBus: 0)
+                if fmt.sampleRate > 0 && fmt.channelCount > 0 {
+                    vpioEng.inputNode.installTap(onBus: 0, bufferSize: 1024, format: fmt) { _, _ in }
+                    vpioEng.prepare()
+                    try vpioEng.start()
+                    vpioEng.inputNode.removeTap(onBus: 0)
+                    vpioEng.stop()
+                    return true
+                }
+            } catch {
+                vpioEng.inputNode.removeTap(onBus: 0)
+                vpioEng.stop()
             }
         }
 
-        var status = setCurrentDevice()
-        if status != noErr && isAECEnabled {
-            fputs("[SpeechEngine] CurrentDevice bind (\(deviceName)) failed with VPIO (\(status)); retrying without VPIO\n", stderr)
-            try? inputNode.setVoiceProcessingEnabled(false)
-            isAECEnabled = false
-            status = setCurrentDevice()
+        let auhalEng = AVAudioEngine()
+        let bindStatus = setInputDevice(targetID, on: auhalEng.inputNode)
+        if bindStatus != noErr {
+            fputs("[SpeechEngine] verifyAudioEngineBoot AUHAL bind status=\(bindStatus)\n", stderr)
         }
-        if status != noErr {
-            fputs("[SpeechEngine] AudioUnitSetProperty(CurrentDevice=\(deviceName)) status=\(status)\n", stderr)
+        let fmt = auhalEng.inputNode.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0 && fmt.channelCount > 0 else {
+            return false
         }
-        return deviceName
+        auhalEng.inputNode.installTap(onBus: 0, bufferSize: 1024, format: fmt) { _, _ in }
+        auhalEng.prepare()
+        do {
+            try auhalEng.start()
+            auhalEng.inputNode.removeTap(onBus: 0)
+            auhalEng.stop()
+            return true
+        } catch {
+            auhalEng.inputNode.removeTap(onBus: 0)
+            auhalEng.stop()
+            fputs("[SpeechEngine] verifyAudioEngineBoot failed: \(error)\n", stderr)
+            return false
+        }
     }
 
     func hasMicrophonePermission() -> Bool {
@@ -416,6 +553,7 @@ final class SpeechEngine: @unchecked Sendable {
         let converter = try await AnalyzerInputConverter.converter(compatibleWith: [transcriber])
         self.speechConverter = converter
 
+        inputContinuation?.finish()
         let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
         self.inputContinuation = continuation
 
@@ -441,41 +579,8 @@ final class SpeechEngine: @unchecked Sendable {
             }
         }
 
-        let inputNode = engine.inputNode
-        let activeDeviceName = bindSelectedInputDevice(on: inputNode)
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
-            throw NSError(domain: "SpeechEngine", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid audio input format"])
-        }
-        guard let monoFmt = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: hwFormat.sampleRate,
-            channels: 1,
-            interleaved: false
-        ), let pcmConv = AVAudioConverter(from: monoFmt, to: targetPCMFormat) else {
-            throw NSError(domain: "SpeechEngine", code: 4, userInfo: [NSLocalizedDescriptionKey: "Cannot create PCM converter"])
-        }
-        updateAudioConverters(monoFormat: monoFmt, pcmConverter: pcmConv)
-
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, when in
-            self?.processAudioBuffer(buffer, at: when)
-        }
-
-        if let prevObs = configObserver {
-            NotificationCenter.default.removeObserver(prevObs)
-        }
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            self?.scheduleAudioReconfigure()
-        }
-
+        let activeDeviceName = try mountAndStartAudioHardware(reason: "start")
         installAudioHardwareListeners()
-        engine.prepare()
-        try engine.start()
         isRunning = true
         onStatusChange?("本地语音已就绪 (\(activeDeviceName))")
         onDevicesChanged?(Self.listInputDevices(), currentSelectedDeviceUID)
@@ -505,34 +610,8 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.unlock()
         guard running else { return }
 
-        engine.stop()
-        let inputNode = engine.inputNode
-        inputNode.removeTap(onBus: 0)
-        let activeDeviceName = bindSelectedInputDevice(on: inputNode)
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0,
-              let monoFmt = AVAudioFormat(
-                  commonFormat: .pcmFormatFloat32,
-                  sampleRate: hwFormat.sampleRate,
-                  channels: 1,
-                  interleaved: false
-              ),
-              let newConv = AVAudioConverter(from: monoFmt, to: targetPCMFormat) else {
-            onStatusChange?("音频设备切换失败，请检查麦克风")
-            return
-        }
-        stateLock.lock()
-        self.monoFloatFormat = monoFmt
-        self.pcmConverter = newConv
-        self.didLogSpeechConvertError = false
-        stateLock.unlock()
-
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, when in
-            self?.processAudioBuffer(buffer, at: when)
-        }
-        engine.prepare()
         do {
-            try engine.start()
+            let activeDeviceName = try mountAndStartAudioHardware(reason: "reconfigure")
             onStatusChange?("音频设备已切换至 \(activeDeviceName)，语音流已自动恢复")
         } catch {
             fputs("[SpeechEngine] Reconfigure restart failed: \(error)\n", stderr)
@@ -548,12 +627,7 @@ final class SpeechEngine: @unchecked Sendable {
         configRestartWorkItem = nil
         stateLock.unlock()
         uninstallAudioHardwareListeners()
-        if let obs = configObserver {
-            NotificationCenter.default.removeObserver(obs)
-            configObserver = nil
-        }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        cleanupCurrentAudioEngine()
         inputContinuation?.finish()
     }
 

@@ -363,6 +363,7 @@ func runSelfTest() -> Never {
         let multiChOK = SpeechEngine.verifyMultiChannelDownmix()
         let inputDevices = SpeechEngine.listInputDevices()
         let audioDeviceEnumOK = !inputDevices.isEmpty
+        let audioBootOK = SpeechEngine.verifyAudioEngineBoot()
         let bounds = CGDisplayBounds(CGMainDisplayID())
         let somTest = ScreenObserver.shared.testSyntheticSoM()
 
@@ -440,6 +441,7 @@ func runSelfTest() -> Never {
             "viewportQuotaPassed": viewportQuotaPassed,
             "multiChannelDownmixPassed": multiChOK,
             "audioDeviceEnumerationPassed": audioDeviceEnumOK,
+            "audioEngineBootPassed": audioBootOK,
             "audioInputDevicesCount": inputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
             "syntheticElements": somTest.elements.map {
@@ -451,7 +453,7 @@ func runSelfTest() -> Never {
            let jsonStr = String(data: data, encoding: .utf8) {
             print(jsonStr)
         }
-        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed && multiChOK && audioDeviceEnumOK) ? 0 : 1
+        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed && multiChOK && audioDeviceEnumOK && audioBootOK) ? 0 : 1
         sem.signal()
     }
 
