@@ -64,6 +64,7 @@ final class SpeechEngine: @unchecked Sendable {
     private var pcmAccumulator = Data()
     private var isMuted = false
     private var isRunning = false
+    private var manuallyStopped = false
     private(set) var isAECEnabled = false
     private var selectedDeviceUID: String = UserDefaults.standard.string(forKey: SpeechEngine.selectedMicDefaultsKey) ?? ""
     private var configObserver: NSObjectProtocol?
@@ -79,6 +80,12 @@ final class SpeechEngine: @unchecked Sendable {
 
     deinit {
         uninstallAudioHardwareListeners()
+    }
+
+    var isManuallyStopped: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return manuallyStopped
     }
 
     var currentSelectedDeviceUID: String {
@@ -294,6 +301,7 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.lock()
         selectedDeviceUID = resolvedUID
         let running = isRunning
+        let stoppedManually = manuallyStopped
         reconfigureTask?.cancel()
         if running {
             let task = Task<Void, Never> { [weak self] in
@@ -307,7 +315,7 @@ final class SpeechEngine: @unchecked Sendable {
 
         UserDefaults.standard.set(resolvedUID, forKey: Self.selectedMicDefaultsKey)
         onDevicesChanged?(devices, resolvedUID)
-        if !running && hasMicrophonePermission() {
+        if !running && !stoppedManually && hasMicrophonePermission() {
             Task {
                 try? await self.start()
             }
@@ -877,7 +885,66 @@ final class SpeechEngine: @unchecked Sendable {
         return true
     }
 
+    private func setManuallyStopped(_ stopped: Bool) {
+        stateLock.lock()
+        manuallyStopped = stopped
+        stateLock.unlock()
+    }
+
+    private func beginStopStateUpdate(manual: Bool) -> Bool {
+        stateLock.lock()
+        if manual {
+            manuallyStopped = true
+        }
+        let wasRunning = isRunning
+        isRunning = false
+        configRestartWorkItem?.cancel()
+        configRestartWorkItem = nil
+        reconfigureTask?.cancel()
+        reconfigureTask = nil
+        segments.removeAll()
+        pcmAccumulator.removeAll(keepingCapacity: true)
+        stateLock.unlock()
+        return wasRunning
+    }
+
+    static func verifyTrueStopAndResume() async -> Bool {
+        let engine = SpeechEngine()
+        engine.stop(manual: true)
+        guard engine.isManuallyStopped == true && engine.isEngineRunning == false else {
+            return false
+        }
+        engine.selectInputDevice(uid: "")
+        guard engine.isEngineRunning == false else {
+            return false
+        }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            let desired = Locale(identifier: "zh-CN")
+            let locale = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
+            let assetStatus = await AssetInventory.status(forModules: [SpeechTranscriber(locale: locale, preset: .progressiveTranscription)])
+            if assetStatus == .installed {
+                do {
+                    try await engine.start()
+                    guard engine.isEngineRunning == true && !engine.isManuallyStopped else {
+                        engine.stop(manual: true)
+                        return false
+                    }
+                    engine.stop(manual: true)
+                    guard !engine.isEngineRunning && engine.isManuallyStopped else {
+                        return false
+                    }
+                } catch {
+                    fputs("[SpeechEngine] verifyTrueStopAndResume failed: \(error)\n", stderr)
+                    engine.stop(manual: true)
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     func start() async throws {
+        setManuallyStopped(false)
         guard !isEngineRunning else { return }
         guard SpeechTranscriber.isAvailable else {
             throw NSError(domain: "SpeechEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "SpeechTranscriber unavailable"])
@@ -943,16 +1010,9 @@ final class SpeechEngine: @unchecked Sendable {
         }
     }
 
-    func stop() {
-        guard isEngineRunning else { return }
-        setEngineRunning(false)
-        stateLock.lock()
-        configRestartWorkItem?.cancel()
-        configRestartWorkItem = nil
-        reconfigureTask?.cancel()
-        reconfigureTask = nil
-        stateLock.unlock()
-        uninstallAudioHardwareListeners()
+    func stop(manual: Bool = true) {
+        let wasRunning = beginStopStateUpdate(manual: manual)
+        guard wasRunning else { return }
         cleanupCurrentAudioEngine()
         let old = takeAndClearPipelineForTeardown()
         old.continuation?.finish()
@@ -968,6 +1028,10 @@ final class SpeechEngine: @unchecked Sendable {
         let cleaned = fullSegmentText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         stateLock.lock()
+        guard isRunning else {
+            stateLock.unlock()
+            return
+        }
         if endSec > latestSeenEndSec {
             latestSeenEndSec = endSec
         }

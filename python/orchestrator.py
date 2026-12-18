@@ -30,7 +30,8 @@ brain = VLMBrain()
 skill_cache = SkillCache()
 
 FILLER_WORDS = {"嗯", "啊", "呃", "哦", "哎", "额", "um", "uh"}
-STOP_COMMANDS = {"停", "停下", "停止", "取消", "别动", "停一下", "停止执行", "全部取消", "全部停止"}
+PAUSE_LISTENING_COMMANDS = {"停止收音", "停止录音", "停止监听", "关闭麦克风", "暂停收音", "暂停监听"}
+STOP_COMMANDS = {"停", "停下", "停止", "取消", "别动", "停一下", "停止执行", "全部取消", "全部停止"} | PAUSE_LISTENING_COMMANDS
 CONFIRM_YES = {"确认", "确定", "执行", "可以", "好的", "继续", "同意"}
 CONFIRM_NO = {"取消", "不要", "算了", "拒绝", "不执行"}
 DEIXIS_ACT_PHRASES = {
@@ -133,6 +134,12 @@ class OrchestratorState:
         self.cursorless: bool = os.environ.get("SKYDIVE_CURSORLESS", "0") == "1"
         self.dry_run: bool = os.environ.get("SKYDIVE_DRY_RUN", "0") == "1"
 
+        # True-stop & utterance deduplication state
+        self.listening_paused: bool = False
+        self.last_stop_ts: float = 0.0
+        self.last_committed_norm: str = ""
+        self.last_committed_ts: float = 0.0
+
 
 state = OrchestratorState()
 
@@ -153,6 +160,7 @@ def snapshot_dict() -> dict[str, Any]:
         "skill_cache_count": len(skill_cache.skills),
         "cursorless": state.cursorless,
         "dry_run": state.dry_run,
+        "listening_paused": state.listening_paused,
         "prefetched_app": (
             state.prefetched_obs.get("frontmost_app")
             if state.prefetched_obs and (time.monotonic() - state.prefetched_ts) <= 3.5
@@ -238,6 +246,7 @@ def metrics_dict() -> dict[str, Any]:
         "skill_cache_count": len(skill_cache.skills),
         "cursorless": state.cursorless,
         "dry_run": state.dry_run,
+        "listening_paused": state.listening_paused,
     }
 
 
@@ -272,6 +281,7 @@ async def broadcast_hud_state(force: bool = False) -> None:
             "pending_confirmation": state.pending_confirmation.get("description") if state.pending_confirmation else None,
             "cursorless": state.cursorless,
             "dry_run": state.dry_run,
+            "listening_paused": state.listening_paused,
         }
     )
 
@@ -289,6 +299,7 @@ async def sync_voiceprint_status() -> None:
 
 
 async def enqueue_task(instruction: str, source: str = "voice") -> TaskItem:
+    state.last_stop_ts = 0.0
     item = TaskItem(
         id=uuid.uuid4().hex[:8],
         instruction=instruction.strip(),
@@ -302,8 +313,24 @@ async def enqueue_task(instruction: str, source: str = "voice") -> TaskItem:
     return item
 
 
-async def trigger_stop(clear_queue: bool = False, reason: str = "stop") -> None:
-    print(f"[orchestrator] STOP triggered (clear_queue={clear_queue}, reason={reason})", flush=True)
+async def trigger_stop(
+    clear_queue: bool = False,
+    reason: str = "stop",
+    pause_listening: bool | None = None,
+) -> None:
+    print(f"[orchestrator] STOP triggered (clear_queue={clear_queue}, reason={reason}, pause_listening={pause_listening})", flush=True)
+    state.last_stop_ts = time.monotonic()
+    if pause_listening is not None:
+        state.listening_paused = bool(pause_listening)
+    async with state.utterance_lock:
+        state.current_utterance_text = ""
+        state.last_asr_is_final = False
+        state.last_asr_change_ts = 0.0
+    state.in_speech = False
+    state.speech_prob = 0.0
+    state.steer_instruction = None
+    state.steer_event.clear()
+
     if state.confirmation_future is not None and not state.confirmation_future.done():
         state.confirmation_future.set_result(False)
     if state.running_task is not None:
@@ -324,6 +351,10 @@ async def trigger_stop(clear_queue: bool = False, reason: str = "stop") -> None:
                 state.task_queue.task_done()
             except asyncio.QueueEmpty:
                 break
+    asyncio.create_task(send_host_json({"type": "commit_utterance"}))
+    if state.jev_ws is not None:
+        with contextlib.suppress(Exception):
+            await state.jev_ws.send(json.dumps({"type": "reset"}))
     await broadcast_hud_state(force=True)
 
 
@@ -344,7 +375,9 @@ COMMAND_VERBS = (
     "播放", "放一首", "听", "暂停", "点击", "点一下", "双击",
     "滚动", "往下", "往上", "回车", "复制", "粘贴", "刷新", "返回", "新建", "保存",
     "后退", "前进", "撤销", "撤回", "顶部", "底部", "音量", "静音", "标签页",
-    "第", "首", "个", "条", "换", "再", "继续", "确认", "取消", "大声", "小声", "全屏", "最大化", "最小化",
+    "第一", "第二", "第三", "第四", "第五",
+    "下一首", "上一首", "换一首", "切歌", "下一个", "上一个", "下一集", "上一集", "换一个", "再来一次",
+    "继续", "确认", "取消", "大声", "小声", "全屏", "最大化", "最小化",
     "分屏", "左半屏", "右半屏", "居中",
 )
 BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击", "打开网页", "打开浏览器"}
@@ -381,7 +414,13 @@ def is_actionable_voice_command(
         return False, "疑似环境闲聊（过长且非指令开头）"
     has_keyword = any(k in lower for k in COMMAND_VERBS)
     has_app = any(len(a) >= 3 and a.lower() in lower for a in (installed_apps or []))
-    if has_recent_context and len(cleaned) <= 24 and any(p in cleaned for p in ("这", "那", "刚才", "上面", "下")):
+    if has_recent_context and len(cleaned) <= 24 and any(
+        p in cleaned for p in (
+            "刚才那", "刚才查", "刚才搜", "上面那", "下面那",
+            "点这", "点那", "选这", "选那", "打开这", "打开那",
+            "用这", "把这", "把刚才",
+        )
+    ):
         return True, cleaned
     if not (has_keyword or has_app):
         return False, "未识别到桌面操控指令关键词"
@@ -402,6 +441,13 @@ def is_midflight_steering_command(text: str) -> tuple[bool, str]:
 
 
 async def commit_utterance(reason: str) -> None:
+    if state.listening_paused:
+        async with state.utterance_lock:
+            state.current_utterance_text = ""
+            state.last_asr_is_final = False
+            state.last_asr_change_ts = 0.0
+        return
+
     async with state.utterance_lock:
         raw = state.current_utterance_text.strip()
         if not raw:
@@ -431,7 +477,15 @@ async def commit_utterance(reason: str) -> None:
             return
 
     if cleaned in STOP_COMMANDS:
+        if cleaned in PAUSE_LISTENING_COMMANDS:
+            await trigger_stop(clear_queue=True, reason=f"voice:{cleaned}", pause_listening=True)
+            await send_host_json({"type": "set_host_stopped", "stopped": True})
+            return
         await trigger_stop(clear_queue=("全部" in cleaned), reason=f"voice:{cleaned}")
+        return
+
+    if (time.monotonic() - state.last_stop_ts) < 0.75:
+        print(f"[orchestrator] Ignored post-stop trailing utterance ({reason}): {cleaned!r}", flush=True)
         return
 
     if state.voiceprint_enrolled and reason == "jev_turn" and spk_verified is False:
@@ -464,6 +518,13 @@ async def commit_utterance(reason: str) -> None:
             print(f"[orchestrator] Ignored background chatter ({reason}, {result_or_reason}): {cleaned!r}", flush=True)
             return
         cleaned = result_or_reason
+
+    now_commit = time.monotonic()
+    if cleaned == state.last_committed_norm and (now_commit - state.last_committed_ts) < 2.8:
+        print(f"[orchestrator] Deduplicated repeat utterance ({reason}): {cleaned!r}", flush=True)
+        return
+    state.last_committed_norm = cleaned
+    state.last_committed_ts = now_commit
 
     await enqueue_task(cleaned, source=f"voice:{reason}")
 
@@ -1288,7 +1349,12 @@ async def jev_client_loop() -> None:
                     except Exception:
                         continue
                     etype = evt.get("event")
+                    paused_or_cool = state.listening_paused or (time.monotonic() - state.last_stop_ts) < 0.75
                     if etype == "vad":
+                        if paused_or_cool:
+                            state.speech_prob = 0.0
+                            state.in_speech = False
+                            continue
                         prev_in = state.in_speech
                         state.speech_prob = float(evt.get("speech_prob", 0.0))
                         state.in_speech = bool(evt.get("in_speech", False))
@@ -1309,6 +1375,8 @@ async def jev_client_loop() -> None:
                     elif etype == "voiceprint_too_short":
                         await send_host_json({"type": "commit_utterance"})
                     elif etype == "turn_eval":
+                        if paused_or_cool:
+                            continue
                         if evt.get("turn_complete") is True:
                             state.last_speaker_prob = evt.get("speaker_prob")
                             state.last_speaker_verified = evt.get("speaker_verified")
@@ -1389,11 +1457,16 @@ async def post_enqueue(body: EnqueueBody) -> dict[str, Any]:
 class StopBody(BaseModel):
     clear_queue: bool = False
     reason: str = "api_stop"
+    pause_listening: bool | None = None
 
 
 @app.post("/stop")
 async def post_stop(body: StopBody) -> dict[str, Any]:
-    await trigger_stop(clear_queue=body.clear_queue, reason=body.reason)
+    await trigger_stop(
+        clear_queue=body.clear_queue,
+        reason=body.reason,
+        pause_listening=body.pause_listening,
+    )
     return {"ok": True}
 
 
@@ -1474,7 +1547,7 @@ async def host_ws(ws: WebSocket) -> None:
             if msg["type"] == "websocket.disconnect":
                 break
             if msg.get("bytes") is not None:
-                if state.jev_ws is not None:
+                if not state.listening_paused and state.jev_ws is not None:
                     with contextlib.suppress(Exception):
                         await state.jev_ws.send(msg["bytes"])
             elif msg.get("text") is not None:
@@ -1489,12 +1562,16 @@ async def host_ws(ws: WebSocket) -> None:
                         state.installed_apps = [str(a) for a in apps]
                     await broadcast_hud_state(force=True)
                 elif mtype == "asr":
+                    if state.listening_paused:
+                        continue
                     text = str(data.get("text", ""))
                     is_final = bool(data.get("is_final", False))
+                    cleaned = normalize_command(text)
+                    if (time.monotonic() - state.last_stop_ts) < 0.75 and cleaned not in STOP_COMMANDS:
+                        continue
                     state.current_utterance_text = text
                     state.last_asr_is_final = is_final
                     state.last_asr_change_ts = time.monotonic()
-                    cleaned = normalize_command(text)
                     if state.running_task is not None and cleaned in STOP_COMMANDS:
                         await commit_utterance("instant_stop")
                     elif not is_final and text.strip():
@@ -1520,7 +1597,31 @@ async def host_ws(ws: WebSocket) -> None:
                     except Exception as exc:
                         print(f"[orchestrator] toggle_voiceprint failed: {exc}", flush=True)
                 elif mtype == "emergency_stop":
-                    await trigger_stop(clear_queue=False, reason=str(data.get("reason", "hud_or_esc")))
+                    clear_q = bool(data.get("clear_queue", True))
+                    p_listen = data.get("pause_listening")
+                    pause_opt = bool(p_listen) if p_listen is not None else None
+                    await trigger_stop(
+                        clear_queue=clear_q,
+                        reason=str(data.get("reason", "hud_or_esc")),
+                        pause_listening=pause_opt,
+                    )
+                elif mtype == "set_listening":
+                    paused = bool(data.get("paused", False))
+                    state.listening_paused = paused
+                    if paused:
+                        async with state.utterance_lock:
+                            state.current_utterance_text = ""
+                            state.last_asr_is_final = False
+                            state.last_asr_change_ts = 0.0
+                        state.in_speech = False
+                        state.speech_prob = 0.0
+                        if state.jev_ws is not None:
+                            with contextlib.suppress(Exception):
+                                await state.jev_ws.send(json.dumps({"type": "reset"}))
+                    else:
+                        state.last_committed_norm = ""
+                        state.last_stop_ts = 0.0
+                    await broadcast_hud_state(force=True)
                 elif mtype == "set_mode":
                     if data.get("cursorless") is not None:
                         state.cursorless = bool(data["cursorless"])

@@ -29,8 +29,42 @@ final class HostAppController: NSObject, NSApplicationDelegate {
     private func setupHUDCallbacks() {
         OverlayHUD.shared.onEmergencyStop = { [weak self] in
             ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
-            self?.sendJSON(["type": "emergency_stop", "reason": "hud_or_esc"])
-            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 已发送中断")
+            self?.speechEngine.commitUtterance()
+            let paused = OverlayHUD.shared.isStopped
+            self?.sendJSON([
+                "type": "emergency_stop",
+                "reason": "esc_double",
+                "clear_queue": true,
+                "pause_listening": paused
+            ])
+            if !paused {
+                OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 已中断全部任务")
+            }
+        }
+        OverlayHUD.shared.onSetStopped = { [weak self] stopped in
+            if stopped {
+                ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
+                self?.speechEngine.stop(manual: true)
+                self?.sendJSON([
+                    "type": "emergency_stop",
+                    "reason": "hud_stop",
+                    "clear_queue": true,
+                    "pause_listening": true
+                ])
+            } else {
+                self?.sendJSON(["type": "set_listening", "paused": false])
+                Task { [weak self] in
+                    guard let self = self else { return }
+                    do {
+                        try await self.speechEngine.start()
+                    } catch {
+                        await MainActor.run {
+                            OverlayHUD.shared.applyStoppedUI(true)
+                            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 启动失败: \(error.localizedDescription)")
+                        }
+                    }
+                }
+            }
         }
         OverlayHUD.shared.onPhysicalMouseTakeover = { [weak self] in
             ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
@@ -162,6 +196,11 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             "type": "hello",
             "installed_apps": ScreenObserver.shared.installedApps
         ])
+        Task { @MainActor [weak self] in
+            if OverlayHUD.shared.isStopped {
+                self?.sendJSON(["type": "set_listening", "paused": true])
+            }
+        }
         receiveLoop(for: task)
     }
 
@@ -212,6 +251,24 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             speechEngine.commitUtterance()
             Task { @MainActor in
                 OverlayHUD.shared.updateTranscript("")
+            }
+
+        case "set_host_stopped":
+            let stopped = json["stopped"] as? Bool ?? true
+            if stopped {
+                ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
+                speechEngine.stop(manual: true)
+                Task { @MainActor in
+                    OverlayHUD.shared.applyStoppedUI(true)
+                    OverlayHUD.shared.playFeedbackSound("stopped")
+                }
+            } else {
+                Task { @MainActor in
+                    OverlayHUD.shared.applyStoppedUI(false)
+                }
+                Task { [weak self] in
+                    try? await self?.speechEngine.start()
+                }
             }
 
         case "hud_state":
@@ -376,6 +433,7 @@ func runSelfTest() -> Never {
         let audioDeviceEnumOK = !inputDevices.isEmpty
         let audioBootOK = SpeechEngine.verifyAudioEngineBoot()
         let switchOK = await SpeechEngine.verifyMicSwitchPipelineRebuild()
+        let trueStopOK = await SpeechEngine.verifyTrueStopAndResume()
         let bounds = CGDisplayBounds(CGMainDisplayID())
         let somTest = ScreenObserver.shared.testSyntheticSoM()
 
@@ -455,6 +513,7 @@ func runSelfTest() -> Never {
             "audioDeviceEnumerationPassed": audioDeviceEnumOK,
             "audioEngineBootPassed": audioBootOK,
             "micSwitchPipelinePassed": switchOK,
+            "trueStopStartPassed": trueStopOK,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -467,7 +526,7 @@ func runSelfTest() -> Never {
            let jsonStr = String(data: data, encoding: .utf8) {
             print(jsonStr)
         }
-        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed && multiChOK && audioDeviceEnumOK && audioBootOK && switchOK) ? 0 : 1
+        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed && multiChOK && audioDeviceEnumOK && audioBootOK && switchOK && trueStopOK) ? 0 : 1
         sem.signal()
     }
 

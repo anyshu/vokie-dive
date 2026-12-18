@@ -35,6 +35,7 @@ def test_1_swift_self_test() -> None:
     assert data.get("audioDeviceEnumerationPassed") is True, "Audio input device enumeration failed"
     assert data.get("audioEngineBootPassed") is True, "AudioEngine boot check failed"
     assert data.get("micSwitchPipelinePassed") is True, "Mic-switch SpeechAnalyzer rebuild test failed"
+    assert data.get("trueStopStartPassed") is True, "True-Stop / Resume verification failed"
     assert Path(data["somDebugImagePath"]).exists(), "SoM debug image missing"
     print("PASS: Test 1")
 
@@ -2723,7 +2724,10 @@ def test_12_round5_context_routing_viewport_som_and_bench() -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            if "Current Step: 1" in last_user_txt:
+            if "慢速测试任务A" in last_user_txt:
+                time.sleep(0.6)
+                self._send_sse('{"actions": [{"action": "done", "summary": "slow_a_done"}]}')
+            elif "Current Step: 1" in last_user_txt:
                 self._send_sse('{"actions": [{"action": "click", "x": 400, "y": 500, "count": 1}, {"action": "wait", "seconds": 0.05}]}')
             else:
                 self._send_sse('{"actions": [{"action": "done", "summary": "after_wait_ok"}]}')
@@ -2895,6 +2899,95 @@ def test_12_round5_context_routing_viewport_som_and_bench() -> None:
                     print(f"12E toggle_voiceprint arm->disarm: armed={armed_st.get('voiceprint_armed')} -> disarmed={disarmed_st.get('voiceprint_armed')}, deletes={vp_state['delete_calls']}")
                     assert disarmed_st.get("voiceprint_armed") is False, f"Expected voiceprint_armed=False, got {disarmed_st}"
                     assert vp_state["delete_calls"] >= 1
+
+                    # 12F: True-Stop pause listening, queue clear, ASR rejection while paused, resume & repeat deduplication
+                    from orchestrator import is_actionable_voice_command
+
+                    for chatter in (
+                        "现在都是强推这个东西",
+                        "哦哦 ，就这这个是吧 Yes可以推呀",
+                        "有东西的有东西下面看不见了",
+                        "他有少的情况应该加在那条同一条消息上就好",
+                    ):
+                        assert is_actionable_voice_command(chatter, ["Google Chrome"], has_recent_context=True)[0] is False, (
+                            f"Expected office chatter rejected: {chatter!r}"
+                        )
+                    for cmd in ("点这个", "把刚才查到的写进去", "播放下一首", "点击第一个"):
+                        assert is_actionable_voice_command(cmd, ["Google Chrome"], has_recent_context=True)[0] is True, (
+                            f"Expected actionable command accepted: {cmd!r}"
+                        )
+
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "慢速测试任务A"})
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "排队测试任务B"})
+                    for _ in range(30):
+                        st_run = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if st_run.get("running_task") and st_run["running_task"]["instruction"] == "慢速测试任务A":
+                            break
+                        await asyncio.sleep(0.03)
+
+                    await ws_conn.send(json.dumps({
+                        "type": "emergency_stop",
+                        "reason": "hud_stop",
+                        "clear_queue": True,
+                        "pause_listening": True,
+                    }))
+                    st_stopped: dict = {}
+                    for _ in range(40):
+                        st_stopped = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if (
+                            st_stopped.get("listening_paused") is True
+                            and st_stopped.get("running_task") is None
+                            and len(st_stopped.get("queued_tasks", [])) == 0
+                            and any(
+                                h.get("instruction") == "慢速测试任务A" and h.get("status") == "cancelled"
+                                for h in st_stopped.get("completed_history", [])
+                            )
+                        ):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert st_stopped.get("listening_paused") is True, f"Expected listening_paused=True, got {st_stopped}"
+                    assert len(st_stopped.get("queued_tasks", [])) == 0
+                    assert st_stopped.get("running_task") is None
+                    assert any(
+                        h.get("instruction") == "慢速测试任务A" and h.get("status") == "cancelled"
+                        for h in st_stopped.get("completed_history", [])
+                    )
+
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "打开计算器", "is_final": True}))
+                    await asyncio.sleep(0.2)
+                    st_while_paused = (await client.get("http://127.0.0.1:18762/status")).json()
+                    assert st_while_paused.get("live_transcript") == ""
+                    assert st_while_paused.get("running_task") is None
+                    assert not any(
+                        h.get("instruction") == "打开计算器"
+                        for h in st_while_paused.get("completed_history", [])
+                    )
+
+                    await ws_conn.send(json.dumps({"type": "set_listening", "paused": False}))
+                    for _ in range(30):
+                        st_resumed = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if st_resumed.get("listening_paused") is False:
+                            break
+                        await asyncio.sleep(0.03)
+                    assert st_resumed.get("listening_paused") is False
+
+                    # Commit "刷新页面" twice within < 2.8s -> deduplication must enqueue only 1 task
+                    before_refresh = sum(
+                        1 for h in (await client.get("http://127.0.0.1:18762/status")).json().get("completed_history", [])
+                        if h.get("instruction") == "刷新页面"
+                    )
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "刷新页面", "is_final": True}))
+                    for _ in range(45):
+                        cur_hist = (await client.get("http://127.0.0.1:18762/status")).json().get("completed_history", [])
+                        if sum(1 for h in cur_hist if h.get("instruction") == "刷新页面") == before_refresh + 1:
+                            break
+                        await asyncio.sleep(0.06)
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "刷新页面", "is_final": True}))
+                    await asyncio.sleep(1.55)
+                    after_hist = (await client.get("http://127.0.0.1:18762/status")).json().get("completed_history", [])
+                    refresh_count = sum(1 for h in after_hist if h.get("instruction") == "刷新页面")
+                    print(f"12F True-Stop + Dedup verified: refresh_count={refresh_count - before_refresh}")
+                    assert refresh_count == before_refresh + 1, f"Expected deduplicated single task, got {refresh_count - before_refresh}"
             finally:
                 host_task.cancel()
                 try:

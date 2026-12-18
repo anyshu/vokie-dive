@@ -14,6 +14,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     nonisolated static let aiEventTag: Int64 = 0x534B5944  // "SKYD"
 
     var onEmergencyStop: (() -> Void)?
+    var onSetStopped: ((Bool) -> Void)?
     var onPhysicalMouseTakeover: (() -> Void)?
     var onToggleMute: ((Bool) -> Void)?
     var onToggleVoiceprint: (() -> Void)?
@@ -37,6 +38,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     private var stopButton: NSButton!
 
     private var isMuted = false
+    private(set) var isStopped = false
     private var isAIRunningTask = false
     private var isCursorless = false
     private var isDryRun = false
@@ -46,6 +48,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     private var cursorlessMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
     private var muteMenuItem: NSMenuItem?
+    private var stopMenuItem: NSMenuItem?
     private var lastEscTime: TimeInterval = 0
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
@@ -95,7 +98,9 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     }
 
     private func refreshStatusBarTitle() {
-        if isAIRunningTask {
+        if isStopped {
+            statusItem?.button?.title = "✦ Skydive ⏹"
+        } else if isAIRunningTask {
             statusItem?.button?.title = "✦ Skydive ▶"
         } else if isMuted {
             statusItem?.button?.title = "✦ Skydive 🔇"
@@ -168,12 +173,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         muteMenuItem = muteItem
 
         let stopItem = NSMenuItem(
-            title: "紧急停止 (Esc×2)",
+            title: "停止收音与执行 (Stop)",
             action: #selector(handleStopClicked),
             keyEquivalent: ""
         )
         stopItem.target = self
         menu.addItem(stopItem)
+        stopMenuItem = stopItem
 
         menu.addItem(NSMenuItem.separator())
 
@@ -395,11 +401,36 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         }
     }
 
+    @MainActor
+    func applyStoppedUI(_ stopped: Bool) {
+        isStopped = stopped
+        if stopped {
+            stopSpeakingImmediate()
+            clearAnnotations()
+            hideCursorPill()
+            stopButton?.title = "▶ 启动"
+            stopButton?.contentTintColor = .systemGreen
+            stopMenuItem?.title = "恢复启动收音 (▶ 启动)"
+            vadDot?.layer?.backgroundColor = NSColor.systemGray.cgColor
+            statusLabel?.stringValue = "Skydive MVP · ⏹ 已停止"
+            transcriptLabel?.stringValue = "⏹ 已停止收音与执行（点击右上角「▶ 启动」恢复）"
+            transcriptLabel?.textColor = .systemOrange
+            refreshStatusBarTitle()
+        } else {
+            stopButton?.title = "Stop"
+            stopButton?.contentTintColor = .systemRed
+            stopMenuItem?.title = "停止收音与执行 (Stop)"
+            transcriptLabel?.textColor = .systemCyan
+            updateTranscript("")
+            refreshStatusBarTitle()
+        }
+    }
+
     @objc private func handleStopClicked() {
-        stopSpeakingImmediate()
-        clearAnnotations()
-        hideCursorPill()
-        onEmergencyStop?()
+        let targetStopped = !isStopped
+        applyStoppedUI(targetStopped)
+        playFeedbackSound(targetStopped ? "stopped" : "enqueued")
+        onSetStopped?(targetStopped)
     }
 
     @objc private func handleVoiceprintClicked() {
@@ -546,6 +577,10 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     }
 
     func updateVAD(speechProb: Double, inSpeech: Bool) {
+        if isStopped {
+            vadDot?.layer?.backgroundColor = NSColor.systemGray.cgColor
+            return
+        }
         if inSpeech {
             stopSpeakingImmediate()
         }
@@ -559,6 +594,11 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     }
 
     func updateTranscript(_ text: String) {
+        if isStopped {
+            transcriptLabel?.stringValue = "⏹ 已停止收音与执行（点击右上角「▶ 启动」恢复）"
+            transcriptLabel?.textColor = .systemOrange
+            return
+        }
         if text.isEmpty {
             transcriptLabel?.stringValue = isMuted ? "🔇 已静音" : "🎤 持续聆听中..."
         } else {
