@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from turbo_engine import (
     SkillCache,
     _resolve_app_name,
+    find_netease_app,
     headless_web_lookup,
     parse_compound_lookup_and_write,
     try_zero_observe_preflight,
@@ -861,9 +862,26 @@ async def maybe_speculative_prewarm(partial_text: str) -> None:
 
     raw_stripped = partial_text.strip()
     if any(k in raw_stripped for k in ("打开网易", "网易云")):
-        has_netease_app = any("netease" in a.lower() or "网易" in a for a in state.installed_apps)
+        explicit_web = any(w in raw_stripped.lower() for w in ("网页", "网站", "浏览器", "web"))
+        netease_app = find_netease_app(state.installed_apps)
         now = time.monotonic()
-        if not has_netease_app and (state.last_prewarm_app != "__netease_web__" or (now - state.last_prewarm_ts) >= 15.0):
+        if netease_app and not explicit_web:
+            if state.last_prewarm_app.lower() != netease_app.lower() or (now - state.last_prewarm_ts) >= 8.0:
+                if not state.prewarm_lock.locked():
+                    async with state.prewarm_lock:
+                        if state.running_task is not None or state.host_ws is None:
+                            return
+                        state.last_prewarm_app = netease_app
+                        state.last_prewarm_ts = time.monotonic()
+                        print(f"[turbo] Speculative prewarm: focusing {netease_app}...", flush=True)
+                        with contextlib.suppress(Exception):
+                            await host_rpc(
+                                "execute_action",
+                                {"action": {"action": "open_app", "name": netease_app, "wait_settle": False}},
+                                timeout=5.0,
+                            )
+            return
+        if (not netease_app or explicit_web) and (state.last_prewarm_app != "__netease_web__" or (now - state.last_prewarm_ts) >= 15.0):
             if not state.prewarm_lock.locked():
                 async with state.prewarm_lock:
                     if state.running_task is not None or state.host_ws is None:
@@ -879,7 +897,11 @@ async def maybe_speculative_prewarm(partial_text: str) -> None:
                         )
             return
 
-    m = re.match(r"^(?:哈喽|哈罗|你好|请|帮我|[，,\s])*(?:打开|启动|切到|切换到)\s*(.+)$", raw_stripped)
+    m = re.match(
+        r"^(?:哈喽|哈罗|你好|请|帮我|[，,\s])*(?:打开|启动|切到|切换到)\s*(?:本地的?|电脑版的?|桌面版的?|客户端的?)?\s*(.+)$",
+        raw_stripped,
+        flags=re.IGNORECASE,
+    )
     if not m:
         return
     rest = m.group(1).strip()

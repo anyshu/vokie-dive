@@ -17,7 +17,9 @@ from turbo_engine import (
     clean_search_query,
     fast_ground_ui_action,
     fast_system_shortcut_action,
+    find_netease_app,
     parse_bilibili_intent,
+    strip_app_modifiers,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -65,6 +67,7 @@ Allowed actions:
 
 Rules:
 - ALWAYS prefer click_id or type_text(id=...) over raw click(x, y) whenever a numbered box covers the target.
+- When opening an app (e.g. "网易云音乐", "微信", "Spotify"), ALWAYS use {"action": "open_app", "name": "<app from Installed Apps>"} if it exists in Installed Apps. NEVER open its website via open_url unless the user explicitly asks for the website/browser ("网页"/"网站"/"浏览器") or the app is absent from Installed Apps.
 - In click_id or type_text, "id" MUST strictly come from the UI Elements list (1..80). NEVER mistake episode numbers or webpage text numbers (e.g. "204", "72") for a SoM element id.
 - When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.
 - When user asks to show/guide/point out where something is ("在哪", "指给我看", "教我怎么", "先别点"), output {"actions": [{"action": "annotate", "id": <id>, "label": "..."}, {"action": "done", "summary": "已标出位置"}]}.
@@ -239,6 +242,40 @@ class VLMBrain:
         self._executor.submit(self._ensure_loaded_on_worker).result()
 
     @staticmethod
+    def _select_prompt_installed_apps(instruction: str, installed: list[str], limit: int = 120) -> list[str]:
+        dedup: list[str] = []
+        seen: set[str] = set()
+        for raw in installed:
+            name = str(raw).strip()
+            if not name:
+                continue
+            low = name.lower()
+            if low not in seen:
+                seen.add(low)
+                dedup.append(name)
+
+        inst_low = instruction.lower()
+        wants_netease = any(k in inst_low for k in ("网易", "netease", "音乐", "歌"))
+        wants_browser = "浏览器" in inst_low
+        wants_wechat = "微信" in inst_low
+
+        prioritized: list[str] = []
+        others: list[str] = []
+        for app_name in dedup:
+            app_low = app_name.lower()
+            is_match = (
+                (len(app_low) >= 2 and app_low in inst_low)
+                or (wants_netease and ("netease" in app_low or "网易" in app_name))
+                or (wants_browser and ("chrome" in app_low or "safari" in app_low))
+                or (wants_wechat and ("wechat" in app_low or "微信" in app_name))
+            )
+            if is_match:
+                prioritized.append(app_name)
+            else:
+                others.append(app_name)
+        return (prioritized + others)[:limit]
+
+    @staticmethod
     def _format_ui_elements(elements: list[dict[str, Any]], limit: int = 80) -> str:
         lines = []
         for el in elements[:limit]:
@@ -315,8 +352,9 @@ class VLMBrain:
                 ctx_block = "\n".join(ctx_parts) + "\n\n"
 
         # Order stable prefix fields first to maximize vLLM --enable-prefix-caching KV hits
+        selected_apps = self._select_prompt_installed_apps(instruction, [str(a) for a in installed])
         return (
-            f"Installed Apps: {', '.join(installed[:40])}\n"
+            f"Installed Apps: {', '.join(selected_apps)}\n"
             f"User Task: {instruction}\n"
             f"{ctx_block}"
             f"Current Step: {step_idx} | Capture Mode: {capture_mode}\n"
@@ -343,23 +381,42 @@ class VLMBrain:
             return None
 
         # NetEase Cloud Music
-        if "网易" in inst or ("播放" in inst and ("歌" in inst or "音乐" in inst)):
-            has_netease_app = any("netease" in a.lower() or "网易" in a for a in installed)
-            if not has_netease_app:
-                q = re.sub(
-                    r"^(?:请|帮我)?(?:打开)?(?:网易云音乐|网易云|网易)?(?:去|并)?(?:搜索|查找|播放|放一首|听)?\s*",
-                    "",
-                    inst,
+        if "网易" in inst or "netease" in inst.lower() or ("播放" in inst and ("歌" in inst or "音乐" in inst)):
+            explicit_web = any(w in inst.lower() for w in ("网页", "网站", "浏览器", "web"))
+            netease_app = find_netease_app(installed)
+            if netease_app is not None and not explicit_web:
+                is_netease_front = ("netease" in frontmost.lower()) or ("网易" in frontmost)
+                has_subtask = any(
+                    v in inst
+                    for v in ("播放", "放一首", "听", "搜索", "搜", "查找", "查", "输入", "点击", "点一下", "双击", "并", "然后", "接着")
                 )
-                q = re.sub(r"(?:的歌|的歌曲|歌曲|音乐)$", "", q).strip(" ，,。？！?!")
-                if not q:
-                    q = inst
-                if step_idx == 1:
-                    return {
-                        "action": "open_url",
-                        "url": f"https://music.163.com/#/search/m/?s={quote(q)}&type=1",
-                    }
+                if step_idx == 1 and not is_netease_front:
+                    return {"action": "open_app", "name": netease_app}
+                if (
+                    not has_subtask
+                    and step_idx == 2
+                    and history
+                    and history[-1]["action"].get("action") == "open_app"
+                    and history[-1].get("result", {}).get("ok") is not False
+                ):
+                    return {"action": "done", "summary": f"已打开 {netease_app}"}
                 return None
+
+            q = re.sub(
+                r"^(?:请|帮我)?(?:打开)?(?:网页版|网站|浏览器)?(?:网易云音乐|网易云|网易|netease\s*music)?(?:网页版|网页|网站)?(?:去|并)?(?:搜索|查找|播放|放一首|听)?\s*",
+                "",
+                inst,
+                flags=re.IGNORECASE,
+            )
+            q = re.sub(r"(?:的歌|的歌曲|歌曲|音乐)$", "", q).strip(" ，,。？！?!")
+            if not q:
+                q = inst
+            if step_idx == 1:
+                return {
+                    "action": "open_url",
+                    "url": f"https://music.163.com/#/search/m/?s={quote(q)}&type=1",
+                }
+            return None
 
         # Bilibili homepage or search
         bili = parse_bilibili_intent(inst)
@@ -408,7 +465,12 @@ class VLMBrain:
         # Open installed app (+ optional sub-task)
         m_app = re.match(r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(.+)$", inst)
         if m_app:
-            rest_all = m_app.group(1).strip()
+            rest_all = re.sub(
+                r"^(?:本地的?|电脑版的?|桌面版的?|客户端的?|系统的?|自带的?)\s*",
+                "",
+                m_app.group(1).strip(),
+                flags=re.IGNORECASE,
+            )
             matched_app = None
             trailing = ""
 
@@ -431,6 +493,7 @@ class VLMBrain:
                         trailing = rest_all[len(app_name):].strip()
                         break
 
+            trailing = strip_app_modifiers(trailing)
             if matched_app:
                 if step_idx == 1 and frontmost.lower() != matched_app.lower():
                     return {"action": "open_app", "name": matched_app}
@@ -784,7 +847,8 @@ class VLMBrain:
             api_key = self._remote_api_key()
             model = await self._resolve_remote_model_async()
             installed = [str(a) for a in (obs.get("installed_apps") or [])]
-            prefix = f"Installed Apps: {', '.join(installed[:40])}\nUser Task (speaking): {partial_text[:48]}"
+            selected_apps = self._select_prompt_installed_apps(partial_text, installed)
+            prefix = f"Installed Apps: {', '.join(selected_apps)}\nUser Task (speaking): {partial_text[:48]}"
             payload = {
                 "model": model,
                 "temperature": 0.0,

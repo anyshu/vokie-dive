@@ -3013,6 +3013,61 @@ def test_12_round5_context_routing_viewport_som_and_bench() -> None:
             except OSError:
                 pass
 
+    # 12G: Local NetEase app routing vs explicit web fallback & prompt Installed Apps prioritization
+    apps_with_netease = ["Antigravity", "Google Chrome", "Safari", "NeteaseMusic", "网易云音乐"]
+    pf_ne_local = try_zero_observe_preflight("打开本地的网易云音乐", apps_with_netease)
+    assert pf_ne_local is not None and pf_ne_local[1] == "zero_obs_launch"
+    assert pf_ne_local[0][0] == {"action": "open_app", "name": "NeteaseMusic"}
+
+    pf_ne_plain = try_zero_observe_preflight("打开网易云音乐", apps_with_netease)
+    assert pf_ne_plain is not None and pf_ne_plain[1] == "zero_obs_launch"
+    assert pf_ne_plain[0][0] == {"action": "open_app", "name": "NeteaseMusic"}
+
+    pf_ag_local = try_zero_observe_preflight("打开本地的 Antigravity", apps_with_netease)
+    assert pf_ag_local is not None and pf_ag_local[1] == "zero_obs_launch"
+    assert pf_ag_local[0][0] == {"action": "open_app", "name": "Antigravity"}
+
+    assert try_zero_observe_preflight("打开网易播放刘德华的歌曲", apps_with_netease) is None
+
+    fr_ne_play = brain._try_fast_route(
+        "打开网易播放刘德华的歌曲",
+        1,
+        [],
+        {"frontmost_app": "Finder", "installed_apps": apps_with_netease},
+    )
+    assert fr_ne_play == {"action": "open_app", "name": "NeteaseMusic"}, f"Expected open_app NeteaseMusic, got {fr_ne_play}"
+
+    fr_ne_web = brain._try_fast_route(
+        "打开网页版网易云音乐播放刘德华",
+        1,
+        [],
+        {"frontmost_app": "Finder", "installed_apps": apps_with_netease},
+    )
+    assert fr_ne_web is not None and fr_ne_web.get("action") == "open_url" and "music.163.com" in fr_ne_web.get("url", ""), (
+        f"Expected web music.163.com fallback, got {fr_ne_web}"
+    )
+
+    long_apps = [f"App_{i:03d}" for i in range(65)] + ["NeteaseMusic", "网易云音乐"] + [f"ZApp_{i:02d}" for i in range(33)]
+    prompt_long = brain._build_user_prompt(
+        "打开本地的网易云音乐",
+        1,
+        [],
+        {"frontmost_app": "Finder", "installed_apps": long_apps},
+    )
+    installed_line = next((ln for ln in prompt_long.splitlines() if ln.startswith("Installed Apps:")), "")
+    assert "NeteaseMusic" in installed_line, f"Expected NeteaseMusic prioritized in prompt line: {installed_line}"
+
+    fr_ne_no_app = brain._try_fast_route(
+        "打开网易播放刘德华的歌曲",
+        1,
+        [],
+        {"frontmost_app": "Finder", "installed_apps": ["Antigravity", "Google Chrome"]},
+    )
+    assert fr_ne_no_app is not None and fr_ne_no_app.get("action") == "open_url" and "music.163.com" in fr_ne_no_app.get("url", ""), (
+        f"Expected web fallback when NeteaseMusic not installed, got {fr_ne_no_app}"
+    )
+    print("12G Local NetEase app routing & prompt prioritization verified")
+
     print("PASS: Test 12")
 
 

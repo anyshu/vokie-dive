@@ -238,17 +238,48 @@ final class ActionExecutor {
         return nil
     }
 
+    private func stripAppModifiers(_ raw: String) -> String {
+        var cur = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = ["本地的", "本地", "电脑版的", "电脑版", "桌面版的", "桌面版", "客户端的", "客户端", "系统的", "系统", "自带的", "自带"]
+        let suffixes = ["客户端", "桌面版", "电脑版", "应用", "软件", "app", "APP"]
+        var changed = true
+        while changed {
+            changed = false
+            for p in prefixes {
+                if cur.hasPrefix(p) {
+                    cur = String(cur.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    changed = true
+                }
+            }
+            for s in suffixes {
+                if cur.hasSuffix(s) && cur.count > s.count {
+                    cur = String(cur.dropLast(s.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    changed = true
+                }
+            }
+        }
+        return cur.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : cur
+    }
+
     private func openApp(name: String, waitSettle: Bool = false) async -> [String: Any] {
-        let lower = name.lowercased()
+        let cleanedName = stripAppModifiers(name)
+        let lower = cleanedName.lowercased()
         let installed = ScreenObserver.shared.installedApps
 
         // Smart alias handling
         if lower.contains("网易") || lower.contains("netease") {
-            if let app = installed.first(where: { $0.lowercased().contains("netease") || $0.contains("网易") }) {
+            if let app = installed.first(where: { $0.lowercased().contains("netease") }) {
                 return await runOpenProcess(args: ["-a", app], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(app))")
-            } else {
-                return await openURL("https://music.163.com", waitSettle: waitSettle)
             }
+            if let app = installed.first(where: { $0.contains("网易") }) {
+                return await runOpenProcess(args: ["-a", app], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(app))")
+            }
+            for candidatePath in ["/Applications/NeteaseMusic.app", NSHomeDirectory() + "/Applications/NeteaseMusic.app"] {
+                if FileManager.default.fileExists(atPath: candidatePath) {
+                    return await runOpenProcess(args: ["-a", candidatePath], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(candidatePath))")
+                }
+            }
+            return await openURL("https://music.163.com", waitSettle: waitSettle)
         }
 
         if lower == "浏览器" || lower == "browser" || lower == "chrome" || lower == "谷歌浏览器" {
@@ -256,12 +287,12 @@ final class ActionExecutor {
             return await runOpenProcess(args: ["-a", target], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(target))")
         }
 
-        if let matched = installed.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame })
-            ?? installed.first(where: { $0.localizedCaseInsensitiveContains(name) }) {
+        if let matched = installed.first(where: { $0.caseInsensitiveCompare(cleanedName) == .orderedSame })
+            ?? installed.first(where: { $0.localizedCaseInsensitiveContains(cleanedName) }) {
             return await runOpenProcess(args: ["-a", matched], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(matched))")
         }
 
-        return await runOpenProcess(args: ["-a", name], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(name))")
+        return await runOpenProcess(args: ["-a", cleanedName], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(cleanedName))")
     }
 
     private func openURL(_ urlString: String, waitSettle: Bool = false) async -> [String: Any] {

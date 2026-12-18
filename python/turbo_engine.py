@@ -297,6 +297,33 @@ def parse_bilibili_intent(instruction: str) -> tuple[str, str, bool] | None:
     return ("search", clean_q, has_followup)
 
 
+_APP_MODIFIER_PREFIX_RE = re.compile(r"^(?:本地的?|电脑版的?|桌面版的?|客户端的?|系统的?|自带的?)\s*", re.IGNORECASE)
+_APP_MODIFIER_SUFFIX_RE = re.compile(r"\s*(?:客户端|桌面版|电脑版|应用|软件|app)$", re.IGNORECASE)
+
+
+def strip_app_modifiers(text: str) -> str:
+    cur = text.strip().strip("。！! ")
+    while True:
+        prev = cur
+        cur = _APP_MODIFIER_PREFIX_RE.sub("", cur).strip("。！! ")
+        cur = _APP_MODIFIER_SUFFIX_RE.sub("", cur).strip("。！! ")
+        if cur == prev:
+            break
+    return cur
+
+
+def find_netease_app(installed_apps: list[str]) -> str | None:
+    for app_name in installed_apps:
+        s = str(app_name)
+        if "netease" in s.lower():
+            return s
+    for app_name in installed_apps:
+        s = str(app_name)
+        if "网易" in s:
+            return s
+    return None
+
+
 def try_zero_observe_preflight(
     instruction: str,
     installed_apps: list[str],
@@ -313,7 +340,30 @@ def try_zero_observe_preflight(
         return None
     if any(k in inst for k in ("刚才", "上面", "查到的", "复制的", "记下的")):
         return None
-    if "网易" in inst or ("播放" in inst and ("歌" in inst or "音乐" in inst)):
+    is_netease_mention = ("网易" in inst) or ("netease" in inst.lower())
+    if is_netease_mention:
+        explicit_web = any(w in inst.lower() for w in ("网页", "网站", "浏览器", "web"))
+        has_subtask = (
+            any(v in inst for v in ("播放", "放一首", "听", "搜索", "搜", "查找", "查", "输入", "点击", "点一下", "双击", "并", "然后", "接着", "再"))
+            or bool(_FOLLOWUP_CONTINUATION_RE.search(inst))
+            or any(m in inst for m in _SYS_COMPOUND_OR_GUIDE_MARKERS)
+        )
+        if not explicit_web and not has_subtask:
+            netease_app = find_netease_app(installed_apps)
+            if netease_app and re.match(
+                r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(?:本地的?|电脑版的?|桌面版的?|客户端的?)?\s*(?:网易云音乐|网易云|网易|netease\s*music)(?:客户端|桌面版|电脑版|应用|软件|app)?[。！!\s]*$",
+                inst,
+                re.IGNORECASE,
+            ):
+                return (
+                    [
+                        {"action": "open_app", "name": netease_app},
+                        {"action": "done", "summary": f"已打开 {netease_app}"},
+                    ],
+                    "zero_obs_launch",
+                )
+        return None
+    if "播放" in inst and ("歌" in inst or "音乐" in inst):
         return None
     if any(m in inst for m in _SYS_COMPOUND_OR_GUIDE_MARKERS):
         return None
@@ -394,7 +444,9 @@ def try_zero_observe_preflight(
     cleaned_app_inst = inst.rstrip("。！! ")
     m_app = re.match(r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(.+)$", cleaned_app_inst)
     if m_app:
-        target_raw = m_app.group(1).strip()
+        target_raw = strip_app_modifiers(m_app.group(1).strip())
+        if not target_raw:
+            return None
         installed_lower = {str(a).lower(): str(a) for a in installed_apps}
         aliases = {
             "浏览器": installed_lower.get("google chrome", "Safari"),
@@ -426,10 +478,13 @@ def try_zero_observe_preflight(
 
 
 def _resolve_app_name(raw_app: str, installed_apps: list[str]) -> str | None:
-    cleaned = raw_app.strip()
+    cleaned = strip_app_modifiers(raw_app)
     if not cleaned:
         return None
     lower = cleaned.lower()
+    if "网易" in lower or "netease" in lower:
+        if (netease_app := find_netease_app(installed_apps)):
+            return netease_app
     installed_lower = {a.lower(): a for a in installed_apps}
     aliases = {
         "浏览器": installed_lower.get("google chrome", "Safari"),
