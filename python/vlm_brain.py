@@ -59,8 +59,8 @@ Allowed actions:
 - {"action": "right_click", "id": 12}                                (or {"action": "right_click", "x": 400, "y": 300})
 - {"action": "drag", "x1": 200, "y1": 300, "x2": 500, "y2": 300}
 - {"action": "type_text", "id": 12, "text": "内容", "submit": true, "replace": false} ("id" and "replace" optional; set "replace": true to overwrite old search/input text cleanly)
-- {"action": "annotate", "id": 12, "label": "点这里导出", "style": "circle"}   (highlights target on screen WITHOUT clicking — use when user asks "在哪/指给我看/教我/别点")
-- {"action": "click", "x": 500, "y": 500, "count": 1}                (normalized 0..1000 relative to the captured image; use ONLY for unnumbered icons)
+- {"action": "annotate", "id": 12, "label": "点这里导出", "style": "circle"}   (or {"action": "annotate", "x": 500, "y": 950, "label": "...", "style": "circle"} for unnumbered icons; highlights target on screen WITHOUT clicking — use when user asks "在哪/指给我看/教我/别点")
+- {"action": "click", "x": 500, "y": 500, "count": 1}                (normalized 0..1000 relative to the captured image; REQUIRED for graphical icon buttons that have NO numbered red box)
 - {"action": "click_text", "text": "播放", "index": 0}
 - {"action": "hotkey", "keys": ["cmd", "l"]}
 - {"action": "scroll", "dy": -300}
@@ -69,7 +69,8 @@ Allowed actions:
 - {"action": "done", "summary": "已完成", "note": "可选：保存到Scratchpad供后续任务使用的信息"}
 
 Rules:
-- ALWAYS prefer click_id or type_text(id=...) over raw click(x, y) whenever a numbered box covers the target.
+- Prefer click_id or type_text(id=...) ONLY when a numbered red box ACTUALLY encloses the exact target button/input.
+- Pure graphical icon controls (such as a media player's circular play/pause triangle button ▶ / ||, previous/next track |◀ ▶|, modal dialog close ×, speaker/volume icon, or settings gear) frequently have NO numbered red box! When the target icon itself has NO red box around it, you MUST use {"action": "click", "x": <0..1000>, "y": <0..1000>, "count": 1} (or {"action": "annotate", "x": ..., "y": ..., ...} when guiding) aimed directly at the visual center of that icon — NEVER click or annotate a neighboring numbered box (such as loop/shuffle mode icons, song titles, or lyrics) as a substitute!
 - When opening an app (e.g. "网易云音乐", "微信", "Spotify"), ALWAYS use {"action": "open_app", "name": "<app from Installed Apps>"} if it exists in Installed Apps. NEVER open its website via open_url unless the user explicitly asks for the website/browser ("网页"/"网站"/"浏览器") or the app is absent from Installed Apps.
 - In click_id or type_text, "id" MUST strictly come from the UI Elements list (1..80). NEVER mistake episode numbers or webpage text numbers (e.g. "204", "72") for a SoM element id.
 - When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.

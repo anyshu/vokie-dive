@@ -783,11 +783,43 @@ class SkillCache:
         parsed = extract_command_template(instruction, installed_apps, frontmost_app=frontmost_app)
         if not parsed:
             return False
-        tpl_key, _ = parsed
-        if tpl_key in self.skills:
-            del self.skills[tpl_key]
+        tpl_key, slots = parsed
+        scoped_key = self._scoped_cache_key(tpl_key, slots, frontmost_app)
+        removed = False
+        for k in (scoped_key, tpl_key):
+            if k in self.skills:
+                del self.skills[k]
+                removed = True
+        if removed:
             self._save()
-            return True
+        return removed
+
+    @staticmethod
+    def _scoped_cache_key(tpl_key: str, slots: dict[str, str], frontmost_app: str) -> str:
+        app_norm = (slots.get("app") or frontmost_app).strip().lower()
+        if tpl_key == "click_target":
+            target_norm = slots.get("target", "").strip().lower()
+            return f"click_target:{app_norm}:{target_norm}"
+        if tpl_key == "play_media":
+            query_norm = slots.get("query", "").strip().lower()
+            return f"play_media:{app_norm}:{query_norm}"
+        return tpl_key
+
+    @staticmethod
+    def _is_semantically_mismatched_click(tpl_key: str, slots: dict[str, str], el: dict[str, Any]) -> bool:
+        if tpl_key != "click_target":
+            return False
+        target = slots.get("target", "").strip().lower()
+        if not target:
+            return False
+        hint = str(el.get("text", "")).strip().lower()
+        role = str(el.get("role", "")).strip().lower()
+        source = str(el.get("source", "")).strip().lower()
+        if source == "ocr" or role == "text":
+            if not hint:
+                return True
+            if target not in hint and hint not in target and not any(ch in hint for ch in target if "\u4e00" <= ch <= "\u9fff"):
+                return True
         return False
 
     @staticmethod
@@ -824,7 +856,10 @@ class SkillCache:
         if not parsed:
             return None
         tpl_key, slots = parsed
-        entry = self.skills.get(tpl_key)
+        scoped_key = self._scoped_cache_key(tpl_key, slots, frontmost)
+        entry = self.skills.get(scoped_key)
+        if entry is None and tpl_key not in ("click_target", "play_media"):
+            entry = self.skills.get(tpl_key)
         if not entry:
             return None
         if frontmost.lower() != str(entry.get("app", "")).lower():
@@ -947,6 +982,8 @@ class SkillCache:
                 el = next((e for e in elems if e.get("id") == tid), None)
                 if not el:
                     continue
+                if atype == "click_id" and self._is_semantically_mismatched_click(tpl_key, slots, el):
+                    return False
                 step_rec: dict[str, Any] = {
                     "action": atype,
                     "role": str(el.get("role", "input" if atype == "type_text" else "button")),
@@ -973,10 +1010,11 @@ class SkillCache:
         if not collected_steps:
             return False
 
+        cache_key = self._scoped_cache_key(tpl_key, slots, target_app)
         collected_steps.reverse()
         if primary_el is None or primary_act is None:
             last_step = collected_steps[-1]
-            self.skills[tpl_key] = {
+            self.skills[cache_key] = {
                 "app": target_app,
                 "role": last_step["role"],
                 "text_hint": last_step["text_hint"],
@@ -989,7 +1027,7 @@ class SkillCache:
                 "updated_at": time.time(),
             }
         else:
-            self.skills[tpl_key] = {
+            self.skills[cache_key] = {
                 "app": target_app,
                 "role": str(primary_el.get("role", "input")),
                 "text_hint": str(primary_el.get("text", "")).strip()[:32],

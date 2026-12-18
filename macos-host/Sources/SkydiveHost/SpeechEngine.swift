@@ -31,7 +31,9 @@ final class SpeechEngine: @unchecked Sendable {
     var onDevicesChanged: (([AudioInputDeviceInfo], String) -> Void)?
     var onOutputDevicesChanged: (([AudioOutputDeviceInfo]) -> Void)?
 
-    private var engine = AVAudioEngine()
+    private let audioEngineLock = NSRecursiveLock()
+    private var engine: AVAudioEngine? = nil
+    private var hasActiveInputTap: Bool = false
     private var analyzer: SpeechAnalyzer?
     private var transcriber: SpeechTranscriber?
     private var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
@@ -486,23 +488,45 @@ final class SpeechEngine: @unchecked Sendable {
         }
     }
 
+    private static func safeRemoveInputTap(on targetEngine: AVAudioEngine) {
+        let node = targetEngine.inputNode
+        if node.engine != nil {
+            node.removeTap(onBus: 0)
+        }
+    }
+
     private func cleanupCurrentAudioEngine() {
+        audioEngineLock.lock()
+        defer { audioEngineLock.unlock() }
         if let obs = configObserver {
             NotificationCenter.default.removeObserver(obs)
             configObserver = nil
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        guard let activeEngine = engine else {
+            hasActiveInputTap = false
+            isAECEnabled = false
+            return
+        }
+        engine = nil
+        if hasActiveInputTap {
+            Self.safeRemoveInputTap(on: activeEngine)
+            hasActiveInputTap = false
+        }
+        activeEngine.stop()
         if isAECEnabled {
-            try? engine.inputNode.setVoiceProcessingEnabled(false)
+            if activeEngine.inputNode.engine != nil {
+                try? activeEngine.inputNode.setVoiceProcessingEnabled(false)
+            }
             isAECEnabled = false
         }
-        engine.reset()
-        engine = AVAudioEngine()
+        activeEngine.reset()
     }
 
     private func buildAndTapInput(on targetEngine: AVAudioEngine) throws -> AVAudioFormat {
         let inputNode = targetEngine.inputNode
+        guard inputNode.engine != nil else {
+            throw NSError(domain: "SpeechEngine", code: 5, userInfo: [NSLocalizedDescriptionKey: "Audio input node detached during device transition"])
+        }
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
             throw NSError(domain: "SpeechEngine", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid audio input format"])
@@ -517,7 +541,7 @@ final class SpeechEngine: @unchecked Sendable {
         }
         updateAudioConverters(monoFormat: monoFmt, pcmConverter: pcmConv)
 
-        inputNode.removeTap(onBus: 0)
+        Self.safeRemoveInputTap(on: targetEngine)
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, when in
             self?.processAudioBuffer(buffer, at: when)
         }
@@ -525,7 +549,10 @@ final class SpeechEngine: @unchecked Sendable {
     }
 
     private func finalizeMountedEngine(_ newEng: AVAudioEngine) {
+        audioEngineLock.lock()
         self.engine = newEng
+        self.hasActiveInputTap = true
+        audioEngineLock.unlock()
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: newEng,
@@ -558,6 +585,8 @@ final class SpeechEngine: @unchecked Sendable {
     }
 
     private func mountAndStartAudioHardware(reason: String) throws -> String {
+        audioEngineLock.lock()
+        defer { audioEngineLock.unlock() }
         stateLock.lock()
         isMountingHardware = true
         suppressConfigChangeUntil = CFAbsoluteTimeGetCurrent() + 0.85
@@ -597,10 +626,12 @@ final class SpeechEngine: @unchecked Sendable {
                     return resolvedName
                 } catch {
                     fputs("[SpeechEngine] VPIO start failed (\(reason)): \(error.localizedDescription); falling back to pure AUHAL input\n", stderr)
-                    vpioEng.inputNode.removeTap(onBus: 0)
+                    Self.safeRemoveInputTap(on: vpioEng)
                     vpioEng.stop()
                     if isAECEnabled {
-                        try? vpioEng.inputNode.setVoiceProcessingEnabled(false)
+                        if vpioEng.inputNode.engine != nil {
+                            try? vpioEng.inputNode.setVoiceProcessingEnabled(false)
+                        }
                         isAECEnabled = false
                     }
                     vpioEng.reset()

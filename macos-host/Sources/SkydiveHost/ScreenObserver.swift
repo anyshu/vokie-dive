@@ -777,6 +777,16 @@ final class ScreenObserver: @unchecked Sendable {
         return (active, globalDiff)
     }
 
+    private static func isLikelyIconOCRArtifact(_ text: String, confidence: VNConfidence) -> Bool {
+        guard confidence < 0.45 else { return false }
+        let scalars = Array(text.unicodeScalars)
+        guard scalars.count <= 2 else { return false }
+        let hasCJKHan = scalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
+        }
+        return !hasCJKHan
+    }
+
     func runVisionOCROnImage(_ cgImage: CGImage, fast: Bool = false) -> [UIElement] {
         let request = VNRecognizeTextRequest()
         request.recognitionLanguages = ["zh-Hans", "en-US"]
@@ -800,6 +810,9 @@ final class ScreenObserver: @unchecked Sendable {
             guard let candidate = obs.topCandidates(1).first else { continue }
             let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { continue }
+            if Self.isLikelyIconOCRArtifact(text, confidence: candidate.confidence) {
+                continue
+            }
             let box = obs.boundingBox
             // Vision boundingBox origin is bottom-left; convert to top-left 0..1000
             let normX = max(0, min(1000, Int((box.midX * 1000.0).rounded())))
@@ -1265,7 +1278,16 @@ final class ScreenObserver: @unchecked Sendable {
             let pillW = textSize.width + 6.0
             let pillH = textSize.height + 2.0
             let pillX = max(0.0, min(CGFloat(width) - pillW, topLeftX))
-            let pillY = max(0.0, min(CGFloat(height) - pillH, cgY + boxH - pillH))
+            let aboveY = cgY + boxH + 1.0
+            let belowY = cgY - pillH - 1.0
+            let pillY: CGFloat
+            if aboveY + pillH <= CGFloat(height) {
+                pillY = aboveY
+            } else if belowY >= 0.0 {
+                pillY = belowY
+            } else {
+                pillY = max(0.0, min(CGFloat(height) - pillH, cgY + boxH - pillH))
+            }
             let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
 
             ctx.setFillColor(CGColor(red: 0.85, green: 0.18, blue: 0.13, alpha: 0.92))
