@@ -346,6 +346,7 @@ func runSelfTest() -> Never {
         let screenOK = ScreenObserver.shared.hasScreenCapturePermission()
         let axOK = ActionExecutor.shared.hasAccessibilityPermission()
         let speechInfo = await SpeechEngine.checkAvailability()
+        let multiChOK = SpeechEngine.verifyMultiChannelDownmix()
         let bounds = CGDisplayBounds(CGMainDisplayID())
         let somTest = ScreenObserver.shared.testSyntheticSoM()
 
@@ -421,6 +422,7 @@ func runSelfTest() -> Never {
             "syntheticSoMPassed": somTest.passed,
             "windowCoordMappingPassed": somTest.windowCoordPassed,
             "viewportQuotaPassed": viewportQuotaPassed,
+            "multiChannelDownmixPassed": multiChOK,
             "somDebugImagePath": somTest.somImagePath,
             "syntheticElements": somTest.elements.map {
                 ["id": $0.id, "source": $0.source, "role": $0.role, "text": $0.text, "x": $0.x, "y": $0.y]
@@ -431,7 +433,7 @@ func runSelfTest() -> Never {
            let jsonStr = String(data: data, encoding: .utf8) {
             print(jsonStr)
         }
-        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed) ? 0 : 1
+        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed && multiChOK) ? 0 : 1
         sem.signal()
     }
 

@@ -31,6 +31,7 @@ def test_1_swift_self_test() -> None:
     assert data["speechTranscriberAvailable"] is True, "SpeechTranscriber not available"
     assert data["syntheticSoMPassed"] is True, "Synthetic SoM test failed"
     assert data["windowCoordMappingPassed"] is True, "Window coordinate mapping test failed"
+    assert data.get("multiChannelDownmixPassed") is True, "7-ch VPIO mono downmix test failed"
     assert Path(data["somDebugImagePath"]).exists(), "SoM debug image missing"
     print("PASS: Test 1")
 
@@ -2730,11 +2731,55 @@ def test_12_round5_context_routing_viewport_som_and_bench() -> None:
     mock_port = mock_srv.server_address[1]
     threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
 
+    vp_state = {"enrolled": False, "armed": False, "delete_calls": 0}
+
+    class MockJevVoiceprintHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"enrolled": vp_state["enrolled"], "enroll_armed": vp_state["armed"]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path.endswith("/voiceprint/arm"):
+                vp_state["armed"] = True
+                body = json.dumps({"ok": True, "enroll_armed": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_DELETE(self):
+            if self.path.endswith("/voiceprint"):
+                vp_state["enrolled"] = False
+                vp_state["armed"] = False
+                vp_state["delete_calls"] += 1
+                body = json.dumps({"ok": True, "enrolled": False}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    jev_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockJevVoiceprintHandler)
+    jev_port = jev_srv.server_address[1]
+    threading.Thread(target=jev_srv.serve_forever, daemon=True).start()
+
     env = os.environ.copy()
     env["PYTHONPATH"] = str(PY_DIR)
     env["SKYDIVE_VLM_BACKEND"] = "vllm"
     env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
     env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["JEV_HTTP_URL"] = f"http://127.0.0.1:{jev_port}"
     env["SKYDIVE_FAST_GROUND"] = "0"
     env["SKYDIVE_SKILL_CACHE"] = "0"
     env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path_12d)
@@ -2762,9 +2807,11 @@ def test_12_round5_context_routing_viewport_som_and_bench() -> None:
         async def _run_12d() -> None:
             host_ready = asyncio.Event()
             executed_actions: list[dict] = []
+            host_ws_holder: dict[str, Any] = {"ws": None}
 
             async def mock_host() -> None:
                 async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                    host_ws_holder["ws"] = ws
                     await ws.send(json.dumps({"type": "hello", "installed_apps": ["Google Chrome"]}))
                     host_ready.set()
                     while True:
@@ -2822,6 +2869,29 @@ def test_12_round5_context_routing_viewport_som_and_bench() -> None:
                     assert t["summary"] == "after_wait_ok", f"Expected summary 'after_wait_ok', got {t['summary']!r}"
                     assert t["current_step"] == 2 and t["vlm_calls"] == 2
                     assert [a.get("action") for a in executed_actions] == ["click", "wait"]
+
+                    # 12E: toggle_voiceprint while armed cancels/disarms voiceprint cleanly
+                    ws_conn = host_ws_holder["ws"]
+                    assert ws_conn is not None
+                    await ws_conn.send(json.dumps({"type": "toggle_voiceprint"}))
+                    armed_st: dict = {}
+                    for _ in range(30):
+                        armed_st = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if armed_st.get("voiceprint_armed") is True:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert armed_st.get("voiceprint_armed") is True, f"Expected voiceprint_armed=True, got {armed_st}"
+
+                    await ws_conn.send(json.dumps({"type": "toggle_voiceprint"}))
+                    disarmed_st: dict = {}
+                    for _ in range(30):
+                        disarmed_st = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if disarmed_st.get("voiceprint_armed") is False:
+                            break
+                        await asyncio.sleep(0.05)
+                    print(f"12E toggle_voiceprint arm->disarm: armed={armed_st.get('voiceprint_armed')} -> disarmed={disarmed_st.get('voiceprint_armed')}, deletes={vp_state['delete_calls']}")
+                    assert disarmed_st.get("voiceprint_armed") is False, f"Expected voiceprint_armed=False, got {disarmed_st}"
+                    assert vp_state["delete_calls"] >= 1
             finally:
                 host_task.cancel()
                 try:
@@ -2838,6 +2908,8 @@ def test_12_round5_context_routing_viewport_som_and_bench() -> None:
             proc.kill()
         mock_srv.shutdown()
         mock_srv.server_close()
+        jev_srv.shutdown()
+        jev_srv.server_close()
         for p in (dummy_img_12d, str(skill_path_12d)):
             try:
                 os.unlink(p)

@@ -14,6 +14,8 @@ final class SpeechEngine: @unchecked Sendable {
     private var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
     private var speechConverter: AnalyzerInputConverter?
     private var pcmConverter: AVAudioConverter?
+    private var monoFloatFormat: AVAudioFormat?
+    private var didLogSpeechConvertError = false
     private let targetPCMFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: 16000,
@@ -103,6 +105,14 @@ final class SpeechEngine: @unchecked Sendable {
         }
     }
 
+    private func updateAudioConverters(monoFormat: AVAudioFormat, pcmConverter: AVAudioConverter) {
+        stateLock.lock()
+        self.monoFloatFormat = monoFormat
+        self.pcmConverter = pcmConverter
+        self.didLogSpeechConvertError = false
+        stateLock.unlock()
+    }
+
     func start() async throws {
         guard !isRunning else { return }
         guard SpeechTranscriber.isAvailable else {
@@ -158,10 +168,15 @@ final class SpeechEngine: @unchecked Sendable {
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
             throw NSError(domain: "SpeechEngine", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid audio input format"])
         }
-        guard let pcmConv = AVAudioConverter(from: hwFormat, to: targetPCMFormat) else {
+        guard let monoFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let pcmConv = AVAudioConverter(from: monoFmt, to: targetPCMFormat) else {
             throw NSError(domain: "SpeechEngine", code: 4, userInfo: [NSLocalizedDescriptionKey: "Cannot create PCM converter"])
         }
-        self.pcmConverter = pcmConv
+        updateAudioConverters(monoFormat: monoFmt, pcmConverter: pcmConv)
 
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, when in
@@ -213,12 +228,20 @@ final class SpeechEngine: @unchecked Sendable {
         configureVoiceProcessingIfSupported(on: inputNode)
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0,
-              let newConv = AVAudioConverter(from: hwFormat, to: targetPCMFormat) else {
+              let monoFmt = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: hwFormat.sampleRate,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let newConv = AVAudioConverter(from: monoFmt, to: targetPCMFormat) else {
             onStatusChange?("音频设备切换失败，请检查麦克风")
             return
         }
         stateLock.lock()
+        self.monoFloatFormat = monoFmt
         self.pcmConverter = newConv
+        self.didLogSpeechConvertError = false
         stateLock.unlock()
 
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, when in
@@ -285,31 +308,145 @@ final class SpeechEngine: @unchecked Sendable {
         onTranscript?(combined, result.isFinal)
     }
 
+    static func extractMonoFloatBuffer(_ buffer: AVAudioPCMBuffer, monoFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frameCount = buffer.frameLength
+        guard frameCount > 0,
+              let outBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: frameCount),
+              let dst = outBuf.floatChannelData?[0] else {
+            return nil
+        }
+        outBuf.frameLength = frameCount
+        let n = Int(frameCount)
+        let chCount = max(1, Int(buffer.format.channelCount))
+
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            guard let srcPtr = buffer.floatChannelData?[0] else { return nil }
+            if !buffer.format.isInterleaved || chCount == 1 {
+                memcpy(dst, srcPtr, n * MemoryLayout<Float>.size)
+            } else {
+                for i in 0..<n {
+                    dst[i] = srcPtr[i * chCount]
+                }
+            }
+            return outBuf
+
+        case .pcmFormatInt16:
+            guard let srcPtr = buffer.int16ChannelData?[0] else { return nil }
+            let step = buffer.format.isInterleaved ? chCount : 1
+            for i in 0..<n {
+                dst[i] = Float(srcPtr[i * step]) / 32768.0
+            }
+            return outBuf
+
+        default:
+            return nil
+        }
+    }
+
+    static func verifyMultiChannelDownmix() -> Bool {
+        guard let sevenChLayout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 7) else {
+            return false
+        }
+        let sevenChFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48000,
+            interleaved: false,
+            channelLayout: sevenChLayout
+        )
+        guard let monoFmt = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: 48000,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let targetFmt = AVAudioFormat(
+                  commonFormat: .pcmFormatInt16,
+                  sampleRate: 16000,
+                  channels: 1,
+                  interleaved: true
+              ),
+              let inBuf = AVAudioPCMBuffer(pcmFormat: sevenChFmt, frameCapacity: 2048) else {
+            return false
+        }
+        inBuf.frameLength = 2048
+        guard let ch0 = inBuf.floatChannelData?[0] else { return false }
+        for i in 0..<2048 {
+            ch0[i] = Float(0.3 * sin(2.0 * Double.pi * 440.0 * Double(i) / 48000.0))
+        }
+
+        guard let monoBuf = extractMonoFloatBuffer(inBuf, monoFormat: monoFmt),
+              let conv = AVAudioConverter(from: monoFmt, to: targetFmt),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: 1024) else {
+            return false
+        }
+
+        var err: NSError?
+        var provided = false
+        let status = conv.convert(to: outBuf, error: &err) { _, outStatus in
+            if provided {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return monoBuf
+        }
+        guard status != .error, err == nil, outBuf.frameLength > 500,
+              let int16Ptr = outBuf.int16ChannelData?[0] else {
+            return false
+        }
+        var maxAbsSample = 0
+        for i in 0..<Int(outBuf.frameLength) {
+            let v = abs(Int(int16Ptr[i]))
+            if v > maxAbsSample {
+                maxAbsSample = v
+            }
+        }
+        return maxAbsSample > 5000
+    }
+
     private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
         stateLock.lock()
         let muted = isMuted
+        let monoFmt = monoFloatFormat
+        let pcmConv = pcmConverter
         stateLock.unlock()
 
         if muted {
             return
         }
 
-        // Branch A: Feed native macOS SpeechAnalyzer
+        guard let monoFmt = monoFmt,
+              let monoBuf = Self.extractMonoFloatBuffer(buffer, monoFormat: monoFmt) else {
+            return
+        }
+
+        // Branch A: Feed native macOS SpeechAnalyzer with 1-ch Float32 buffer
         if let speechConverter = self.speechConverter, let continuation = self.inputContinuation {
             do {
-                let inputs = try speechConverter.convert(buffer, at: when)
+                let inputs = try speechConverter.convert(monoBuf, at: when)
                 for item in inputs {
                     continuation.yield(item)
                 }
             } catch {
-                // Ignore transient conversion hiccup
+                var shouldLog = false
+                stateLock.lock()
+                if !didLogSpeechConvertError {
+                    didLogSpeechConvertError = true
+                    shouldLog = true
+                }
+                stateLock.unlock()
+                if shouldLog {
+                    fputs("[SpeechEngine] AnalyzerInputConverter error: \(error)\n", stderr)
+                }
             }
         }
 
-        // Branch B: Convert to 16kHz mono int16 PCM and emit 5120-byte (160ms) chunks
-        guard let pcmConv = self.pcmConverter else { return }
-        let ratio = targetPCMFormat.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(max(64, Int(ceil(Double(buffer.frameLength) * ratio)) + 16))
+        // Branch B: Convert 1-ch Float32 to 16kHz mono int16 PCM and emit 5120-byte (160ms) chunks
+        guard let pcmConv = pcmConv else { return }
+        let ratio = targetPCMFormat.sampleRate / monoBuf.format.sampleRate
+        let capacity = AVAudioFrameCount(max(64, Int(ceil(Double(monoBuf.frameLength) * ratio)) + 16))
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetPCMFormat, frameCapacity: capacity) else { return }
 
         var err: NSError?
@@ -321,7 +458,7 @@ final class SpeechEngine: @unchecked Sendable {
             }
             provided = true
             outStatus.pointee = .haveData
-            return buffer
+            return monoBuf
         }
 
         if status == .error || err != nil {

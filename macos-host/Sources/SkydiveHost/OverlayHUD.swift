@@ -3,6 +3,11 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
+private final class KeyableHUDPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
 @MainActor
 final class OverlayHUD: NSObject, NSTextFieldDelegate {
     static let shared = OverlayHUD()
@@ -173,12 +178,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         let x = screenFrame.midX - width / 2
         let y = screenFrame.maxY - height - 12
 
-        panel = NSPanel(
+        panel = KeyableHUDPanel(
             contentRect: NSRect(x: x, y: y, width: width, height: height),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
+        panel.becomesKeyOnlyIfNeeded = true
         panel.level = .floating
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -251,6 +257,8 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         inputField = NSTextField(frame: NSRect(x: 16, y: 12, width: width - 32, height: 24))
         inputField.placeholderString = "测试/备用输入：例如「打开 Antigravity 并输入你好」后按回车..."
         inputField.font = NSFont.systemFont(ofSize: 12)
+        inputField.isEditable = true
+        inputField.isSelectable = true
         inputField.delegate = self
         inputField.target = self
         inputField.action = #selector(handleInputSubmit)
@@ -409,6 +417,14 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         guard !text.isEmpty else { return }
         inputField.stringValue = ""
         onSubmitInstruction?(text)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            handleInputSubmit()
+            return true
+        }
+        return false
     }
 
     func updatePermissions(mic: Bool, screen: Bool, ax: Bool) {

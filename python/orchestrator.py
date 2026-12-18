@@ -1513,7 +1513,7 @@ async def host_ws(ws: WebSocket) -> None:
                         await enqueue_task(text, source="hud")
                 elif mtype == "toggle_voiceprint":
                     try:
-                        if state.voiceprint_enrolled:
+                        if state.voiceprint_enrolled or state.voiceprint_armed:
                             await delete_voiceprint()
                         else:
                             await post_voiceprint_arm()
