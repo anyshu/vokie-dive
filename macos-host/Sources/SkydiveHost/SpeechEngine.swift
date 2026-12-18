@@ -75,6 +75,16 @@ final class SpeechEngine: @unchecked Sendable {
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var lastInputDevicesSignature: String = ""
+    private var isMountingHardware: Bool = false
+    private var suppressConfigChangeUntil: CFAbsoluteTime = 0
+    private var _autoReconfigureCount: Int = 0
+
+    var autoReconfigureCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _autoReconfigureCount
+    }
 
     init() {
         Self.activeInstance = self
@@ -242,6 +252,13 @@ final class SpeechEngine: @unchecked Sendable {
         }
     }
 
+    static func inputDevicesSignature(_ devices: [AudioInputDeviceInfo]) -> String {
+        return devices
+            .filter { !$0.uid.hasPrefix("VPAUAggregateAudioDevice") && !$0.name.contains("CADefaultDeviceAggregate") }
+            .map { "\($0.uid):\($0.channels):\($0.isDefault)" }
+            .joined(separator: "|")
+    }
+
     static func listOutputDevices() -> [AudioOutputDeviceInfo] {
         return enumerateAudioDevices(
             scope: kAudioDevicePropertyScopeOutput,
@@ -407,24 +424,42 @@ final class SpeechEngine: @unchecked Sendable {
         case .devices:
             let inDevs = Self.listInputDevices()
             let outDevs = Self.listOutputDevices()
+            let newSig = Self.inputDevicesSignature(inDevs)
+            let now = CFAbsoluteTimeGetCurrent()
             stateLock.lock()
             let selUID = selectedDeviceUID
             let running = isRunning
+            let mounting = isMountingHardware
+            let suppressUntil = suppressConfigChangeUntil
+            let prevSig = lastInputDevicesSignature
+            let shouldReconfigure = running && !mounting && now >= suppressUntil && newSig != prevSig
+            if shouldReconfigure {
+                lastInputDevicesSignature = newSig
+            }
             stateLock.unlock()
             onDevicesChanged?(inDevs, selUID)
             onOutputDevicesChanged?(outDevs)
-            if running {
+            if shouldReconfigure {
                 scheduleAudioReconfigure()
             }
 
         case .defaultInput:
             let inDevs = Self.listInputDevices()
+            let newSig = Self.inputDevicesSignature(inDevs)
+            let now = CFAbsoluteTimeGetCurrent()
             stateLock.lock()
             let selUID = selectedDeviceUID
             let running = isRunning
+            let mounting = isMountingHardware
+            let suppressUntil = suppressConfigChangeUntil
+            let prevSig = lastInputDevicesSignature
+            let shouldReconfigure = running && selUID.isEmpty && !mounting && now >= suppressUntil && newSig != prevSig
+            if shouldReconfigure {
+                lastInputDevicesSignature = newSig
+            }
             stateLock.unlock()
             onDevicesChanged?(inDevs, selUID)
-            if running && selUID.isEmpty {
+            if shouldReconfigure {
                 scheduleAudioReconfigure()
             }
 
@@ -458,6 +493,12 @@ final class SpeechEngine: @unchecked Sendable {
         }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        if isAECEnabled {
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
+            isAECEnabled = false
+        }
+        engine.reset()
+        engine = AVAudioEngine()
     }
 
     private func buildAndTapInput(on targetEngine: AVAudioEngine) throws -> AVAudioFormat {
@@ -489,12 +530,46 @@ final class SpeechEngine: @unchecked Sendable {
             forName: .AVAudioEngineConfigurationChange,
             object: newEng,
             queue: nil
-        ) { [weak self] _ in
-            self?.scheduleAudioReconfigure()
+        ) { [weak self, weak newEng] _ in
+            guard let self, let newEng else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            let inDevs = Self.listInputDevices()
+            let newSig = Self.inputDevicesSignature(inDevs)
+            self.stateLock.lock()
+            let running = self.isRunning
+            let mounting = self.isMountingHardware
+            let suppressUntil = self.suppressConfigChangeUntil
+            let prevSig = self.lastInputDevicesSignature
+            self.stateLock.unlock()
+
+            guard running else { return }
+            if (mounting || now < suppressUntil) && newEng.isRunning {
+                return
+            }
+            if !newEng.isRunning || newSig != prevSig {
+                if newSig != prevSig {
+                    self.stateLock.lock()
+                    self.lastInputDevicesSignature = newSig
+                    self.stateLock.unlock()
+                }
+                self.scheduleAudioReconfigure()
+            }
         }
     }
 
     private func mountAndStartAudioHardware(reason: String) throws -> String {
+        stateLock.lock()
+        isMountingHardware = true
+        suppressConfigChangeUntil = CFAbsoluteTimeGetCurrent() + 0.85
+        stateLock.unlock()
+        defer {
+            let sig = Self.inputDevicesSignature(Self.listInputDevices())
+            stateLock.lock()
+            isMountingHardware = false
+            lastInputDevicesSignature = sig
+            stateLock.unlock()
+        }
+
         cleanupCurrentAudioEngine()
 
         let selUID = currentSelectedDeviceUID
@@ -524,7 +599,11 @@ final class SpeechEngine: @unchecked Sendable {
                     fputs("[SpeechEngine] VPIO start failed (\(reason)): \(error.localizedDescription); falling back to pure AUHAL input\n", stderr)
                     vpioEng.inputNode.removeTap(onBus: 0)
                     vpioEng.stop()
-                    isAECEnabled = false
+                    if isAECEnabled {
+                        try? vpioEng.inputNode.setVoiceProcessingEnabled(false)
+                        isAECEnabled = false
+                    }
+                    vpioEng.reset()
                 }
             }
 
@@ -718,12 +797,14 @@ final class SpeechEngine: @unchecked Sendable {
     private func takeAndClearPipelineForTeardown() -> (
         continuation: AsyncStream<AnalyzerInput>.Continuation?,
         analyzerTask: Task<Void, Never>?,
-        resultsTask: Task<Void, Never>?
+        resultsTask: Task<Void, Never>?,
+        analyzer: SpeechAnalyzer?
     ) {
         stateLock.lock()
         let cont = inputContinuation
         let aTask = analyzerTask
         let rTask = resultsTask
+        let oldAnalyzer = analyzer
         inputContinuation = nil
         analyzerTask = nil
         resultsTask = nil
@@ -733,7 +814,7 @@ final class SpeechEngine: @unchecked Sendable {
         latestAudioEndTime = .zero
         lastSpeculativeFinalizeTime = .zero
         stateLock.unlock()
-        return (cont, aTask, rTask)
+        return (cont, aTask, rTask, oldAnalyzer)
     }
 
     private func resetPipelineTimelineAndStore(
@@ -769,6 +850,11 @@ final class SpeechEngine: @unchecked Sendable {
         old.continuation?.finish()
         old.analyzerTask?.cancel()
         old.resultsTask?.cancel()
+        if let oldAnalyzer = old.analyzer {
+            Task {
+                await oldAnalyzer.cancelAndFinishNow()
+            }
+        }
 
         let newTranscriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
         let newConverter = try await AnalyzerInputConverter.converter(compatibleWith: [newTranscriber])
@@ -917,9 +1003,18 @@ final class SpeechEngine: @unchecked Sendable {
         return true
     }
 
-    private func setManuallyStopped(_ stopped: Bool) {
+    private func beginStartStateUpdate() -> Bool {
         stateLock.lock()
-        manuallyStopped = stopped
+        manuallyStopped = false
+        _autoReconfigureCount = 0
+        let alreadyRunning = isRunning
+        stateLock.unlock()
+        return alreadyRunning
+    }
+
+    private func incrementAutoReconfigureCount() {
+        stateLock.lock()
+        _autoReconfigureCount += 1
         stateLock.unlock()
     }
 
@@ -955,14 +1050,58 @@ final class SpeechEngine: @unchecked Sendable {
             let locale = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
             let assetStatus = await AssetInventory.status(forModules: [SpeechTranscriber(locale: locale, preset: .progressiveTranscription)])
             if assetStatus == .installed {
+                final class PacketCounter: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var count = 0
+                    func inc() { lock.lock(); count += 1; lock.unlock() }
+                    func value() -> Int { lock.lock(); defer { lock.unlock() }; return count }
+                }
+                let counter = PacketCounter()
+                engine.onAudioPacket160ms = { _ in
+                    counter.inc()
+                }
                 do {
+                    // Phase 1: start -> wait 0.55s -> verify pktPhase1 > 0 -> stop
                     try await engine.start()
                     guard engine.isEngineRunning == true && !engine.isManuallyStopped else {
                         engine.stop(manual: true)
                         return false
                     }
+                    try? await Task.sleep(nanoseconds: 550_000_000)
+                    let pktPhase1 = counter.value()
+                    guard pktPhase1 > 0 else {
+                        fputs("[SpeechEngine] verifyTrueStopAndResume phase1 failed: pktPhase1=\(pktPhase1)\n", stderr)
+                        engine.stop(manual: true)
+                        return false
+                    }
+
                     engine.stop(manual: true)
                     guard !engine.isEngineRunning && engine.isManuallyStopped else {
+                        return false
+                    }
+                    let countAtStop = counter.value()
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    let countAfterStop = counter.value()
+                    guard countAfterStop == countAtStop else {
+                        fputs("[SpeechEngine] verifyTrueStopAndResume leaked packets while stopped: \(countAtStop) -> \(countAfterStop)\n", stderr)
+                        return false
+                    }
+
+                    // Phase 2: resume start -> wait 0.95s -> verify pktPhase2 > 0 and autoReconfigureCount == 0 -> stop
+                    try await engine.start()
+                    guard engine.isEngineRunning == true && !engine.isManuallyStopped else {
+                        engine.stop(manual: true)
+                        return false
+                    }
+                    try? await Task.sleep(nanoseconds: 950_000_000)
+                    let pktPhase2 = counter.value() - countAfterStop
+                    let reconfCount = engine.autoReconfigureCount
+                    engine.stop(manual: true)
+                    guard !engine.isEngineRunning && engine.isManuallyStopped else {
+                        return false
+                    }
+                    guard pktPhase2 > 0 && reconfCount == 0 else {
+                        fputs("[SpeechEngine] verifyTrueStopAndResume phase2 failed: pktPhase2=\(pktPhase2), autoReconfigureCount=\(reconfCount)\n", stderr)
                         return false
                     }
                 } catch {
@@ -976,8 +1115,8 @@ final class SpeechEngine: @unchecked Sendable {
     }
 
     func start() async throws {
-        setManuallyStopped(false)
-        guard !isEngineRunning else { return }
+        let alreadyRunning = beginStartStateUpdate()
+        guard !alreadyRunning else { return }
         guard SpeechTranscriber.isAvailable else {
             throw NSError(domain: "SpeechEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "SpeechTranscriber unavailable"])
         }
@@ -1028,6 +1167,7 @@ final class SpeechEngine: @unchecked Sendable {
 
     private func reconfigureAudioInputAsync() async {
         guard isEngineRunning else { return }
+        incrementAutoReconfigureCount()
         cleanupCurrentAudioEngine()
         do {
             try await rebuildSpeechAnalyzerPipeline(locale: resolvedLocale)
@@ -1044,12 +1184,18 @@ final class SpeechEngine: @unchecked Sendable {
 
     func stop(manual: Bool = true) {
         let wasRunning = beginStopStateUpdate(manual: manual)
+        uninstallAudioHardwareListeners()
         guard wasRunning else { return }
         cleanupCurrentAudioEngine()
         let old = takeAndClearPipelineForTeardown()
         old.continuation?.finish()
         old.analyzerTask?.cancel()
         old.resultsTask?.cancel()
+        if let oldAnalyzer = old.analyzer {
+            Task {
+                await oldAnalyzer.cancelAndFinishNow()
+            }
+        }
     }
 
     private func handleTranscriberResult(_ result: SpeechTranscriber.Result) {
@@ -1191,6 +1337,7 @@ final class SpeechEngine: @unchecked Sendable {
 
     private func snapshotAudioProcessingState() -> (
         muted: Bool,
+        manuallyStopped: Bool,
         monoFmt: AVAudioFormat?,
         pcmConv: AVAudioConverter?,
         speechConv: AnalyzerInputConverter?,
@@ -1198,12 +1345,12 @@ final class SpeechEngine: @unchecked Sendable {
     ) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (isMuted, monoFloatFormat, pcmConverter, speechConverter, inputContinuation)
+        return (isMuted, manuallyStopped, monoFloatFormat, pcmConverter, speechConverter, inputContinuation)
     }
 
     private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
         let snap = snapshotAudioProcessingState()
-        if snap.muted {
+        if snap.muted || snap.manuallyStopped {
             return
         }
 
@@ -1280,6 +1427,10 @@ final class SpeechEngine: @unchecked Sendable {
 
         var packetsToSend: [Data] = []
         stateLock.lock()
+        if manuallyStopped || isMuted {
+            stateLock.unlock()
+            return
+        }
         pcmAccumulator.append(rawBytes)
         while pcmAccumulator.count >= 5120 {
             let chunk = Data(pcmAccumulator.prefix(5120))

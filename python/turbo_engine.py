@@ -1,3 +1,4 @@
+from difflib import SequenceMatcher
 import html
 import json
 import os
@@ -10,6 +11,29 @@ from urllib.parse import quote
 import httpx
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+
+_LEADING_SPOKEN_FILLER_RE = re.compile(
+    r"^(?:(?:嗯+|啊+|呃+|哦+|额+|诶+|哎+|那个啥|那个|就是说|就是|好[的吧呀]?|行[吧的]?)[，,、。\s]+)+"
+)
+_LOCAL_APP_INTENT_RE = re.compile(r"\bapp\b", re.IGNORECASE)
+
+
+def strip_leading_spoken_filler(text: str) -> str:
+    """Strip leading spoken filler prefixes (e.g. '嗯 ，') when followed by real command text."""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    m = _LEADING_SPOKEN_FILLER_RE.match(stripped)
+    if m:
+        rest = stripped[m.end():].strip()
+        if len(rest) >= 2:
+            return rest
+    return stripped
+
+
+def has_explicit_local_app_intent(text: str) -> bool:
+    """Return True when the utterance explicitly asks for a local/desktop app rather than a web page."""
+    return any(k in text for k in ("本机", "本地", "客户端", "桌面版")) or bool(_LOCAL_APP_INTENT_RE.search(text))
 
 _SYS_COMPOUND_OR_GUIDE_MARKERS = (
     "并", "然后", "再", "接着", "之后", "并且",
@@ -199,7 +223,7 @@ def fast_system_shortcut_action(
 ) -> list[dict[str, Any]] | None:
     """Match unambiguous single-intent desktop/browser/media/volume commands in <1ms."""
     _ = frontmost_app
-    raw = instruction.strip()
+    raw = strip_leading_spoken_filler(instruction)
     if not raw:
         return None
     cleaned = raw.rstrip("。！! ").strip()
@@ -276,7 +300,7 @@ def clean_search_query(raw: str) -> str:
 
 
 def parse_bilibili_intent(instruction: str) -> tuple[str, str, bool] | None:
-    inst = instruction.strip()
+    inst = strip_leading_spoken_filler(instruction)
     if not inst:
         return None
     if _BILI_HOME_RE.match(inst):
@@ -297,7 +321,10 @@ def parse_bilibili_intent(instruction: str) -> tuple[str, str, bool] | None:
     return ("search", clean_q, has_followup)
 
 
-_APP_MODIFIER_PREFIX_RE = re.compile(r"^(?:本地的?|电脑版的?|桌面版的?|客户端的?|系统的?|自带的?)\s*", re.IGNORECASE)
+_APP_MODIFIER_PREFIX_RE = re.compile(
+    r"^(?:本机上的?|本机的?|本地上的?|本地的?|电脑版的?|桌面版的?|客户端的?|系统的?|自带的?)\s*",
+    re.IGNORECASE,
+)
 _APP_MODIFIER_SUFFIX_RE = re.compile(r"\s*(?:客户端|桌面版|电脑版|应用|软件|app)$", re.IGNORECASE)
 
 
@@ -331,27 +358,27 @@ def try_zero_observe_preflight(
     recent_scroll: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str] | None:
     """Zero-observe preflight for screen-independent shortcuts, web/Bilibili searches, and single app launches."""
-    sys_fast = fast_system_shortcut_action(instruction, recent_scroll=recent_scroll)
+    inst = strip_leading_spoken_filler(instruction)
+    if not inst:
+        return None
+    sys_fast = fast_system_shortcut_action(inst, recent_scroll=recent_scroll)
     if sys_fast is not None:
         return sys_fast, "sys_fast_route"
 
-    inst = instruction.strip()
-    if not inst:
-        return None
     if any(k in inst for k in ("刚才", "上面", "查到的", "复制的", "记下的")):
         return None
     is_netease_mention = ("网易" in inst) or ("netease" in inst.lower())
     if is_netease_mention:
         explicit_web = any(w in inst.lower() for w in ("网页", "网站", "浏览器", "web"))
         has_subtask = (
-            any(v in inst for v in ("播放", "放一首", "听", "搜索", "搜", "查找", "查", "输入", "点击", "点一下", "双击", "并", "然后", "接着", "再"))
+            any(v in inst for v in ("播放", "放一首", "听", "搜索", "搜", "查找", "查", "输入", "点击", "点一下", "双击", "并", "然后", "接着", "再", "写"))
             or bool(_FOLLOWUP_CONTINUATION_RE.search(inst))
             or any(m in inst for m in _SYS_COMPOUND_OR_GUIDE_MARKERS)
         )
         if not explicit_web and not has_subtask:
             netease_app = find_netease_app(installed_apps)
             if netease_app and re.match(
-                r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(?:本地的?|电脑版的?|桌面版的?|客户端的?)?\s*(?:网易云音乐|网易云|网易|netease\s*music)(?:客户端|桌面版|电脑版|应用|软件|app)?[。！!\s]*$",
+                r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(?:本机上的?|本机的?|本地上的?|本地的?|电脑版的?|桌面版的?|客户端的?)?\s*(?:网易云音乐|网易云|网易|netease\s*music)\s*(?:客户端|桌面版|电脑版|应用|软件|app)?[。！!\s]*$",
                 inst,
                 re.IGNORECASE,
             ):
@@ -447,24 +474,11 @@ def try_zero_observe_preflight(
         target_raw = strip_app_modifiers(m_app.group(1).strip())
         if not target_raw:
             return None
-        installed_lower = {str(a).lower(): str(a) for a in installed_apps}
-        aliases = {
-            "浏览器": installed_lower.get("google chrome", "Safari"),
-            "chrome": installed_lower.get("google chrome", "Google Chrome"),
-            "safari": "Safari",
-            "终端": "Terminal",
-        }
-        matched_app: str | None = None
-        t_low = target_raw.lower()
-        if t_low in aliases:
-            matched_app = aliases[t_low]
-        elif t_low in installed_lower:
-            matched_app = installed_lower[t_low]
-        else:
-            for app_name in sorted((str(a) for a in installed_apps), key=len, reverse=True):
-                if len(app_name) >= 2 and t_low == app_name.lower():
-                    matched_app = app_name
-                    break
+        matched_app = _resolve_app_name(
+            target_raw,
+            [str(a) for a in installed_apps],
+            allow_prefix_in_query=False,
+        )
         if matched_app:
             return (
                 [
@@ -477,7 +491,33 @@ def try_zero_observe_preflight(
     return None
 
 
-def _resolve_app_name(raw_app: str, installed_apps: list[str]) -> str | None:
+def _normalize_app_token(name: str) -> str:
+    return re.sub(r"[\s\-_\.]+", "", name.strip().lower())
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def _resolve_app_name(
+    raw_app: str,
+    installed_apps: list[str],
+    *,
+    allow_prefix_in_query: bool = True,
+) -> str | None:
     cleaned = strip_app_modifiers(raw_app)
     if not cleaned:
         return None
@@ -488,6 +528,11 @@ def _resolve_app_name(raw_app: str, installed_apps: list[str]) -> str | None:
     installed_lower = {a.lower(): a for a in installed_apps}
     aliases = {
         "浏览器": installed_lower.get("google chrome", "Safari"),
+        "谷歌浏览器": installed_lower.get("google chrome", "Google Chrome"),
+        "google浏览器": installed_lower.get("google chrome", "Google Chrome"),
+        "google 浏览器": installed_lower.get("google chrome", "Google Chrome"),
+        "网页": installed_lower.get("google chrome", "Safari"),
+        "默认浏览器": installed_lower.get("google chrome", "Safari"),
         "chrome": installed_lower.get("google chrome", "Google Chrome"),
         "safari": "Safari",
         "终端": "Terminal",
@@ -499,9 +544,39 @@ def _resolve_app_name(raw_app: str, installed_apps: list[str]) -> str | None:
     for app_name in sorted(installed_apps, key=len, reverse=True):
         if len(app_name) >= 2 and lower == app_name.lower():
             return app_name
+
+    norm_q = _normalize_app_token(cleaned)
+    if norm_q:
+        for app_name in sorted(installed_apps, key=len, reverse=True):
+            if _normalize_app_token(app_name) == norm_q:
+                return app_name
+
     for app_name in sorted(installed_apps, key=len, reverse=True):
-        if len(app_name) >= 3 and (lower in app_name.lower() or app_name.lower() in lower):
+        if len(app_name) >= 3 and (
+            lower in app_name.lower()
+            or (allow_prefix_in_query and app_name.lower() in lower)
+        ):
             return app_name
+
+    if len(norm_q) >= 4:
+        scored: list[tuple[float, int, str, str]] = []
+        for app_name in installed_apps:
+            norm_app = _normalize_app_token(app_name)
+            if len(norm_app) < 3:
+                continue
+            dist = _edit_distance(norm_q, norm_app)
+            ratio = SequenceMatcher(None, norm_q, norm_app).ratio()
+            scored.append((ratio, dist, app_name, norm_app))
+        if scored:
+            scored.sort(key=lambda item: (-item[0], item[1], -len(item[2])))
+            best_ratio, best_dist, best_app, best_norm = scored[0]
+            second_ratio = scored[1][0] if len(scored) > 1 else 0.0
+            second_dist = scored[1][1] if len(scored) > 1 else 999
+            if norm_q[0] == best_norm[0] or best_dist <= 1:
+                if (best_dist <= 1 and second_dist > 1) or (
+                    best_ratio >= 0.86 and (best_ratio - second_ratio) >= 0.06
+                ):
+                    return best_app
     return None
 
 

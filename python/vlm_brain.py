@@ -14,12 +14,15 @@ import httpx
 
 from turbo_engine import (
     _EXPLICIT_WEB_SEARCH_MARKERS,
+    _resolve_app_name,
     clean_search_query,
     fast_ground_ui_action,
     fast_system_shortcut_action,
     find_netease_app,
+    has_explicit_local_app_intent,
     parse_bilibili_intent,
     strip_app_modifiers,
+    strip_leading_spoken_filler,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -371,7 +374,7 @@ class VLMBrain:
         history: list[dict[str, Any]],
         screen_info: dict[str, Any],
     ) -> dict[str, Any] | None:
-        inst = instruction.strip()
+        inst = strip_leading_spoken_filler(instruction)
         installed = [str(a) for a in screen_info.get("installed_apps", [])]
         installed_lower = {a.lower(): a for a in installed}
         frontmost = str(screen_info.get("frontmost_app", "")).strip()
@@ -379,6 +382,8 @@ class VLMBrain:
         # Skip fast-route when user references scratchpad/prior task results
         if any(k in inst for k in ("刚才", "上面", "查到的", "复制的", "记下的")):
             return None
+
+        wants_local_app = has_explicit_local_app_intent(inst)
 
         # NetEase Cloud Music
         if "网易" in inst or "netease" in inst.lower() or ("播放" in inst and ("歌" in inst or "音乐" in inst)):
@@ -400,6 +405,9 @@ class VLMBrain:
                     and history[-1].get("result", {}).get("ok") is not False
                 ):
                     return {"action": "done", "summary": f"已打开 {netease_app}"}
+                return None
+
+            if wants_local_app:
                 return None
 
             q = re.sub(
@@ -466,7 +474,7 @@ class VLMBrain:
         m_app = re.match(r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(.+)$", inst)
         if m_app:
             rest_all = re.sub(
-                r"^(?:本地的?|电脑版的?|桌面版的?|客户端的?|系统的?|自带的?)\s*",
+                r"^(?:本机上的?|本机的?|本地上的?|本地的?|电脑版的?|桌面版的?|客户端的?|系统的?|自带的?)\s*",
                 "",
                 m_app.group(1).strip(),
                 flags=re.IGNORECASE,
@@ -476,6 +484,11 @@ class VLMBrain:
 
             aliases = {
                 "浏览器": installed_lower.get("google chrome", "Safari"),
+                "谷歌浏览器": installed_lower.get("google chrome", "Google Chrome"),
+                "google浏览器": installed_lower.get("google chrome", "Google Chrome"),
+                "google 浏览器": installed_lower.get("google chrome", "Google Chrome"),
+                "网页": installed_lower.get("google chrome", "Safari"),
+                "默认浏览器": installed_lower.get("google chrome", "Safari"),
                 "chrome": installed_lower.get("google chrome", "Google Chrome"),
                 "safari": "Safari",
                 "终端": "Terminal",
@@ -492,6 +505,12 @@ class VLMBrain:
                         matched_app = app_name
                         trailing = rest_all[len(app_name):].strip()
                         break
+
+            if matched_app is None and not any(m in rest_all for m in ("并", "然后", "再", "，", ",")):
+                fuzzy_app = _resolve_app_name(rest_all.rstrip("。！! "), installed, allow_prefix_in_query=False)
+                if fuzzy_app:
+                    matched_app = fuzzy_app
+                    trailing = ""
 
             trailing = strip_app_modifiers(trailing)
             if matched_app:

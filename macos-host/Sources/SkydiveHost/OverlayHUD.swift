@@ -242,7 +242,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         permLabel.frame = NSRect(x: 208, y: height - 32, width: 126, height: 18)
         container.addSubview(permLabel)
 
-        micPopUpButton = NSPopUpButton(frame: NSRect(x: 338, y: height - 34, width: 152, height: 22), pullsDown: false)
+        micPopUpButton = NSPopUpButton(frame: NSRect(x: 338, y: height - 34, width: 142, height: 22), pullsDown: false)
         micPopUpButton.controlSize = .small
         micPopUpButton.font = NSFont.systemFont(ofSize: 11)
         micPopUpButton.target = self
@@ -252,20 +252,20 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         voiceprintButton = NSButton(title: "录声纹", target: self, action: #selector(handleVoiceprintClicked))
         voiceprintButton.bezelStyle = .rounded
         voiceprintButton.controlSize = .small
-        voiceprintButton.frame = NSRect(x: 496, y: height - 34, width: 66, height: 22)
+        voiceprintButton.frame = NSRect(x: 486, y: height - 34, width: 66, height: 22)
         container.addSubview(voiceprintButton)
 
         muteButton = NSButton(title: "Mute", target: self, action: #selector(handleMuteClicked))
         muteButton.bezelStyle = .rounded
         muteButton.controlSize = .small
-        muteButton.frame = NSRect(x: 568, y: height - 34, width: 54, height: 22)
+        muteButton.frame = NSRect(x: 558, y: height - 34, width: 54, height: 22)
         container.addSubview(muteButton)
 
         stopButton = NSButton(title: "Stop", target: self, action: #selector(handleStopClicked))
         stopButton.bezelStyle = .rounded
         stopButton.controlSize = .small
         stopButton.contentTintColor = .systemRed
-        stopButton.frame = NSRect(x: 628, y: height - 34, width: 58, height: 22)
+        stopButton.frame = NSRect(x: 618, y: height - 34, width: 68, height: 22)
         container.addSubview(stopButton)
 
         // Row 2: Live transcript
@@ -428,6 +428,12 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     @objc private func handleStopClicked() {
         let targetStopped = !isStopped
+        if !targetStopped && isMuted {
+            isMuted = false
+            muteButton?.title = "Mute"
+            muteMenuItem?.state = .off
+            onToggleMute?(false)
+        }
         applyStoppedUI(targetStopped)
         playFeedbackSound(targetStopped ? "stopped" : "enqueued")
         onSetStopped?(targetStopped)

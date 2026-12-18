@@ -3079,6 +3079,7 @@ def test_13_round6_bestway_parity() -> None:
         is_midflight_steering_command,
     )
     from turbo_engine import fast_system_shortcut_action, try_zero_observe_preflight
+    from vlm_brain import VLMBrain
 
     # 13A-1: classify_utterance_regime unit matrix
     complete_cases = [
@@ -3091,6 +3092,10 @@ def test_13_round6_bestway_parity() -> None:
         "翻页",
         "重做",
         "Open Safari.",
+        "播放第205集",
+        "暂停播放",
+        "打开网页",
+        "打开浏览器",
     ]
     for s in complete_cases:
         r = classify_utterance_regime(s)
@@ -3111,6 +3116,10 @@ def test_13_round6_bestway_parity() -> None:
         "open",
         "search and",
         "点一下",
+        "播放第",
+        "播放",
+        "点播",
+        "放一首",
     ]
     for s in incomplete_cases:
         r = classify_utterance_regime(s)
@@ -3143,11 +3152,40 @@ def test_13_round6_bestway_parity() -> None:
     assert try_zero_observe_preflight("再滑一点", ["Google Chrome"], recent_scroll={"dy": -480, "ts": time.monotonic() - 2.0}) is not None
     assert try_zero_observe_preflight("再滑一点", ["Google Chrome"], recent_scroll={"dy": -480, "ts": time.monotonic() - 20.0}) is None
 
-    for cmd in ("翻页", "重做", "页内查找", "放大页面", "再滑一点"):
+    for cmd in ("翻页", "重做", "页内查找", "放大页面", "再滑一点", "打开网页", "打开浏览器"):
         assert is_actionable_voice_command(cmd, ["Google Chrome"])[0] is True, f"Command rejected: {cmd!r}"
     for steer_txt in ("等一下点第二个", "说错了改成微信", "重新来", "不是这个"):
         assert is_midflight_steering_command(steer_txt)[0] is True, f"Steer rejected: {steer_txt!r}"
     assert is_midflight_steering_command("算了")[0] is False
+
+    # 13D-unit: Spoken filler stripping, browser/webpage launch, fuzzy app match, local NetEase guard
+    pf_bili_filler = try_zero_observe_preflight("嗯 ，打开哔哩哔哩", ["Google Chrome"])
+    assert pf_bili_filler is not None and pf_bili_filler[0][0] == {"action": "open_url", "url": "https://www.bilibili.com"}, pf_bili_filler
+    pf_ref_filler = try_zero_observe_preflight("嗯，刷新页面", ["Google Chrome"])
+    assert pf_ref_filler is not None and pf_ref_filler[0][0] == {"action": "hotkey", "keys": ["cmd", "r"]}, pf_ref_filler
+    pf_scr_filler = try_zero_observe_preflight("那个，往下滑", ["Google Chrome"])
+    assert pf_scr_filler is not None and pf_scr_filler[0][0] == {"action": "scroll", "dy": -480}, pf_scr_filler
+
+    pf_chrome_alias = try_zero_observe_preflight("打开谷歌浏览器", ["Google Chrome"])
+    assert pf_chrome_alias is not None and pf_chrome_alias[0][0] == {"action": "open_app", "name": "Google Chrome"}, pf_chrome_alias
+    pf_web_open = try_zero_observe_preflight("打开网页", ["Google Chrome"])
+    assert pf_web_open is not None and pf_web_open[0][0] == {"action": "open_app", "name": "Google Chrome"}, pf_web_open
+    pf_browser_open = try_zero_observe_preflight("打开浏览器", ["Google Chrome"])
+    assert pf_browser_open is not None and pf_browser_open[0][0] == {"action": "open_app", "name": "Google Chrome"}, pf_browser_open
+
+    pf_dm = try_zero_observe_preflight("打开 Dmagent", ["Google Chrome", "DimAgent", "Xcode"])
+    assert pf_dm is not None and pf_dm[1] == "zero_obs_launch" and pf_dm[0][0] == {"action": "open_app", "name": "DimAgent"}, pf_dm
+
+    test_brain_13d = VLMBrain()
+    assert try_zero_observe_preflight("打开本机上的网易云音乐", ["Google Chrome"]) is None
+    assert test_brain_13d._try_fast_route(
+        "打开本机上的网易云音乐", 1, [], {"installed_apps": ["Google Chrome"], "frontmost_app": "Finder"}
+    ) is None
+    assert test_brain_13d._try_fast_route(
+        "我说的是本地的网易云音乐 App", 1, [], {"installed_apps": ["Google Chrome"], "frontmost_app": "Finder"}
+    ) is None
+    pf_local_netease = try_zero_observe_preflight("打开本机上的网易云音乐", ["Google Chrome", "NeteaseMusic"])
+    assert pf_local_netease is not None and pf_local_netease[0][0] == {"action": "open_app", "name": "NeteaseMusic"}, pf_local_netease
 
     # 13A-2 & 13C: Orchestrator end-to-end with mock VLLM + mock Jev WS + mock Host WS
     dummy_img = "/tmp/skydive_test13.jpg"
@@ -3231,6 +3269,7 @@ def test_13_round6_bestway_parity() -> None:
     jev_loop_box: dict[str, asyncio.AbstractEventLoop] = {}
     jev_conn_box: dict[str, Any] = {"ws": None}
     jev_stop_evt_holder: dict[str, asyncio.Event] = {}
+    jev_received_msgs: list[dict[str, Any]] = []
 
     def _run_mock_jev() -> None:
         async def _serve() -> None:
@@ -3240,8 +3279,12 @@ def test_13_round6_bestway_parity() -> None:
             async def _handler(ws: Any) -> None:
                 jev_conn_box["ws"] = ws
                 try:
-                    async for _ in ws:
-                        pass
+                    async for raw_msg in ws:
+                        if isinstance(raw_msg, str):
+                            try:
+                                jev_received_msgs.append(json.loads(raw_msg))
+                            except Exception:
+                                pass
                 except Exception:
                     pass
 
@@ -3491,6 +3534,43 @@ def test_13_round6_bestway_parity() -> None:
                     assert "sys_fast_route" in t_rep["accel_tags"]
                     assert [a.get("dy") for a in scroll_execs if a.get("action") == "scroll"] == [-480, -480]
                     print(f"13C-4 E2E 15s repeat scroll verified: tags={t_rep['accel_tags']}")
+
+                    # 13D: set_listening(paused=False) resets Jev VAD & resumes voice execution
+                    await ws_conn.send(json.dumps({"type": "set_listening", "paused": True}))
+                    for _ in range(30):
+                        st_p = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if st_p.get("listening_paused") is True:
+                            break
+                        await asyncio.sleep(0.03)
+                    assert st_p.get("listening_paused") is True
+
+                    resets_before = sum(1 for m in jev_received_msgs if m.get("type") == "reset")
+                    await ws_conn.send(json.dumps({"type": "set_listening", "paused": False}))
+                    for _ in range(30):
+                        st_r = (await client.get("http://127.0.0.1:18762/status")).json()
+                        resets_now = sum(1 for m in jev_received_msgs if m.get("type") == "reset")
+                        if st_r.get("listening_paused") is False and resets_now > resets_before:
+                            break
+                        await asyncio.sleep(0.03)
+                    assert st_r.get("listening_paused") is False
+                    assert sum(1 for m in jev_received_msgs if m.get("type") == "reset") > resets_before, (
+                        f"Expected set_listening(paused=False) to send reset to Jev WS, msgs={jev_received_msgs}"
+                    )
+
+                    await ws_conn.send(json.dumps({"type": "asr", "text": "嗯 ，打开哔哩哔哩", "is_final": True}))
+                    st_after_resume: dict[str, Any] = {}
+                    for _ in range(40):
+                        st_after_resume = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if any("打开哔哩哔哩" in h.get("instruction", "") for h in st_after_resume.get("completed_history", [])):
+                            break
+                        await asyncio.sleep(0.05)
+                    t_resumed_bili = next(
+                        (h for h in st_after_resume.get("completed_history", []) if "打开哔哩哔哩" in h.get("instruction", "")),
+                        None,
+                    )
+                    assert t_resumed_bili is not None, f"Voice command after resume did not execute: {st_after_resume}"
+                    assert t_resumed_bili["status"] == "completed" and t_resumed_bili["vlm_calls"] == 0, t_resumed_bili
+                    print(f"13D set_listening resume reset + spoken filler preflight verified: {t_resumed_bili}")
             finally:
                 host_task.cancel()
                 try:

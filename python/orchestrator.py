@@ -20,6 +20,7 @@ from turbo_engine import (
     SkillCache,
     _resolve_app_name,
     find_netease_app,
+    has_explicit_local_app_intent,
     headless_web_lookup,
     parse_compound_lookup_and_write,
     try_zero_observe_preflight,
@@ -394,7 +395,7 @@ COMMAND_VERBS = (
     "继续", "确认", "取消", "大声", "小声", "全屏", "最大化", "最小化",
     "分屏", "左半屏", "右半屏", "居中",
 )
-BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击", "打开网页", "打开浏览器"}
+BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击"}
 
 _TRAILING_PAUSE_PUNCT = frozenset("，,、：:；;…")
 _TERMINAL_PUNCT = frozenset("。！？!?")
@@ -412,10 +413,10 @@ _FILLER_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _ALWAYS_DANGLING_SUFFIX_RE = re.compile(
-    r"(?:帮我|给我|帮|把|将|(?<![收找看做得遇回想听达提])到|在|往|从|向|对|给|让|叫|使|拿|用|按|改成|改为|换成|变成|设为|调成|的|地|得|着)$"
+    r"(?:帮我|给我|帮|把|将|(?<![收找看做得遇回想听达提])到|在|往|从|向|对|给|让|叫|使|拿|用|按|改成|改为|换成|变成|设为|调成|的|地|得|着|第)$"
 )
 _DANGLING_CN_VERB_SUFFIX_RE = re.compile(
-    r"(?:打开|开启|启动|关闭|删除|删掉|移除|卸载|安装|下载|发送|发给|传给|搜索|查找|查一下|查|查看|看一下|计算|算一下|新建|创建|复制|粘贴|移动|点击|点一下|输入|保存|写入|修改|调整|设置)$"
+    r"(?:打开|开启|启动|关闭|删除|删掉|移除|卸载|安装|下载|发送|发给|传给|搜索|查找|查一下|查|查看|看一下|计算|算一下|新建|创建|复制|粘贴|移动|点击|点一下|输入|保存|写入|修改|调整|设置|播放|点播|放一首)$"
 )
 _EN_DANGLING_SUFFIX_RE = re.compile(
     r"\b(?:open|launch|start|close|search|find|lookup|delete|remove|send|change|set|create|click|type|run|execute|calculate|compute|move|copy|save|write|to|in|on|at|for|from|by|about|into|onto|of|the|a|an|my|this|that|these|those)$",
@@ -441,6 +442,10 @@ _COMPLETE_SINGLE_PHRASES_RE = (
     r"下一个标签页|切到下一个标签|上一个标签页|切到上一个标签|恢复关闭的标签页|恢复刚关的网页|"
     r"算了|不要了|不用了|别弄了|取消吧|还是算了|"
     r"stop|cancel|pause|resume|refresh|reload|back|done|yes|ok|undo|redo|page up|page down|never mind|scratch that)"
+)
+_COMPLETE_SINGLE_FULL_RE = re.compile(
+    rf"^(?:请|帮我|给我|帮|麻烦你|麻烦|(?:please|can you|could you)\s*)*{_COMPLETE_SINGLE_PHRASES_RE}$",
+    re.IGNORECASE,
 )
 _COMPLETE_COMMAND_RE = re.compile(
     rf"^(?:(?:请|帮我|给我|帮|麻烦你|麻烦|(?:please|can you|could you)\s*)*{_COMPLETE_SINGLE_PHRASES_RE}"
@@ -535,6 +540,8 @@ def classify_utterance_regime(text: str, is_final: bool = False) -> str:
         or _EN_DANGLING_SUFFIX_RE.search(core)
     ):
         return "incomplete"
+    if _COMPLETE_SINGLE_FULL_RE.match(core):
+        return "complete"
     m_verb = _DANGLING_CN_VERB_SUFFIX_RE.search(core)
     if m_verb is not None:
         prefix_before_verb = core[:m_verb.start()].strip()
@@ -861,6 +868,7 @@ async def maybe_speculative_prewarm(partial_text: str) -> None:
         return
 
     raw_stripped = partial_text.strip()
+    wants_local_app = has_explicit_local_app_intent(raw_stripped)
     if any(k in raw_stripped for k in ("打开网易", "网易云")):
         explicit_web = any(w in raw_stripped.lower() for w in ("网页", "网站", "浏览器", "web"))
         netease_app = find_netease_app(state.installed_apps)
@@ -881,6 +889,8 @@ async def maybe_speculative_prewarm(partial_text: str) -> None:
                                 timeout=5.0,
                             )
             return
+        if wants_local_app and not netease_app:
+            return
         if (not netease_app or explicit_web) and (state.last_prewarm_app != "__netease_web__" or (now - state.last_prewarm_ts) >= 15.0):
             if not state.prewarm_lock.locked():
                 async with state.prewarm_lock:
@@ -898,7 +908,7 @@ async def maybe_speculative_prewarm(partial_text: str) -> None:
             return
 
     m = re.match(
-        r"^(?:哈喽|哈罗|你好|请|帮我|[，,\s])*(?:打开|启动|切到|切换到)\s*(?:本地的?|电脑版的?|桌面版的?|客户端的?)?\s*(.+)$",
+        r"^(?:哈喽|哈罗|你好|请|帮我|[，,\s])*(?:打开|启动|切到|切换到)\s*(?:本机上的?|本机的?|本地上的?|本地的?|电脑版的?|桌面版的?|客户端的?)?\s*(.+)$",
         raw_stripped,
         flags=re.IGNORECASE,
     )
@@ -1241,8 +1251,8 @@ async def task_runner_loop() -> None:
                     task.status = "cancelled"
                     break
 
-                if obs.get("installed_apps") and not state.installed_apps:
-                    state.installed_apps = list(obs["installed_apps"])
+                if obs.get("installed_apps"):
+                    state.installed_apps = [str(a) for a in obs["installed_apps"]]
 
                 last_frontmost_app = str(obs.get("frontmost_app", "Unknown"))
                 screenshot_path = obs.get("screenshot_path")
@@ -1527,6 +1537,30 @@ async def task_runner_loop() -> None:
                                     "Window focus or frame changed (stale_observation); action was NOT executed. "
                                     "Re-observe live UI and re-ground coordinates on the next step.",
                                 )
+                            elif (
+                                act_name == "open_app"
+                                and isinstance(result_obj, dict)
+                                and result_obj.get("ok") is False
+                            ):
+                                err_str = str(result_obj.get("error", "")).lower()
+                                if any(
+                                    k in err_str
+                                    for k in (
+                                        "unable to find",
+                                        "not found",
+                                        "not installed",
+                                        "no application",
+                                        "找不到",
+                                        "未安装",
+                                        "does not exist",
+                                    )
+                                ):
+                                    result_obj = dict(result_obj)
+                                    result_obj.setdefault(
+                                        "note",
+                                        "App not found/installed. Do NOT retry case variants of this same app name; "
+                                        "pick an exact name from Installed Apps, use Spotlight (cmd+space), or return done explaining it is not installed.",
+                                    )
 
                             executed_in_step += 1
                             prev_exec_result = result_obj if isinstance(result_obj, dict) else None
@@ -1982,6 +2016,13 @@ async def host_ws(ws: WebSocket) -> None:
                     else:
                         state.last_committed_norm = ""
                         state.last_stop_ts = 0.0
+                        state.incomplete_hold_until = 0.0
+                        state.in_speech = False
+                        state.speech_prob = 0.0
+                        if state.jev_ws is not None:
+                            with contextlib.suppress(Exception):
+                                await state.jev_ws.send(json.dumps({"type": "reset"}))
+                        print("[orchestrator] Listening resumed (set_listening paused=False)", flush=True)
                     await broadcast_hud_state(force=True)
                 elif mtype == "set_mode":
                     if data.get("cursorless") is not None:

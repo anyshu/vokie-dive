@@ -240,7 +240,11 @@ final class ActionExecutor {
 
     private func stripAppModifiers(_ raw: String) -> String {
         var cur = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefixes = ["本地的", "本地", "电脑版的", "电脑版", "桌面版的", "桌面版", "客户端的", "客户端", "系统的", "系统", "自带的", "自带"]
+        let prefixes = [
+            "本机上的", "本机的", "本机", "本地上的", "本地的", "本地",
+            "电脑版的", "电脑版", "桌面版的", "桌面版", "客户端的", "客户端",
+            "系统的", "系统", "自带的", "自带"
+        ]
         let suffixes = ["客户端", "桌面版", "电脑版", "应用", "软件", "app", "APP"]
         var changed = true
         while changed {
@@ -264,35 +268,79 @@ final class ActionExecutor {
     private func openApp(name: String, waitSettle: Bool = false) async -> [String: Any] {
         let cleanedName = stripAppModifiers(name)
         let lower = cleanedName.lowercased()
-        let installed = ScreenObserver.shared.installedApps
 
         // Smart alias handling
         if lower.contains("网易") || lower.contains("netease") {
-            if let app = installed.first(where: { $0.lowercased().contains("netease") }) {
-                return await runOpenProcess(args: ["-a", app], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(app))")
-            }
-            if let app = installed.first(where: { $0.contains("网易") }) {
-                return await runOpenProcess(args: ["-a", app], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(app))")
+            if let resolved = SpeechContextCatalog.resolveApp(named: "网易云音乐")
+                ?? SpeechContextCatalog.resolveApp(named: "NeteaseMusic") {
+                return await runOpenProcess(
+                    args: ["-a", resolved.bundlePath],
+                    minWaitMs: 350,
+                    maxWaitMs: 1600,
+                    waitSettle: waitSettle,
+                    label: "open_app(\(resolved.displayName))"
+                )
             }
             for candidatePath in ["/Applications/NeteaseMusic.app", NSHomeDirectory() + "/Applications/NeteaseMusic.app"] {
                 if FileManager.default.fileExists(atPath: candidatePath) {
-                    return await runOpenProcess(args: ["-a", candidatePath], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(candidatePath))")
+                    return await runOpenProcess(
+                        args: ["-a", candidatePath],
+                        minWaitMs: 350,
+                        maxWaitMs: 1600,
+                        waitSettle: waitSettle,
+                        label: "open_app(NeteaseMusic)"
+                    )
                 }
             }
             return await openURL("https://music.163.com", waitSettle: waitSettle)
         }
 
         if lower == "浏览器" || lower == "browser" || lower == "chrome" || lower == "谷歌浏览器" {
-            let target = installed.contains("Google Chrome") ? "Google Chrome" : "Safari"
-            return await runOpenProcess(args: ["-a", target], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(target))")
+            if let resolved = SpeechContextCatalog.resolveApp(named: "Google Chrome")
+                ?? SpeechContextCatalog.resolveApp(named: "Safari") {
+                return await runOpenProcess(
+                    args: ["-a", resolved.bundlePath],
+                    minWaitMs: 350,
+                    maxWaitMs: 1600,
+                    waitSettle: waitSettle,
+                    label: "open_app(\(resolved.displayName))"
+                )
+            }
+            return await runOpenProcess(
+                args: ["-a", "Safari"],
+                minWaitMs: 350,
+                maxWaitMs: 1600,
+                waitSettle: waitSettle,
+                label: "open_app(Safari)"
+            )
         }
 
-        if let matched = installed.first(where: { $0.caseInsensitiveCompare(cleanedName) == .orderedSame })
-            ?? installed.first(where: { $0.localizedCaseInsensitiveContains(cleanedName) }) {
-            return await runOpenProcess(args: ["-a", matched], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(matched))")
+        if let resolved = SpeechContextCatalog.resolveApp(named: cleanedName) {
+            return await runOpenProcess(
+                args: ["-a", resolved.bundlePath],
+                minWaitMs: 350,
+                maxWaitMs: 1600,
+                waitSettle: waitSettle,
+                label: "open_app(\(resolved.displayName))"
+            )
         }
 
-        return await runOpenProcess(args: ["-a", cleanedName], minWaitMs: 350, maxWaitMs: 1600, waitSettle: waitSettle, label: "open_app(\(cleanedName))")
+        let res = await runOpenProcess(
+            args: ["-a", cleanedName],
+            minWaitMs: 350,
+            maxWaitMs: 1600,
+            waitSettle: waitSettle,
+            label: "open_app(\(cleanedName))"
+        )
+        if (res["ok"] as? Bool) != true {
+            let closest = SpeechContextCatalog.closestAppNames(to: cleanedName, limit: 5)
+            let hint = closest.isEmpty ? "none" : closest.joined(separator: ", ")
+            return [
+                "ok": false,
+                "error": "App '\(cleanedName)' not installed. Closest installed apps: [\(hint)]. Do NOT retry '\(cleanedName)'."
+            ]
+        }
+        return res
     }
 
     private func openURL(_ urlString: String, waitSettle: Bool = false) async -> [String: Any] {

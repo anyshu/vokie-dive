@@ -500,6 +500,24 @@ func runSelfTest() -> Never {
             && catalogStrings.count <= 120
             && !ScreenObserver.shared.installedApps.isEmpty
 
+        var appBundleResolutionPassed = SpeechContextCatalog.resolveApp(named: "备忘录")?.bundlePath.hasSuffix("/Notes.app") == true
+        if let calcTarget = SpeechContextCatalog.resolveApp(named: "Calculator") {
+            let calcTypo = SpeechContextCatalog.resolveApp(named: "Clculator")
+            appBundleResolutionPassed = appBundleResolutionPassed && (calcTypo?.bundlePath == calcTarget.bundlePath)
+        }
+        if let dimTarget = SpeechContextCatalog.resolveApp(named: "DimAgent") {
+            let typoResolved = SpeechContextCatalog.resolveApp(named: "Dmagent")
+            let spacedResolved = SpeechContextCatalog.resolveApp(named: "dim agent")
+            appBundleResolutionPassed = appBundleResolutionPassed
+                && typoResolved?.bundlePath == dimTarget.bundlePath
+                && spacedResolved?.bundlePath == dimTarget.bundlePath
+        }
+        if let neteaseTarget = SpeechContextCatalog.resolveApp(named: "NeteaseMusic") {
+            let zhResolved = SpeechContextCatalog.resolveApp(named: "网易云音乐")
+            appBundleResolutionPassed = appBundleResolutionPassed
+                && zhResolved?.bundlePath == neteaseTarget.bundlePath
+        }
+
         let redactedWithPlaceholder = ScreenObserver.sanitizeAXLabel(
             role: "AXSecureTextField",
             subrole: nil,
@@ -584,6 +602,7 @@ func runSelfTest() -> Never {
             "micSwitchPipelinePassed": switchOK,
             "trueStopStartPassed": trueStopOK,
             "speechContextCatalogPassed": speechContextCatalogPassed,
+            "appBundleResolutionPassed": appBundleResolutionPassed,
             "secureFieldRedactionPassed": secureFieldRedactionPassed,
             "staleObservationGuardPassed": staleObservationGuardPassed,
             "audioInputDevicesCount": inputDevices.count,
@@ -609,6 +628,7 @@ func runSelfTest() -> Never {
             && switchOK
             && trueStopOK
             && speechContextCatalogPassed
+            && appBundleResolutionPassed
             && secureFieldRedactionPassed
             && staleObservationGuardPassed
         ) ? 0 : 1

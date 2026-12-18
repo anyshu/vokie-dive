@@ -180,6 +180,11 @@ def _eval_offline_routing() -> list[dict[str, Any]]:
         "打开 Chrome": classify_utterance_regime("打开 Chrome"),
         "打开 Chrome 然后": classify_utterance_regime("打开 Chrome 然后"),
         "打开": classify_utterance_regime("打开"),
+        "播放第": classify_utterance_regime("播放第"),
+        "播放": classify_utterance_regime("播放"),
+        "播放第205集": classify_utterance_regime("播放第205集"),
+        "打开网页": classify_utterance_regime("打开网页"),
+        "打开浏览器": classify_utterance_regime("打开浏览器"),
         "打开 github.": classify_utterance_regime("打开 github."),
         "打开「设置": classify_utterance_regime("打开「设置"),
         "今天天气不错": classify_utterance_regime("今天天气不错"),
@@ -188,11 +193,72 @@ def _eval_offline_routing() -> list[dict[str, Any]]:
         regime_checks["打开 Chrome"] == "complete"
         and regime_checks["打开 Chrome 然后"] == "incomplete"
         and regime_checks["打开"] == "incomplete"
+        and regime_checks["播放第"] == "incomplete"
+        and regime_checks["播放"] == "incomplete"
+        and regime_checks["播放第205集"] == "complete"
+        and regime_checks["打开网页"] == "complete"
+        and regime_checks["打开浏览器"] == "complete"
         and regime_checks["打开 github."] == "incomplete"
         and regime_checks["打开「设置"] == "incomplete"
         and regime_checks["今天天气不错"] == "neutral"
     )
     cases.append(("case_13_tri_regime_endpointing", ok13, regime_checks))
+
+    # 14: Spoken filler stripping & browser/webpage launch
+    r14_bili = try_zero_observe_preflight("嗯 ，打开哔哩哔哩", apps)
+    r14_ref = try_zero_observe_preflight("嗯，刷新页面", apps)
+    r14_scr = try_zero_observe_preflight("那个，往下滑", apps)
+    r14_chrome = try_zero_observe_preflight("打开谷歌浏览器", apps)
+    r14_browser = try_zero_observe_preflight("打开浏览器", apps)
+    r14_web = try_zero_observe_preflight("打开网页", apps)
+    ok14 = (
+        r14_bili is not None and r14_bili[0][0] == {"action": "open_url", "url": "https://www.bilibili.com"}
+        and r14_ref is not None and r14_ref[0][0] == {"action": "hotkey", "keys": ["cmd", "r"]}
+        and r14_scr is not None and r14_scr[0][0] == {"action": "scroll", "dy": -480}
+        and r14_chrome is not None and r14_chrome[0][0] == {"action": "open_app", "name": "Google Chrome"}
+        and r14_browser is not None and r14_browser[0][0] == {"action": "open_app", "name": "Google Chrome"}
+        and r14_web is not None and r14_web[0][0] == {"action": "open_app", "name": "Google Chrome"}
+    )
+    cases.append(
+        (
+            "case_14_spoken_filler_and_browser",
+            ok14,
+            {"bili": r14_bili, "refresh": r14_ref, "scroll": r14_scr, "chrome": r14_chrome, "web": r14_web},
+        )
+    )
+
+    # 15: 1-char fuzzy app matching ("Dmagent" -> "DimAgent")
+    fuzzy_apps = ["Google Chrome", "DimAgent", "Xcode"]
+    r15_dm = try_zero_observe_preflight("打开 Dmagent", fuzzy_apps)
+    ok15 = (
+        r15_dm is not None
+        and r15_dm[1] == "zero_obs_launch"
+        and r15_dm[0][0] == {"action": "open_app", "name": "DimAgent"}
+    )
+    cases.append(("case_15_fuzzy_app_match", ok15, {"result": r15_dm}))
+
+    # 16: Local NetEase Cloud Music protection
+    r16_pf_no_app = try_zero_observe_preflight("打开本机上的网易云音乐", apps)
+    r16_fr_no_app = brain._try_fast_route(
+        "我说的是本地的网易云音乐 App",
+        1,
+        [],
+        {"installed_apps": apps, "frontmost_app": "Google Chrome", "window_title": ""},
+    )
+    r16_pf_with_app = try_zero_observe_preflight("打开本机上的网易云音乐", ["Google Chrome", "NeteaseMusic"])
+    ok16 = (
+        r16_pf_no_app is None
+        and r16_fr_no_app is None
+        and r16_pf_with_app is not None
+        and r16_pf_with_app[0][0] == {"action": "open_app", "name": "NeteaseMusic"}
+    )
+    cases.append(
+        (
+            "case_16_local_netease_guard",
+            ok16,
+            {"pf_no_app": r16_pf_no_app, "fr_no_app": r16_fr_no_app, "pf_with_app": r16_pf_with_app},
+        )
+    )
 
     return [{"name": name, "passed": ok, "detail": detail} for name, ok, detail in cases]
 

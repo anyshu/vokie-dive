@@ -44,6 +44,8 @@ enum SpeechContextCatalog {
         let timestamp: TimeInterval
         let strings: [String]
         let appAliases: [String]
+        let aliasToPath: [String: String]
+        let entries: [(alias: String, path: String)]
     }
 
     private static let lock = NSLock()
@@ -70,44 +72,216 @@ enum SpeechContextCatalog {
         }
     }
 
-    static func contextualStrings() -> [String] {
-        let cached: Snapshot? = {
-            lock.lock()
-            defer { lock.unlock() }
-            return cache
-        }()
-        if let cached {
-            if ProcessInfo.processInfo.systemUptime - cached.timestamp >= 120 {
-                warm()
+    private static func currentSnapshot(forceRefresh: Bool = false) -> Snapshot {
+        if !forceRefresh {
+            let cached: Snapshot? = {
+                lock.lock()
+                defer { lock.unlock() }
+                return cache
+            }()
+            if let cached {
+                if ProcessInfo.processInfo.systemUptime - cached.timestamp >= 120 {
+                    warm()
+                }
+                return cached
             }
-            return cached.strings
         }
         let snapshot = buildSnapshot()
         lock.lock()
         cache = snapshot
         warming = false
         lock.unlock()
-        return snapshot.strings
+        return snapshot
+    }
+
+    static func contextualStrings() -> [String] {
+        return currentSnapshot().strings
     }
 
     static func installedAppAliases() -> [String] {
-        let cached: Snapshot? = {
-            lock.lock()
-            defer { lock.unlock() }
-            return cache
-        }()
-        if let cached {
-            if ProcessInfo.processInfo.systemUptime - cached.timestamp >= 120 {
-                warm()
+        return currentSnapshot().appAliases
+    }
+
+    private static func normalizeCompact(_ text: String) -> String {
+        let lower = text.lowercased()
+        var out = String()
+        out.reserveCapacity(lower.count)
+        for ch in lower {
+            if ch == " " || ch == "-" || ch == "_" || ch == "." || ch == "\t" {
+                continue
             }
-            return cached.appAliases
+            out.append(ch)
         }
-        let snapshot = buildSnapshot()
-        lock.lock()
-        cache = snapshot
-        warming = false
-        lock.unlock()
-        return snapshot.appAliases
+        return out
+    }
+
+    private static func levenshtein(_ lhs: String, _ rhs: String) -> Int {
+        let a = Array(lhs)
+        let b = Array(rhs)
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var prev = Array(0...b.count)
+        var curr = [Int](repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            curr[0] = i
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                curr[j] = min(
+                    prev[j] + 1,
+                    curr[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            swap(&prev, &curr)
+        }
+        return prev[b.count]
+    }
+
+    private static func resolveInSnapshot(_ cleaned: String, snapshot: Snapshot) -> (displayName: String, bundlePath: String)? {
+        let lowerKey = cleaned.lowercased()
+        if let path = snapshot.aliasToPath[lowerKey] {
+            let display = snapshot.entries.first(where: { $0.path == path && $0.alias.lowercased() == lowerKey })?.alias ?? cleaned
+            return (display, path)
+        }
+
+        let normQuery = normalizeCompact(cleaned)
+        guard !normQuery.isEmpty else { return nil }
+
+        if let exactNorm = snapshot.entries.first(where: { normalizeCompact($0.alias) == normQuery }) {
+            return (exactNorm.alias, exactNorm.path)
+        }
+
+        if normQuery.count >= 4 {
+            struct Candidate {
+                let alias: String
+                let path: String
+                let dist: Int
+                let maxLen: Int
+                let similarity: Double
+            }
+            var bestByPath: [String: Candidate] = [:]
+            for entry in snapshot.entries {
+                let normAlias = normalizeCompact(entry.alias)
+                guard !normAlias.isEmpty, abs(normAlias.count - normQuery.count) <= 3 else { continue }
+                let dist = levenshtein(normQuery, normAlias)
+                let maxLen = max(normQuery.count, normAlias.count)
+                let sim = 1.0 - Double(dist) / Double(maxLen)
+                let cand = Candidate(alias: entry.alias, path: entry.path, dist: dist, maxLen: maxLen, similarity: sim)
+                if let existing = bestByPath[entry.path] {
+                    if cand.dist < existing.dist || (cand.dist == existing.dist && cand.similarity > existing.similarity) {
+                        bestByPath[entry.path] = cand
+                    }
+                } else {
+                    bestByPath[entry.path] = cand
+                }
+            }
+            let sorted = bestByPath.values.sorted {
+                if $0.dist != $1.dist { return $0.dist < $1.dist }
+                return $0.similarity > $1.similarity
+            }
+            if let best = sorted.first {
+                let qualifies = (best.dist <= 1) || (best.maxLen >= 7 && best.similarity >= 0.85)
+                let clearlyBetter = sorted.count < 2
+                    || best.dist < sorted[1].dist
+                    || (best.similarity - sorted[1].similarity >= 0.08)
+                if qualifies && clearlyBetter {
+                    return (best.alias, best.path)
+                }
+            }
+        }
+
+        if cleaned.count >= 2 {
+            var matchedEntries: [(alias: String, path: String)] = []
+            var distinctPaths = Set<String>()
+            for entry in snapshot.entries {
+                let normAlias = normalizeCompact(entry.alias)
+                if entry.alias.localizedCaseInsensitiveContains(cleaned) || normAlias.contains(normQuery) {
+                    matchedEntries.append(entry)
+                    distinctPaths.insert(entry.path)
+                }
+            }
+            if distinctPaths.count == 1, let firstMatch = matchedEntries.first {
+                return (firstMatch.alias, firstMatch.path)
+            }
+        }
+
+        return nil
+    }
+
+    static func resolveApp(named query: String) -> (displayName: String, bundlePath: String)? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("/"), trimmed.lowercased().hasSuffix(".app"),
+           FileManager.default.fileExists(atPath: trimmed) {
+            let display = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent
+            return (display, trimmed)
+        }
+        var cleaned = trimmed
+        if cleaned.lowercased().hasSuffix(".app"), cleaned.count > 4 {
+            cleaned = String(cleaned.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !cleaned.isEmpty else { return nil }
+
+        let snap = currentSnapshot()
+        if let resolved = resolveInSnapshot(cleaned, snapshot: snap) {
+            return resolved
+        }
+        if ProcessInfo.processInfo.systemUptime - snap.timestamp > 5.0 {
+            let refreshed = currentSnapshot(forceRefresh: true)
+            return resolveInSnapshot(cleaned, snapshot: refreshed)
+        }
+        return nil
+    }
+
+    static func closestAppNames(to query: String, limit: Int = 5) -> [String] {
+        guard limit > 0 else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normQuery = normalizeCompact(trimmed)
+        let snap = currentSnapshot()
+
+        struct Ranked {
+            let alias: String
+            let path: String
+            let containsRank: Int
+            let dist: Int
+            let lenDiff: Int
+        }
+        var bestByPath: [String: Ranked] = [:]
+        for entry in snap.entries {
+            let normAlias = normalizeCompact(entry.alias)
+            let contains = !trimmed.isEmpty && (
+                entry.alias.localizedCaseInsensitiveContains(trimmed)
+                || (!normQuery.isEmpty && (normAlias.contains(normQuery) || normQuery.contains(normAlias)))
+            )
+            let containsRank = contains ? 0 : 1
+            let dist = normQuery.isEmpty ? normAlias.count : levenshtein(normQuery, normAlias)
+            let lenDiff = abs(normAlias.count - normQuery.count)
+            let item = Ranked(alias: entry.alias, path: entry.path, containsRank: containsRank, dist: dist, lenDiff: lenDiff)
+            if let existing = bestByPath[entry.path] {
+                if (item.containsRank, item.dist, item.lenDiff) < (existing.containsRank, existing.dist, existing.lenDiff) {
+                    bestByPath[entry.path] = item
+                }
+            } else {
+                bestByPath[entry.path] = item
+            }
+        }
+
+        let sorted = bestByPath.values.sorted {
+            if $0.containsRank != $1.containsRank { return $0.containsRank < $1.containsRank }
+            if $0.dist != $1.dist { return $0.dist < $1.dist }
+            if $0.lenDiff != $1.lenDiff { return $0.lenDiff < $1.lenDiff }
+            return $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending
+        }
+
+        var result: [String] = []
+        var seen = Set<String>()
+        for item in sorted {
+            if seen.insert(item.alias.lowercased()).inserted {
+                result.append(item.alias)
+                if result.count >= limit { break }
+            }
+        }
+        return result
     }
 
     private static func localizedPlistKeys() -> [String] {
@@ -124,14 +298,17 @@ enum SpeechContextCatalog {
         let home = NSHomeDirectory()
         let appDirs = [
             "/Applications",
+            home + "/Applications",
             "/Applications/Utilities",
             "/System/Applications",
-            "/System/Applications/Utilities",
-            home + "/Applications"
+            "/System/Applications/Utilities"
         ]
 
         var appAliases = [String]()
         var seenAppAliases = Set<String>()
+        var aliasToPath = [String: String]()
+        var entries = [(alias: String, path: String)]()
+        var seenEntries = Set<String>()
         var terms = [String]()
         var seenTerms = Set<String>()
 
@@ -141,13 +318,21 @@ enum SpeechContextCatalog {
             terms.append(clean)
         }
 
-        func addAlias(_ raw: String?) {
+        func addAlias(_ raw: String?, bundlePath: String) {
             guard let raw else { return }
             var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if name.hasSuffix(".app") {
                 name = String(name.dropLast(4))
             }
-            guard name.count >= 2, name.count <= 48, seenAppAliases.insert(name.lowercased()).inserted else { return }
+            guard name.count >= 2, name.count <= 48 else { return }
+            let lower = name.lowercased()
+            if aliasToPath[lower] == nil {
+                aliasToPath[lower] = bundlePath
+            }
+            if seenEntries.insert("\(lower)|\(bundlePath)").inserted {
+                entries.append((alias: name, path: bundlePath))
+            }
+            guard seenAppAliases.insert(lower).inserted else { return }
             appAliases.append(name)
             addTerm(name)
         }
@@ -160,13 +345,14 @@ enum SpeechContextCatalog {
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for url in items where url.pathExtension == "app" {
-                addAlias(url.deletingPathExtension().lastPathComponent)
+                let bundlePath = url.path
+                addAlias(url.deletingPathExtension().lastPathComponent, bundlePath: bundlePath)
 
                 let plistURL = url.appendingPathComponent("Contents/Info.plist")
                 if let data = try? Data(contentsOf: plistURL),
                    let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-                    addAlias(plist["CFBundleDisplayName"] as? String)
-                    addAlias(plist["CFBundleName"] as? String)
+                    addAlias(plist["CFBundleDisplayName"] as? String, bundlePath: bundlePath)
+                    addAlias(plist["CFBundleName"] as? String, bundlePath: bundlePath)
                 }
 
                 let loctableURL = url.appendingPathComponent("Contents/Resources/InfoPlist.loctable")
@@ -174,8 +360,8 @@ enum SpeechContextCatalog {
                    let table = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
                     for key in localeKeys {
                         if let entry = table[key] as? [String: Any] {
-                            addAlias(entry["CFBundleDisplayName"] as? String)
-                            addAlias(entry["CFBundleName"] as? String)
+                            addAlias(entry["CFBundleDisplayName"] as? String, bundlePath: bundlePath)
+                            addAlias(entry["CFBundleName"] as? String, bundlePath: bundlePath)
                         }
                     }
                 }
@@ -184,8 +370,8 @@ enum SpeechContextCatalog {
                     let stringsURL = url.appendingPathComponent("Contents/Resources/\(lproj)/InfoPlist.strings")
                     if let data = try? Data(contentsOf: stringsURL),
                        let entry = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-                        addAlias(entry["CFBundleDisplayName"] as? String)
-                        addAlias(entry["CFBundleName"] as? String)
+                        addAlias(entry["CFBundleDisplayName"] as? String, bundlePath: bundlePath)
+                        addAlias(entry["CFBundleName"] as? String, bundlePath: bundlePath)
                     }
                 }
             }
@@ -223,7 +409,9 @@ enum SpeechContextCatalog {
         return Snapshot(
             timestamp: ProcessInfo.processInfo.systemUptime,
             strings: Array(terms.prefix(120)),
-            appAliases: sortedApps
+            appAliases: sortedApps,
+            aliasToPath: aliasToPath,
+            entries: entries
         )
     }
 }
@@ -278,11 +466,11 @@ final class ScreenObserver: @unchecked Sendable {
     private var _latestObservationEpoch: UInt64 = 0
     private var _latestObservedPID: pid_t = -1
     private var _latestObservedMode: String = "display"
-    let installedApps: [String]
-
-    private init() {
-        self.installedApps = ScreenObserver.scanInstalledApps()
+    var installedApps: [String] {
+        SpeechContextCatalog.installedAppAliases()
     }
+
+    private init() {}
 
     var latestUIElements: [UIElement] {
         lock.lock()
@@ -340,10 +528,6 @@ final class ScreenObserver: @unchecked Sendable {
             _latestFilter = f
         }
         lock.unlock()
-    }
-
-    private static func scanInstalledApps() -> [String] {
-        return SpeechContextCatalog.installedAppAliases()
     }
 
     static func isWindowObservationStale(
