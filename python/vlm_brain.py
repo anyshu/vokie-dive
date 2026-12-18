@@ -12,7 +12,13 @@ from urllib.parse import quote
 
 import httpx
 
-from turbo_engine import fast_ground_ui_action, fast_system_shortcut_action
+from turbo_engine import (
+    _EXPLICIT_WEB_SEARCH_MARKERS,
+    clean_search_query,
+    fast_ground_ui_action,
+    fast_system_shortcut_action,
+    parse_bilibili_intent,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MODELS_JSON = ROOT_DIR / ".models.json"
@@ -59,6 +65,8 @@ Allowed actions:
 
 Rules:
 - ALWAYS prefer click_id or type_text(id=...) over raw click(x, y) whenever a numbered box covers the target.
+- In click_id or type_text, "id" MUST strictly come from the UI Elements list (1..80). NEVER mistake episode numbers or webpage text numbers (e.g. "204", "72") for a SoM element id.
+- When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.
 - When user asks to show/guide/point out where something is ("在哪", "指给我看", "教我怎么", "先别点"), output {"actions": [{"action": "annotate", "id": <id>, "label": "..."}, {"action": "done", "summary": "已标出位置"}]}.
 - On music/video list rows where play buttons only appear on hover, output {"actions": [{"action": "hover", "id": ...}, {"action": "click_id", "id": ..., "count": 2}]} or hover first.
 - When multiple consecutive actions on the SAME visible screen are obvious (e.g. type_text into id 12 then done), return {"actions": [...]}.
@@ -124,9 +132,33 @@ class VLMBrain:
     def _get_async_http_client(self) -> httpx.AsyncClient:
         if self._async_http_client is None or self._async_http_client.is_closed:
             self._async_http_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=6.0, read=35.0, write=10.0, pool=6.0)
+                timeout=httpx.Timeout(connect=6.0, read=35.0, write=10.0, pool=6.0),
+                limits=httpx.Limits(
+                    max_connections=16,
+                    max_keepalive_connections=8,
+                    keepalive_expiry=120.0,
+                ),
             )
         return self._async_http_client
+
+    async def aensure_loaded(self) -> None:
+        if not self.is_remote:
+            await asyncio.to_thread(self.ensure_loaded)
+            return
+        base_url = self._remote_base_url()
+        api_key = self._remote_api_key()
+        try:
+            resp = await self._get_async_http_client().get(
+                f"{base_url}/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            resp.raise_for_status()
+            models = resp.json().get("data", [])
+            if models and isinstance(models[0], dict) and models[0].get("id"):
+                self._cached_remote_model = str(models[0]["id"])
+                print(f"[vlm_brain] Prewarmed remote pool & discovered model: {self._cached_remote_model}", flush=True)
+        except Exception as exc:
+            print(f"[vlm_brain] Remote pool prewarm skipped ({exc})", flush=True)
 
     async def _resolve_remote_model_async(self) -> str:
         configured = os.environ.get("SKYDIVE_VLM_MODEL", "").strip()
@@ -207,7 +239,7 @@ class VLMBrain:
         self._executor.submit(self._ensure_loaded_on_worker).result()
 
     @staticmethod
-    def _format_ui_elements(elements: list[dict[str, Any]], limit: int = 60) -> str:
+    def _format_ui_elements(elements: list[dict[str, Any]], limit: int = 80) -> str:
         lines = []
         for el in elements[:limit]:
             t = str(el.get("text", "")).replace("\n", " ").strip()
@@ -329,32 +361,49 @@ class VLMBrain:
                     }
                 return None
 
-        # Bilibili search
-        if "哔哩" in inst or "b站" in inst.lower():
-            q = re.sub(
-                r"^(?:请|帮我)?(?:打开(?:网页|浏览器)?(?:去|并)?)?(?:哔哩哔哩|哔哩|B站|b站)(?:搜索|查找|看|找)?\s*",
-                "",
-                inst,
-            ).strip(" ，,。？！?!")
-            if q and step_idx == 1:
-                return {"action": "open_url", "url": f"https://search.bilibili.com/all?keyword={quote(q)}"}
-            if step_idx == 2 and history and history[-1]["action"].get("action") == "open_url":
-                if history[-1].get("result", {}).get("ok") is not False:
-                    return {"action": "done", "summary": f"已在 B 站打开搜索: {q}"}
+        # Bilibili homepage or search
+        bili = parse_bilibili_intent(inst)
+        if bili is not None:
+            kind, clean_q, has_followup = bili
+            if kind == "home":
+                if step_idx == 1:
+                    return {"action": "open_url", "url": "https://www.bilibili.com"}
+                if step_idx == 2 and history and history[-1]["action"].get("action") == "open_url":
+                    if history[-1].get("result", {}).get("ok") is not False:
+                        return {"action": "done", "summary": "已打开哔哩哔哩首页"}
+                return None
+            if kind == "search":
+                if step_idx == 1:
+                    return {"action": "open_url", "url": f"https://search.bilibili.com/all?keyword={quote(clean_q)}"}
+                if has_followup:
+                    return None
+                if step_idx == 2 and history and history[-1]["action"].get("action") == "open_url":
+                    if history[-1].get("result", {}).get("ok") is not False:
+                        return {"action": "done", "summary": f"已在 B 站打开搜索: {clean_q}"}
+                return None
 
-        # Web search
+        # Web search (with Bilibili window-title awareness)
         m_web = re.match(
-            r"^(?:请|帮我)?(?:打开(?:网页|浏览器)[并去]?)?(?:搜索|搜一下|搜一搜|查找|查一下|查询|百度一下)\s*(.+)$",
+            r"^(?:请|帮我)?(?:打开(?:网页|浏览器)[并去]?|上网)?(?:搜索|搜一下|搜一搜|查找|查一下|查询|百度一下)\s*(.+)$",
             inst,
         )
         if m_web:
-            query = m_web.group(1).strip(" ，,。？！?!")
+            query = clean_search_query(m_web.group(1))
             if query:
+                win_title = str(screen_info.get("window_title", "")).lower()
+                explicit_web = any(w in inst.lower() for w in _EXPLICIT_WEB_SEARCH_MARKERS)
+                in_bili_win = ("bilibili" in win_title or "哔哩" in win_title) and not explicit_web
+                target_url = (
+                    f"https://search.bilibili.com/all?keyword={quote(query)}"
+                    if in_bili_win
+                    else f"https://www.bing.com/search?q={quote(query)}"
+                )
+                done_summary = f"已在 B 站打开搜索: {query}" if in_bili_win else f"已打开网页搜索: {query}"
                 if step_idx == 1:
-                    return {"action": "open_url", "url": f"https://www.bing.com/search?q={quote(query)}"}
+                    return {"action": "open_url", "url": target_url}
                 if step_idx == 2 and history and history[-1]["action"].get("action") == "open_url":
                     if history[-1].get("result", {}).get("ok") is not False:
-                        return {"action": "done", "summary": f"已打开网页搜索: {query}"}
+                        return {"action": "done", "summary": done_summary}
 
         # Open installed app (+ optional sub-task)
         m_app = re.match(r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(.+)$", inst)

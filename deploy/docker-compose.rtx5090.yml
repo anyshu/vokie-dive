@@ -18,6 +18,8 @@ services:
       - 0.0.0.0
       - --port
       - "8000"
+      - --dtype
+      - bfloat16
       - --max-model-len
       - "32768"
       - --gpu-memory-utilization
@@ -25,6 +27,10 @@ services:
       - --kv-cache-dtype
       - fp8
       - --enable-prefix-caching
+      - --enable-chunked-prefill
+      - --default-chat-template-kwargs
+      - '{"enable_thinking": false}'
+      - --trust-remote-code
       - --limit-mm-per-prompt
       - '{"image": 2}'
     ipc: host

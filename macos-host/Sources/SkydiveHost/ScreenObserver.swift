@@ -7,7 +7,7 @@ import Foundation
 import ScreenCaptureKit
 import Vision
 
-struct UIElement: Codable {
+struct UIElement: Codable, Sendable {
     let id: Int          // 1-based SoM ID
     let source: String   // "ax" or "ocr"
     let role: String     // "button", "input", "link", "tab", "menu", "text", etc.
@@ -55,7 +55,7 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
     }
 }
 
-final class ScreenObserver {
+final class ScreenObserver: @unchecked Sendable {
     static let shared = ScreenObserver()
 
     private let lock = NSLock()
@@ -465,6 +465,31 @@ final class ScreenObserver {
         return nil
     }
 
+    private func prioritizeAXChildren(_ children: [AXUIElement], captureRect: CGRect) -> [AXUIElement] {
+        var contentContainers: [AXUIElement] = []
+        var middle: [AXUIElement] = []
+        var topChrome: [AXUIElement] = []
+        let minGroupHeight = captureRect.height * 0.35
+
+        for child in children {
+            let role = axStringAttr(child, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" || role == "AXScrollArea" || role == "AXSplitGroup" {
+                contentContainers.append(child)
+            } else if role == "AXGroup" {
+                if let size = axSizeAttr(child, kAXSizeAttribute), size.height > minGroupHeight {
+                    contentContainers.append(child)
+                } else {
+                    middle.append(child)
+                }
+            } else if role == "AXTabGroup" || role == "AXToolbar" {
+                topChrome.append(child)
+            } else {
+                middle.append(child)
+            }
+        }
+        return contentContainers + middle + topChrome
+    }
+
     func extractAXElements(pid: pid_t, captureRect: CGRect) -> [(element: UIElement, ref: AXUIElement)] {
         guard pid > 0, AXIsProcessTrusted(), captureRect.width > 0, captureRect.height > 0 else {
             return []
@@ -503,9 +528,9 @@ final class ScreenObserver {
         var queue: [(el: AXUIElement, depth: Int)] = [(startEl, 0)]
         var head = 0
         var visited = 0
-        let maxVisited = 450
-        let maxDepth = 13
-        let deadline = CFAbsoluteTimeGetCurrent() + 0.32
+        let maxVisited = 700
+        let maxDepth = 16
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.26
         var rawAX: [(element: UIElement, ref: AXUIElement)] = []
 
         while head < queue.count && visited < maxVisited {
@@ -561,7 +586,10 @@ final class ScreenObserver {
                 var childrenRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                    let children = childrenRef as? [AXUIElement] {
-                    for child in children.prefix(55) {
+                    let orderedChildren = (depth <= 4 && children.count > 1)
+                        ? prioritizeAXChildren(children, captureRect: captureRect)
+                        : children
+                    for child in orderedChildren.prefix(55) {
                         if queue.count >= maxVisited { break }
                         queue.append((child, depth + 1))
                     }
@@ -572,10 +600,24 @@ final class ScreenObserver {
         return rawAX
     }
 
-    func mergeElementsWithRefs(
-        ax: [(element: UIElement, ref: AXUIElement)],
+    private func sortByVisualReadingOrder(_ items: inout [(element: UIElement, ref: AXUIElement?)]) {
+        items.sort { a, b in
+            let ay = a.element.y / 16
+            let by = b.element.y / 16
+            if ay != by {
+                return ay < by
+            }
+            return a.element.x < b.element.x
+        }
+    }
+
+    private func mergeElementsCore(
+        ax: [(element: UIElement, ref: AXUIElement?)],
         ocr: [UIElement]
     ) -> (elements: [UIElement], axRefs: [Int: AXUIElement]) {
+        let maxTotal = 80
+        let preferredViewportCap = 68
+
         var dedupAX: [(element: UIElement, ref: AXUIElement?)] = []
         for item in ax {
             let el = item.element
@@ -583,7 +625,7 @@ final class ScreenObserver {
                 abs(existing.element.x - el.x) < 18 && abs(existing.element.y - el.y) < 16
             }
             if !duplicate {
-                dedupAX.append((element: el, ref: item.ref))
+                dedupAX.append(item)
             }
         }
 
@@ -609,18 +651,33 @@ final class ScreenObserver {
         }
 
         var merged = dedupAX + extraOCR
-        merged.sort { a, b in
-            let ay = a.element.y / 16
-            let by = b.element.y / 16
-            if ay != by {
-                return ay < by
+        if merged.count > maxTotal {
+            var viewportOrInput: [(element: UIElement, ref: AXUIElement?)] = []
+            var topChrome: [(element: UIElement, ref: AXUIElement?)] = []
+            for item in merged {
+                let el = item.element
+                if el.y >= 125 || el.role == "input" || el.role == "search" {
+                    viewportOrInput.append(item)
+                } else {
+                    topChrome.append(item)
+                }
             }
-            return a.element.x < b.element.x
+            sortByVisualReadingOrder(&viewportOrInput)
+            sortByVisualReadingOrder(&topChrome)
+
+            var vpCount = min(viewportOrInput.count, preferredViewportCap)
+            let tcCount = min(topChrome.count, maxTotal - vpCount)
+            let remaining = maxTotal - vpCount - tcCount
+            if remaining > 0 && vpCount < viewportOrInput.count {
+                vpCount += min(viewportOrInput.count - vpCount, remaining)
+            }
+            merged = Array(viewportOrInput.prefix(vpCount)) + Array(topChrome.prefix(tcCount))
         }
+        sortByVisualReadingOrder(&merged)
 
         var finalElements: [UIElement] = []
         var finalRefs: [Int: AXUIElement] = [:]
-        for (idx, item) in merged.prefix(60).enumerated() {
+        for (idx, item) in merged.prefix(maxTotal).enumerated() {
             let newID = idx + 1
             let el = item.element
             finalElements.append(UIElement(
@@ -640,60 +697,15 @@ final class ScreenObserver {
         return (finalElements, finalRefs)
     }
 
+    func mergeElementsWithRefs(
+        ax: [(element: UIElement, ref: AXUIElement)],
+        ocr: [UIElement]
+    ) -> (elements: [UIElement], axRefs: [Int: AXUIElement]) {
+        return mergeElementsCore(ax: ax.map { (element: $0.element, ref: Optional($0.ref)) }, ocr: ocr)
+    }
+
     func mergeElements(ax: [UIElement], ocr: [UIElement]) -> [UIElement] {
-        var dedupAX: [UIElement] = []
-        for el in ax {
-            let duplicate = dedupAX.contains { existing in
-                abs(existing.x - el.x) < 18 && abs(existing.y - el.y) < 16
-            }
-            if !duplicate {
-                dedupAX.append(el)
-            }
-        }
-
-        var extraOCR: [UIElement] = []
-        for ocrEl in ocr {
-            if let idx = dedupAX.firstIndex(where: { abs($0.x - ocrEl.x) < 30 && abs($0.y - ocrEl.y) < 22 }) {
-                if dedupAX[idx].text.isEmpty && !ocrEl.text.isEmpty {
-                    let old = dedupAX[idx]
-                    dedupAX[idx] = UIElement(
-                        id: 0,
-                        source: old.source,
-                        role: old.role,
-                        text: String(ocrEl.text.prefix(40)),
-                        x: old.x,
-                        y: old.y,
-                        w: old.w,
-                        h: old.h
-                    )
-                }
-            } else {
-                extraOCR.append(ocrEl)
-            }
-        }
-
-        var merged = dedupAX + extraOCR
-        merged.sort { a, b in
-            let ay = a.y / 16
-            let by = b.y / 16
-            if ay != by {
-                return ay < by
-            }
-            return a.x < b.x
-        }
-
-        return merged.prefix(60).enumerated().map { idx, el in
-            UIElement(
-                id: idx + 1,
-                source: el.source,
-                role: el.role,
-                text: el.text,
-                x: el.x,
-                y: el.y,
-                w: el.w,
-                h: el.h
-            )
-        }
+        return mergeElementsCore(ax: ax.map { (element: $0, ref: nil) }, ocr: ocr).elements
     }
 
     func renderSoMImage(_ image: CGImage, elements: [UIElement]) -> CGImage? {
@@ -926,7 +938,8 @@ final class ScreenObserver {
         withLock { _latestFullResCGImage = capturedCG }
 
         let backend = ProcessInfo.processInfo.environment["SKYDIVE_VLM_BACKEND"]?.lowercased() ?? "mlx"
-        let defaultVlmWidth = (backend == "vllm" || backend == "openai") ? 960 : 768
+        let isRemoteBackend = (backend == "vllm" || backend == "openai")
+        let defaultVlmWidth = isRemoteBackend ? 1280 : 768
         let vlmMaxWidth = Int(ProcessInfo.processInfo.environment["SKYDIVE_VLM_IMAGE_WIDTH"] ?? "") ?? defaultVlmWidth
         let rawDownscaled = downscaleImage(capturedCG, maxWidth: vlmMaxWidth) ?? capturedCG
 
@@ -936,9 +949,12 @@ final class ScreenObserver {
             try? rawData.write(to: URL(fileURLWithPath: rawPath))
         }
 
+        let useFastOCR = ProcessInfo.processInfo.environment["SKYDIVE_OCR_FAST"] == "1"
+        let ocrTask = Task.detached(priority: .userInitiated) {
+            ScreenObserver.shared.runVisionOCROnImage(capturedCG, fast: useFastOCR)
+        }
         let axElements = extractAXElements(pid: frontPID, captureRect: captureRect)
-        let useFastOCR = (axElements.count >= 18) && (ProcessInfo.processInfo.environment["SKYDIVE_OCR_ACCURATE"] != "1")
-        let ocrElements = runVisionOCROnImage(capturedCG, fast: useFastOCR)
+        let ocrElements = await ocrTask.value
         let mergedResult = mergeElementsWithRefs(ax: axElements, ocr: ocrElements)
         let merged = mergedResult.elements
         updateLatestObservation(elements: merged, captureRect: captureRect, axRefs: mergedResult.axRefs, filter: activeFilter)
@@ -947,9 +963,11 @@ final class ScreenObserver {
         let somImage = renderSoMImage(rawDownscaled, elements: merged) ?? rawDownscaled
         let somRep = NSBitmapImageRep(cgImage: somImage)
         var somB64 = ""
+        let maxBytes = isRemoteBackend ? 240_000 : 100_000
+        let fallbackFactor: CGFloat = isRemoteBackend ? 0.64 : 0.56
         if var somData = somRep.representation(using: .jpeg, properties: [.compressionFactor: 0.76]) {
-            if somData.count > 100_000,
-               let slimData = somRep.representation(using: .jpeg, properties: [.compressionFactor: 0.56]) {
+            if somData.count > maxBytes,
+               let slimData = somRep.representation(using: .jpeg, properties: [.compressionFactor: fallbackFactor]) {
                 somData = slimData
             }
             somB64 = somData.base64EncodedString()

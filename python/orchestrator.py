@@ -798,7 +798,11 @@ async def task_runner_loop() -> None:
                 and _normalize_deixis_phrase(working_instruction) in DEIXIS_ACT_PHRASES
             )
             preflight = (
-                try_zero_observe_preflight(working_instruction, state.installed_apps)
+                try_zero_observe_preflight(
+                    working_instruction,
+                    state.installed_apps,
+                    recent_memory=state.session_memory,
+                )
                 if (not state.dry_run and not is_deixis_followup)
                 else None
             )
@@ -832,6 +836,7 @@ async def task_runner_loop() -> None:
                                 "instruction": task.instruction,
                                 "frontmost_app": last_frontmost_app,
                                 "summary": task.summary,
+                                "ts": time.monotonic(),
                             }
                         )
                         if len(state.session_memory) > 5:
@@ -1078,6 +1083,7 @@ async def task_runner_loop() -> None:
                                         "instruction": task.instruction,
                                         "frontmost_app": last_frontmost_app,
                                         "summary": task.summary,
+                                        "ts": time.monotonic(),
                                     }
                                 )
                                 if len(state.session_memory) > 5:
@@ -1241,6 +1247,7 @@ async def task_runner_loop() -> None:
                             "instruction": task.instruction,
                             "frontmost_app": last_frontmost_app,
                             "summary": task.summary,
+                            "ts": time.monotonic(),
                         }
                     )
                     if len(state.session_memory) > 5:
@@ -1335,6 +1342,10 @@ async def on_startup() -> None:
             f"[orchestrator] Using external VLM backend ({brain.backend}) — skipping local MLX VLM preload.",
             flush=True,
         )
+        try:
+            await brain.aensure_loaded()
+        except Exception:
+            pass
     elif os.environ.get("SKYDIVE_PRELOAD_VLM", "1") == "1":
         await asyncio.to_thread(brain.ensure_loaded)
     app.state.bg_tasks = [

@@ -2605,6 +2605,85 @@ def test_11_round4_zero_observe_preflight_and_hot_fallback() -> None:
                 pass
 
 
+def test_12_round5_context_routing_viewport_som_and_bench() -> None:
+    print("\n=== Test 12: Round 5 Context Routing, 80-Elem Viewport SoM, Out-of-Bounds Heal & bench_vlm ===")
+    from urllib.parse import quote
+    from turbo_engine import try_zero_observe_preflight
+    from vlm_brain import VLMBrain
+
+    apps = ["Google Chrome", "Safari", "Antigravity"]
+    fanren_url = f"https://search.bilibili.com/all?keyword={quote('凡人修仙传')}"
+    quantum_bing = f"https://www.bing.com/search?q={quote('量子计算')}"
+
+    # 12A: Bilibili homepage, context-aware search, clean keyword extraction & compound guard
+    pf_home = try_zero_observe_preflight("打开哔哩哔哩网页", apps)
+    assert pf_home is not None and pf_home[1] == "zero_obs_launch"
+    assert pf_home[0][0] == {"action": "open_url", "url": "https://www.bilibili.com"}
+
+    bili_mem = [
+        {
+            "instruction": "打开哔哩哔哩网页",
+            "frontmost_app": "",
+            "summary": "已打开哔哩哔哩首页",
+            "ts": time.monotonic(),
+        }
+    ]
+    pf_ctx = try_zero_observe_preflight("搜索《凡人修仙传》", apps, recent_memory=bili_mem)
+    assert pf_ctx is not None and pf_ctx[1] == "context_site_search"
+    assert pf_ctx[0][0] == {"action": "open_url", "url": fanren_url}
+
+    pf_clean = try_zero_observe_preflight("在哔哩哔哩搜索凡人修仙传", apps)
+    assert pf_clean is not None and pf_clean[1] == "zero_obs_launch"
+    assert pf_clean[0][0] == {"action": "open_url", "url": fanren_url}
+
+    compound_inst = "在哔哩哔哩搜索凡人修仙传并点击播放最新一集"
+    assert try_zero_observe_preflight(compound_inst, apps) is None
+    brain = VLMBrain()
+    fr_step1 = brain._try_fast_route(
+        compound_inst,
+        1,
+        [],
+        {"installed_apps": apps, "frontmost_app": "Google Chrome", "window_title": ""},
+    )
+    assert fr_step1 == {"action": "open_url", "url": fanren_url}
+    fr_step2 = brain._try_fast_route(
+        compound_inst,
+        2,
+        [{"step": 1, "action": fr_step1, "result": {"ok": True}}],
+        {"installed_apps": apps, "frontmost_app": "Google Chrome", "window_title": "Bilibili"},
+    )
+    assert fr_step2 is None, f"Expected Step 2 fast_route to yield to VLM, got {fr_step2}"
+
+    pf_cold = try_zero_observe_preflight("搜索量子计算", apps, recent_memory=[])
+    assert pf_cold is not None and pf_cold[1] == "zero_obs_launch"
+    assert pf_cold[0][0] == {"action": "open_url", "url": quantum_bing}
+
+    elems_80 = [
+        {"id": i, "source": "ax", "role": "button", "text": f"B{i}", "x": 100, "y": 200}
+        for i in range(1, 81)
+    ]
+    formatted_80 = brain._format_ui_elements(elems_80)
+    assert "[80]" in formatted_80, "Expected _format_ui_elements default limit >= 80"
+
+    # 12B: SkydiveHost --self-test viewportQuotaPassed
+    res_host = subprocess.run([str(HOST_BIN), "--self-test"], capture_output=True, text=True, check=True)
+    host_data = json.loads(res_host.stdout)
+    assert host_data.get("viewportQuotaPassed") is True, f"Expected viewportQuotaPassed=True, got {host_data}"
+
+    # 12C: bench_vlm.py --offline --json
+    res_bench = subprocess.run(
+        [sys.executable, str(PY_DIR / "bench_vlm.py"), "--offline", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bench.returncode == 0, f"bench_vlm offline failed ({res_bench.returncode}): {res_bench.stdout} {res_bench.stderr}"
+    bench_data = json.loads(res_bench.stdout)
+    print("12C bench_vlm --offline:", json.dumps({k: bench_data[k] for k in ("routing_passed", "routing_total", "viewport_quota_passed", "sse_passed", "all_passed")}))
+    assert bench_data.get("all_passed") is True
+    print("PASS: Test 12")
+
+
 if __name__ == "__main__":
     test_1_swift_self_test()
     test_2_jev_worker()
@@ -2617,4 +2696,5 @@ if __name__ == "__main__":
     test_9_round2_deixis_cursorless_and_multistep_skill()
     test_10_round3_dry_run_telemetry_and_mcp()
     test_11_round4_zero_observe_preflight_and_hot_fallback()
-    print("\nALL 11 TESTS PASSED!")
+    test_12_round5_context_routing_viewport_som_and_bench()
+    print("\nALL 12 TESTS PASSED!")

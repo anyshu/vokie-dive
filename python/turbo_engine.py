@@ -173,9 +173,63 @@ def fast_system_shortcut_action(instruction: str) -> list[dict[str, Any]] | None
     return [act, {"action": "done", "summary": summary}]
 
 
+_FOLLOWUP_CONTINUATION_RE = re.compile(
+    r"(?:并点击|并播放|并打开|然后|接着|再点|再播放|播放最新|最新一集|第一集|第\s*\d+\s*[集话])"
+)
+_BILI_CONTINUATION_SPLIT_RE = re.compile(
+    r"(?:并点击|并播放|并打开|然后|接着|再点|再播放|播放最新|最新一集|第一集|第\s*\d+\s*[集话]|[,，]|并(?:点|看|选|播|放))"
+)
+_BILI_HOME_RE = re.compile(
+    r"^(?:请|帮我)?(?:打开|去|到|进入|访问)?(?:哔哩哔哩|哔哩|B站|b站)(?:网页|网站|首页|主页|官网)?[。！!\s]*$",
+    re.IGNORECASE,
+)
+_BILI_SEARCH_RE = re.compile(
+    r"^(?:请|帮我)?(?:在|去|到|打开(?:网页|浏览器)?(?:去|并)?)?(?:哔哩哔哩|哔哩|B站|b站)(?:网页|网站|上|里)?\s*(?:去|里|上)?\s*(?:搜索|搜一下|搜一搜|搜|查找|查一下|查|看|找)\s*(.+)$",
+    re.IGNORECASE,
+)
+_EXPLICIT_WEB_SEARCH_MARKERS = ("网页", "浏览器", "百度", "必应", "bing", "google", "谷歌", "上网")
+_INAPP_CONTEXT_MARKERS = (
+    "网易", "netease", "music.163", "qqmusic", "qq音乐", "spotify", "apple music",
+    "antigravity", "vscode", "cursor", "wechat", "微信", "finder", "访达",
+    "notes", "备忘录", "slack", "discord", "notion", "obsidian",
+    "youtube", "github", "知乎", "淘宝", "京东", "小红书", "抖音",
+)
+_BROWSER_APP_NAMES = frozenset({
+    "", "unknown", "google chrome", "safari", "arc", "firefox",
+    "microsoft edge", "brave browser", "chromium",
+})
+
+
+def clean_search_query(raw: str) -> str:
+    return raw.strip().strip(" ，,。？！?!《》\"'“”‘’「」").strip()
+
+
+def parse_bilibili_intent(instruction: str) -> tuple[str, str, bool] | None:
+    inst = instruction.strip()
+    if not inst:
+        return None
+    if _BILI_HOME_RE.match(inst):
+        return ("home", "", False)
+    m_bili = _BILI_SEARCH_RE.match(inst)
+    if not m_bili:
+        return None
+    raw_q = m_bili.group(1)
+    has_followup = bool(
+        _FOLLOWUP_CONTINUATION_RE.search(inst)
+        or any(m in inst for m in _SYS_COMPOUND_OR_GUIDE_MARKERS)
+        or any(v in inst for v in ("点击", "点一下", "双击", "播放", "输入"))
+    )
+    q_part = _BILI_CONTINUATION_SPLIT_RE.split(raw_q, maxsplit=1)[0]
+    clean_q = clean_search_query(q_part)
+    if not clean_q:
+        return None
+    return ("search", clean_q, has_followup)
+
+
 def try_zero_observe_preflight(
     instruction: str,
     installed_apps: list[str],
+    recent_memory: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str] | None:
     """Zero-observe preflight for screen-independent shortcuts, web/Bilibili searches, and single app launches."""
     sys_fast = fast_system_shortcut_action(instruction)
@@ -193,37 +247,71 @@ def try_zero_observe_preflight(
         return None
     if any(v in inst for v in ("输入", "写进", "写入", "发到", "粘贴", "点击", "点一下", "双击", "打字", "发送", "播放")):
         return None
+    if _FOLLOWUP_CONTINUATION_RE.search(inst):
+        return None
 
-    # Single-intent Bilibili search
-    if "哔哩" in inst or "b站" in inst.lower():
-        m_bili = re.match(
-            r"^(?:请|帮我)?(?:打开(?:网页|浏览器)?去?)?(?:哔哩哔哩|哔哩|B站|b站)(?:搜索|搜一下|搜一搜|搜|查找|查一下|查|看|找)\s*(.+)$",
-            inst,
-            flags=re.IGNORECASE,
-        )
-        if m_bili:
-            q = m_bili.group(1).strip(" ，,。？！?!")
-            if q:
-                return (
-                    [
-                        {"action": "open_url", "url": f"https://search.bilibili.com/all?keyword={quote(q)}"},
-                        {"action": "done", "summary": f"已在 B 站打开搜索: {q}"},
-                    ],
-                    "zero_obs_launch",
-                )
+    # Single-intent Bilibili homepage or search
+    bili = parse_bilibili_intent(inst)
+    if bili is not None:
+        kind, clean_q, has_followup = bili
+        if kind == "home":
+            return (
+                [
+                    {"action": "open_url", "url": "https://www.bilibili.com"},
+                    {"action": "done", "summary": "已打开哔哩哔哩首页"},
+                ],
+                "zero_obs_launch",
+            )
+        if kind == "search" and not has_followup:
+            return (
+                [
+                    {"action": "open_url", "url": f"https://search.bilibili.com/all?keyword={quote(clean_q)}"},
+                    {"action": "done", "summary": f"已在 B 站打开搜索: {clean_q}"},
+                ],
+                "zero_obs_launch",
+            )
 
-    # Single-intent Web search
+    # Single-intent Web / context-aware site search
     m_web = re.match(
-        r"^(?:请|帮我)?(?:打开(?:网页|浏览器)去?)?(?:搜索|搜一下|搜一搜|查找|查一下|查询|百度一下)\s*(.+)$",
+        r"^(?:请|帮我)?(?:打开(?:网页|浏览器)[并去]?|上网)?(?:搜索|搜一下|搜一搜|查找|查一下|查询|百度一下)\s*(.+)$",
         inst,
     )
     if m_web:
-        query = m_web.group(1).strip(" ，,。？！?!")
-        if query:
+        clean_q = clean_search_query(m_web.group(1))
+        if clean_q:
+            explicit_web = any(w in inst.lower() for w in _EXPLICIT_WEB_SEARCH_MARKERS)
+            if not explicit_web and recent_memory:
+                last = recent_memory[-1]
+                ts = last.get("ts")
+                is_fresh = (ts is None) or ((time.monotonic() - float(ts)) <= 180.0)
+                if is_fresh:
+                    ctx_blob = (
+                        f"{last.get('instruction', '')} "
+                        f"{last.get('summary', '')} "
+                        f"{last.get('frontmost_app', '')}"
+                    ).lower()
+                    if any(k in ctx_blob for k in ("哔哩", "b站", "b 站", "bilibili")):
+                        return (
+                            [
+                                {"action": "open_url", "url": f"https://search.bilibili.com/all?keyword={quote(clean_q)}"},
+                                {"action": "done", "summary": f"已在 B 站打开搜索: {clean_q}"},
+                            ],
+                            "context_site_search",
+                        )
+                    last_front = str(last.get("frontmost_app", "")).strip().lower()
+                    if (
+                        ctx_blob.strip()
+                        and "已打开网页搜索" not in ctx_blob
+                        and (
+                            any(m in ctx_blob for m in _INAPP_CONTEXT_MARKERS)
+                            or last_front not in _BROWSER_APP_NAMES
+                        )
+                    ):
+                        return None
             return (
                 [
-                    {"action": "open_url", "url": f"https://www.bing.com/search?q={quote(query)}"},
-                    {"action": "done", "summary": f"已打开网页搜索: {query}"},
+                    {"action": "open_url", "url": f"https://www.bing.com/search?q={quote(clean_q)}"},
+                    {"action": "done", "summary": f"已打开网页搜索: {clean_q}"},
                 ],
                 "zero_obs_launch",
             )

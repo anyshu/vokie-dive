@@ -349,6 +349,61 @@ func runSelfTest() -> Never {
         let bounds = CGDisplayBounds(CGMainDisplayID())
         let somTest = ScreenObserver.shared.testSyntheticSoM()
 
+        // High-density top chrome + viewport content quota self-test
+        var topTabs: [UIElement] = []
+        for i in 0..<55 {
+            let row = i / 19
+            let col = i % 19
+            topTabs.append(UIElement(
+                id: 0,
+                source: "ax",
+                role: "tab",
+                text: "Tab\(i + 1)",
+                x: 30 + col * 50,
+                y: 35 + row * 30,
+                w: 40,
+                h: 20
+            ))
+        }
+        var contentItems: [UIElement] = []
+        for j in 0..<25 {
+            let row = j / 5
+            let col = j % 5
+            contentItems.append(UIElement(
+                id: 0,
+                source: "ax",
+                role: "link",
+                text: "Item\(j + 1)",
+                x: 120 + col * 180,
+                y: 220 + row * 140,
+                w: 120,
+                h: 32
+            ))
+        }
+        let quotaMerged = ScreenObserver.shared.mergeElements(ax: topTabs + contentItems, ocr: [])
+        var extraContent = contentItems
+        for k in 25..<70 {
+            let row = (k - 25) / 9
+            let col = (k - 25) % 9
+            extraContent.append(UIElement(
+                id: 0,
+                source: "ax",
+                role: "button",
+                text: "Ep\(k + 1)",
+                x: 80 + col * 100,
+                y: 260 + row * 110,
+                w: 60,
+                h: 28
+            ))
+        }
+        let overQuotaMerged = ScreenObserver.shared.mergeElements(ax: topTabs + extraContent, ocr: [])
+        let viewportQuotaPassed = (
+            quotaMerged.count == 80
+            && quotaMerged.filter { $0.y >= 125 }.count >= 20
+            && overQuotaMerged.count == 80
+            && overQuotaMerged.filter { $0.y >= 125 }.count == 68
+        )
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -365,6 +420,7 @@ func runSelfTest() -> Never {
             "installedAppsSample": Array(ScreenObserver.shared.installedApps.prefix(15)),
             "syntheticSoMPassed": somTest.passed,
             "windowCoordMappingPassed": somTest.windowCoordPassed,
+            "viewportQuotaPassed": viewportQuotaPassed,
             "somDebugImagePath": somTest.somImagePath,
             "syntheticElements": somTest.elements.map {
                 ["id": $0.id, "source": $0.source, "role": $0.role, "text": $0.text, "x": $0.x, "y": $0.y]
@@ -375,7 +431,7 @@ func runSelfTest() -> Never {
            let jsonStr = String(data: data, encoding: .utf8) {
             print(jsonStr)
         }
-        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed) ? 0 : 1
+        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed) ? 0 : 1
         sem.signal()
     }
 

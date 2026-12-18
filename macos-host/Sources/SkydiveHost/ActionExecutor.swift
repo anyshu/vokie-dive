@@ -545,9 +545,21 @@ final class ActionExecutor {
         if isCancelled(since: gen) {
             return abortedResult()
         }
-        guard let el = ScreenObserver.shared.latestElement(for: targetID) else {
+        let allElements = ScreenObserver.shared.latestUIElements
+        var resolvedEl = ScreenObserver.shared.latestElement(for: targetID)
+        var healTag: String? = nil
+        if resolvedEl == nil && targetID > allElements.count {
+            let idStr = "\(targetID)"
+            if let matched = allElements.first(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == idStr }) {
+                resolvedEl = matched
+                healTag = "healed_text_match(\(targetID)->#\(matched.id))"
+            }
+        }
+        guard let el = resolvedEl else {
             return ["ok": false, "error": "UI element id \(targetID) not found"]
         }
+        let effectiveID = el.id
+        let healSuffix = healTag.map { " \($0)" } ?? ""
         let capRect = ScreenObserver.shared.latestCaptureRect
         let pt = normalizedToScreenPoint(x: Double(el.x), y: Double(el.y))
         await MainActor.run {
@@ -559,7 +571,7 @@ final class ActionExecutor {
         if (cursorless || preferAX),
            count == 1,
            roleAllowedForAX,
-           let axRef = ScreenObserver.shared.latestAXRef(for: targetID) {
+           let axRef = ScreenObserver.shared.latestAXRef(for: effectiveID) {
             if isCancelled(since: gen) {
                 return abortedResult()
             }
@@ -568,7 +580,7 @@ final class ActionExecutor {
                 await MainActor.run {
                     OverlayHUD.shared.flashClickIndicator(at: pt)
                     let pillPrefix = cursorless ? "后台直触 " : "直触 "
-                    OverlayHUD.shared.updateCursorPill(at: pt, label: pillPrefix + (el.text.isEmpty ? "#\(targetID)" : el.text))
+                    OverlayHUD.shared.updateCursorPill(at: pt, label: pillPrefix + (el.text.isEmpty ? "#\(effectiveID)" : el.text))
                 }
                 var settled = false
                 if waitSettle {
@@ -577,7 +589,7 @@ final class ActionExecutor {
                 let detailPrefix = cursorless ? "cursorless_ax_pressed" : "ax_pressed"
                 return [
                     "ok": true,
-                    "detail": "\(detailPrefix) #\(targetID) [\(el.role)] \(el.text)",
+                    "detail": "\(detailPrefix) #\(effectiveID) [\(el.role)] \(el.text)\(healSuffix)",
                     "settled": settled
                 ]
             }
@@ -589,12 +601,12 @@ final class ActionExecutor {
         }
 
         if (el.role == "input" || el.role == "search"),
-           let axRef = ScreenObserver.shared.latestAXRef(for: targetID) {
+           let axRef = ScreenObserver.shared.latestAXRef(for: effectiveID) {
             AXUIElementSetMessagingTimeout(axRef, 0.20)
             AXUIElementSetAttributeValue(axRef, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
 
-        let shortLabel = el.text.isEmpty ? "#\(targetID)" : el.text
+        let shortLabel = el.text.isEmpty ? "#\(effectiveID)" : el.text
         let res = await clickNormalized(
             x: Double(el.x),
             y: Double(el.y),
@@ -606,7 +618,7 @@ final class ActionExecutor {
         if (res["ok"] as? Bool) == true {
             return [
                 "ok": true,
-                "detail": "clicked #\(targetID) [\(el.role)] \(el.text)",
+                "detail": "clicked #\(effectiveID) [\(el.role)] \(el.text)\(healSuffix)",
                 "settled": res["settled"] ?? false
             ]
         }

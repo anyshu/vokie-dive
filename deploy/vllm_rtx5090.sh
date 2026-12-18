@@ -24,10 +24,14 @@ ARGS=(
   --served-model-name "$SERVED_NAME"
   --host "$HOST"
   --port "$PORT"
+  --dtype bfloat16
   --max-model-len "$MAX_MODEL_LEN"
   --gpu-memory-utilization "$GPU_UTIL"
   --kv-cache-dtype "$KV_DTYPE"
   --enable-prefix-caching
+  --enable-chunked-prefill
+  --default-chat-template-kwargs '{"enable_thinking": false}'
+  --trust-remote-code
   --limit-mm-per-prompt '{"image": 2}'
 )
 

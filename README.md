@@ -99,6 +99,22 @@
   }
   ```
 
+## Round 4–5 新增能力说明
+- **Zero-Observe 极速预飞 & 上下文感知站内搜索**：纯打开应用、窗口分屏（`window_tile`）、B 站首页直达与单意图搜索跳过截屏/OCR，0 ms 观察直达执行；记住最近会话应用/站点上下文（`180s` 内），如先打开 B 站后接着说「搜索《凡人修仙传》」自动走 B 站站内搜索（`context_site_search`），若刚在网易云/Antigravity 等桌面端则退回屏内框输入；冷启动「搜索量子计算」保持 Bing 直达。
+- **远端 `5090 -> 本地 MLX` 热回退与连接池预热**：`orchestrator.py` 启动时通过 `aensure_loaded()` 预热远端 `httpx.AsyncClient` 连接池与模型名；远端不可达时自动冷却热切换到本地 MLX 兜底，恢复后自动切回。
+- **AX + 精确 OCR 并发 & 80 元素视口优先配额**：`ScreenObserver` 并发执行 `Task.detached` Vision OCR 与网页正文优先（`AXWebArea`/`AXScrollArea`/`AXSplitGroup` 先于 `AXTabGroup`/`AXToolbar`）的 AX 遍历；当元素数超过 `80` 时优先保留最多 `68` 个正文/输入控件，再以顶栏标签补齐至 `80`，彻底避免多标签页挤占网页正文编号；`ActionExecutor.clickByID` 支持越界数字 ID 按屏幕文本自愈匹配。
+- **`Holo4-27B-NVFP4` `[0, 1000]` 32px 网格与 `enable_thinking: false`**：远端 vLLM 默认推流宽度对齐 `1280`（匹配 Holo4 的 32px patch 网格，JPEG 阈值 `240 KB` / `0.64`），`deploy/vllm_rtx5090.sh` 与 `deploy/docker-compose.rtx5090.yml` 均默认配置 `--dtype bfloat16 --enable-chunked-prefill --default-chat-template-kwargs '{"enable_thinking": false}' --trust-remote-code`，兼顾 `[0, 1000]` 归一化定位精度与极低首包延迟。
+
+## 基准评测（`python/bench_vlm.py`）
+
+```bash
+# 零网络离线评测（路由准确率、SkydiveHost 80 元素配额自测、SSE 流式解析）
+/opt/homebrew/anaconda3/envs/skydive-mvp/bin/python python/bench_vlm.py --offline --json
+
+# 在线评测（读取 .env 配置的 vLLM/MLX，评测 1280x720 80 元素 SoM 接地与冷/热 TTFA）
+/opt/homebrew/anaconda3/envs/skydive-mvp/bin/python python/bench_vlm.py --json
+```
+
 ## 运行自动化测试
 
 ```bash
