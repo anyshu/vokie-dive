@@ -61,6 +61,9 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         OverlayHUD.shared.onSelectMicrophone = { [weak self] uid in
             self?.speechEngine.selectInputDevice(uid: uid)
         }
+        OverlayHUD.shared.onSelectOutputSpeaker = { uid in
+            _ = SpeechEngine.setSystemOutputDevice(uid: uid)
+        }
     }
 
     private func refreshPermissionsAndStartSpeech() async {
@@ -115,10 +118,17 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 OverlayHUD.shared.updateMicrophones(devices, selectedUID: selectedUID)
             }
         }
+        speechEngine.onOutputDevicesChanged = { devices in
+            Task { @MainActor in
+                OverlayHUD.shared.updateOutputSpeakers(devices)
+            }
+        }
         let initialDevices = SpeechEngine.listInputDevices()
+        let initialOutputDevices = SpeechEngine.listOutputDevices()
         let initialSelectedUID = speechEngine.currentSelectedDeviceUID
         await MainActor.run {
             OverlayHUD.shared.updateMicrophones(initialDevices, selectedUID: initialSelectedUID)
+            OverlayHUD.shared.updateOutputSpeakers(initialOutputDevices)
         }
 
         if micOK {
@@ -362,8 +372,10 @@ func runSelfTest() -> Never {
         let speechInfo = await SpeechEngine.checkAvailability()
         let multiChOK = SpeechEngine.verifyMultiChannelDownmix()
         let inputDevices = SpeechEngine.listInputDevices()
+        let outputDevices = SpeechEngine.listOutputDevices()
         let audioDeviceEnumOK = !inputDevices.isEmpty
         let audioBootOK = SpeechEngine.verifyAudioEngineBoot()
+        let switchOK = await SpeechEngine.verifyMicSwitchPipelineRebuild()
         let bounds = CGDisplayBounds(CGMainDisplayID())
         let somTest = ScreenObserver.shared.testSyntheticSoM()
 
@@ -442,7 +454,9 @@ func runSelfTest() -> Never {
             "multiChannelDownmixPassed": multiChOK,
             "audioDeviceEnumerationPassed": audioDeviceEnumOK,
             "audioEngineBootPassed": audioBootOK,
+            "micSwitchPipelinePassed": switchOK,
             "audioInputDevicesCount": inputDevices.count,
+            "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
             "syntheticElements": somTest.elements.map {
                 ["id": $0.id, "source": $0.source, "role": $0.role, "text": $0.text, "x": $0.x, "y": $0.y]
@@ -453,7 +467,7 @@ func runSelfTest() -> Never {
            let jsonStr = String(data: data, encoding: .utf8) {
             print(jsonStr)
         }
-        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed && multiChOK && audioDeviceEnumOK && audioBootOK) ? 0 : 1
+        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed && multiChOK && audioDeviceEnumOK && audioBootOK && switchOK) ? 0 : 1
         sem.signal()
     }
 

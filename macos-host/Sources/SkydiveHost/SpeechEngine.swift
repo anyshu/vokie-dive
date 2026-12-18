@@ -13,13 +13,23 @@ struct AudioInputDeviceInfo: Codable, Equatable, Sendable {
     let isDefault: Bool
 }
 
+struct AudioOutputDeviceInfo: Codable, Equatable, Sendable {
+    let id: UInt32
+    let uid: String
+    let name: String
+    let channels: Int
+    let isDefault: Bool
+}
+
 final class SpeechEngine: @unchecked Sendable {
     private static let selectedMicDefaultsKey = "skydive.selectedMicUID"
+    private static weak var activeInstance: SpeechEngine?
 
     var onTranscript: ((String, Bool) -> Void)?
     var onAudioPacket160ms: ((Data) -> Void)?
     var onStatusChange: ((String) -> Void)?
     var onDevicesChanged: (([AudioInputDeviceInfo], String) -> Void)?
+    var onOutputDevicesChanged: (([AudioOutputDeviceInfo]) -> Void)?
 
     private var engine = AVAudioEngine()
     private var analyzer: SpeechAnalyzer?
@@ -29,6 +39,10 @@ final class SpeechEngine: @unchecked Sendable {
     private var pcmConverter: AVAudioConverter?
     private var monoFloatFormat: AVAudioFormat?
     private var didLogSpeechConvertError = false
+    private var analyzerTask: Task<Void, Never>?
+    private var resultsTask: Task<Void, Never>?
+    private var reconfigureTask: Task<Void, Never>?
+    private var resolvedLocale: Locale = Locale(identifier: "zh-CN")
     private let targetPCMFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: 16000,
@@ -57,6 +71,11 @@ final class SpeechEngine: @unchecked Sendable {
     private let hwListenerQueue = DispatchQueue(label: "skydive.audio.hwlistener", qos: .userInitiated)
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+
+    init() {
+        Self.activeInstance = self
+    }
 
     deinit {
         uninstallAudioHardwareListeners()
@@ -68,9 +87,9 @@ final class SpeechEngine: @unchecked Sendable {
         return selectedDeviceUID
     }
 
-    static func defaultInputDeviceID() -> AudioDeviceID {
+    private static func defaultDeviceID(selector: AudioObjectPropertySelector) -> AudioDeviceID {
         var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -85,6 +104,14 @@ final class SpeechEngine: @unchecked Sendable {
             &deviceID
         )
         return status == noErr ? deviceID : AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    static func defaultInputDeviceID() -> AudioDeviceID {
+        return defaultDeviceID(selector: kAudioHardwarePropertyDefaultInputDevice)
+    }
+
+    static func defaultOutputDeviceID() -> AudioDeviceID {
+        return defaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
     }
 
     private static func audioDeviceStringProperty(_ deviceID: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
@@ -102,10 +129,10 @@ final class SpeechEngine: @unchecked Sendable {
         return (cfStr as String).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func audioDeviceInputChannelCount(_ deviceID: AudioDeviceID) -> Int {
+    private static func audioDeviceChannelCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeInput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var dataSize: UInt32 = 0
@@ -139,7 +166,11 @@ final class SpeechEngine: @unchecked Sendable {
         return transport == kAudioDeviceTransportTypeVirtual
     }
 
-    static func listInputDevices() -> [AudioInputDeviceInfo] {
+    private static func enumerateAudioDevices(
+        scope: AudioObjectPropertyScope,
+        defaultID: AudioDeviceID,
+        fallbackPrefix: String
+    ) -> [(id: UInt32, uid: String, name: String, channels: Int, isDefault: Bool)] {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -156,41 +187,105 @@ final class SpeechEngine: @unchecked Sendable {
             return []
         }
 
-        let defaultID = defaultInputDeviceID()
-        var collected: [(info: AudioInputDeviceInfo, isVirtual: Bool)] = []
+        var collected: [(item: (id: UInt32, uid: String, name: String, channels: Int, isDefault: Bool), isVirtual: Bool)] = []
         for devID in deviceIDs {
-            let inChannels = audioDeviceInputChannelCount(devID)
-            guard inChannels > 0 else { continue }
+            let channels = audioDeviceChannelCount(devID, scope: scope)
+            guard channels > 0 else { continue }
             guard let uid = audioDeviceStringProperty(devID, selector: kAudioDevicePropertyDeviceUID),
                   !uid.isEmpty,
                   !uid.hasPrefix("VPAUAggregateAudioDevice") else {
                 continue
             }
-            let name = audioDeviceStringProperty(devID, selector: kAudioObjectPropertyName) ?? "Audio Input \(devID)"
+            let name = audioDeviceStringProperty(devID, selector: kAudioObjectPropertyName) ?? "\(fallbackPrefix) \(devID)"
             if name.contains("CADefaultDeviceAggregate") {
                 continue
             }
             let isVirtual = audioDeviceIsVirtual(devID)
-            let info = AudioInputDeviceInfo(
+            let item = (
                 id: devID,
                 uid: uid,
                 name: name,
-                channels: inChannels,
+                channels: channels,
                 isDefault: devID == defaultID
             )
-            collected.append((info: info, isVirtual: isVirtual))
+            collected.append((item: item, isVirtual: isVirtual))
         }
 
         collected.sort { a, b in
-            if a.info.isDefault != b.info.isDefault {
-                return a.info.isDefault
+            if a.item.isDefault != b.item.isDefault {
+                return a.item.isDefault
             }
             if a.isVirtual != b.isVirtual {
                 return !a.isVirtual
             }
-            return a.info.name.localizedCaseInsensitiveCompare(b.info.name) == .orderedAscending
+            return a.item.name.localizedCaseInsensitiveCompare(b.item.name) == .orderedAscending
         }
-        return collected.map(\.info)
+        return collected.map(\.item)
+    }
+
+    static func listInputDevices() -> [AudioInputDeviceInfo] {
+        return enumerateAudioDevices(
+            scope: kAudioDevicePropertyScopeInput,
+            defaultID: defaultInputDeviceID(),
+            fallbackPrefix: "Audio Input"
+        ).map {
+            AudioInputDeviceInfo(id: $0.id, uid: $0.uid, name: $0.name, channels: $0.channels, isDefault: $0.isDefault)
+        }
+    }
+
+    static func listOutputDevices() -> [AudioOutputDeviceInfo] {
+        return enumerateAudioDevices(
+            scope: kAudioDevicePropertyScopeOutput,
+            defaultID: defaultOutputDeviceID(),
+            fallbackPrefix: "Audio Output"
+        ).map {
+            AudioOutputDeviceInfo(id: $0.id, uid: $0.uid, name: $0.name, channels: $0.channels, isDefault: $0.isDefault)
+        }
+    }
+
+    @discardableResult
+    static func setSystemOutputDevice(uid: String) -> Bool {
+        let devices = listOutputDevices()
+        guard let target = devices.first(where: { $0.uid == uid }) else {
+            return false
+        }
+        var devID = AudioDeviceID(target.id)
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status1 = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &outAddr,
+            0,
+            nil,
+            size,
+            &devID
+        )
+
+        var sysAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &sysAddr,
+            0,
+            nil,
+            size,
+            &devID
+        )
+
+        guard status1 == noErr else {
+            fputs("[SpeechEngine] Failed to set system output device (\(target.name)): \(status1)\n", stderr)
+            return false
+        }
+        activeInstance?.onOutputDevicesChanged?(listOutputDevices())
+        return true
     }
 
     func selectInputDevice(uid: String) {
@@ -199,13 +294,20 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.lock()
         selectedDeviceUID = resolvedUID
         let running = isRunning
+        reconfigureTask?.cancel()
+        if running {
+            let task = Task<Void, Never> { [weak self] in
+                await self?.reconfigureAudioInputAsync()
+            }
+            reconfigureTask = task
+        } else {
+            reconfigureTask = nil
+        }
         stateLock.unlock()
 
         UserDefaults.standard.set(resolvedUID, forKey: Self.selectedMicDefaultsKey)
         onDevicesChanged?(devices, resolvedUID)
-        if running {
-            reconfigureAudioInput()
-        } else if hasMicrophonePermission() {
+        if !running && hasMicrophonePermission() {
             Task {
                 try? await self.start()
             }
@@ -222,22 +324,34 @@ final class SpeechEngine: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.handleAudioHardwareChange(isDefaultChanged: false)
+            self?.handleAudioHardwareChange(kind: .devices)
         }
         if AudioObjectAddPropertyListenerBlock(systemObj, &devicesAddr, hwListenerQueue, devBlock) == noErr {
             devicesListenerBlock = devBlock
         }
 
-        var defaultAddr = AudioObjectPropertyAddress(
+        var defaultInAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.handleAudioHardwareChange(isDefaultChanged: true)
+        let defInBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleAudioHardwareChange(kind: .defaultInput)
         }
-        if AudioObjectAddPropertyListenerBlock(systemObj, &defaultAddr, hwListenerQueue, defBlock) == noErr {
-            defaultInputListenerBlock = defBlock
+        if AudioObjectAddPropertyListenerBlock(systemObj, &defaultInAddr, hwListenerQueue, defInBlock) == noErr {
+            defaultInputListenerBlock = defInBlock
+        }
+
+        var defaultOutAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let defOutBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleAudioHardwareChange(kind: .defaultOutput)
+        }
+        if AudioObjectAddPropertyListenerBlock(systemObj, &defaultOutAddr, hwListenerQueue, defOutBlock) == noErr {
+            defaultOutputListenerBlock = defOutBlock
         }
     }
 
@@ -252,27 +366,60 @@ final class SpeechEngine: @unchecked Sendable {
             AudioObjectRemovePropertyListenerBlock(systemObj, &devicesAddr, hwListenerQueue, devBlock)
             devicesListenerBlock = nil
         }
-        if let defBlock = defaultInputListenerBlock {
-            var defaultAddr = AudioObjectPropertyAddress(
+        if let defInBlock = defaultInputListenerBlock {
+            var defaultInAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDefaultInputDevice,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(systemObj, &defaultAddr, hwListenerQueue, defBlock)
+            AudioObjectRemovePropertyListenerBlock(systemObj, &defaultInAddr, hwListenerQueue, defInBlock)
             defaultInputListenerBlock = nil
+        }
+        if let defOutBlock = defaultOutputListenerBlock {
+            var defaultOutAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObj, &defaultOutAddr, hwListenerQueue, defOutBlock)
+            defaultOutputListenerBlock = nil
         }
     }
 
-    private func handleAudioHardwareChange(isDefaultChanged: Bool) {
-        let devices = Self.listInputDevices()
-        stateLock.lock()
-        let selUID = selectedDeviceUID
-        let running = isRunning
-        stateLock.unlock()
+    private enum AudioHardwareChangeKind {
+        case devices
+        case defaultInput
+        case defaultOutput
+    }
 
-        onDevicesChanged?(devices, selUID)
-        if running && (!isDefaultChanged || selUID.isEmpty) {
-            scheduleAudioReconfigure()
+    private func handleAudioHardwareChange(kind: AudioHardwareChangeKind) {
+        switch kind {
+        case .devices:
+            let inDevs = Self.listInputDevices()
+            let outDevs = Self.listOutputDevices()
+            stateLock.lock()
+            let selUID = selectedDeviceUID
+            let running = isRunning
+            stateLock.unlock()
+            onDevicesChanged?(inDevs, selUID)
+            onOutputDevicesChanged?(outDevs)
+            if running {
+                scheduleAudioReconfigure()
+            }
+
+        case .defaultInput:
+            let inDevs = Self.listInputDevices()
+            stateLock.lock()
+            let selUID = selectedDeviceUID
+            let running = isRunning
+            stateLock.unlock()
+            onDevicesChanged?(inDevs, selUID)
+            if running && selUID.isEmpty {
+                scheduleAudioReconfigure()
+            }
+
+        case .defaultOutput:
+            onOutputDevicesChanged?(Self.listOutputDevices())
         }
     }
 
@@ -529,90 +676,267 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    func start() async throws {
-        guard !isRunning else { return }
-        guard SpeechTranscriber.isAvailable else {
-            throw NSError(domain: "SpeechEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "SpeechTranscriber unavailable"])
-        }
+    private var isEngineRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isRunning
+    }
 
-        let desired = Locale(identifier: "zh-CN")
-        let locale = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
-        let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+    private func setEngineRunning(_ running: Bool) {
+        stateLock.lock()
+        isRunning = running
+        stateLock.unlock()
+    }
+
+    private func takeAndClearPipelineForTeardown() -> (
+        continuation: AsyncStream<AnalyzerInput>.Continuation?,
+        analyzerTask: Task<Void, Never>?,
+        resultsTask: Task<Void, Never>?
+    ) {
+        stateLock.lock()
+        let cont = inputContinuation
+        let aTask = analyzerTask
+        let rTask = resultsTask
+        inputContinuation = nil
+        analyzerTask = nil
+        resultsTask = nil
+        speechConverter = nil
+        analyzer = nil
+        transcriber = nil
+        stateLock.unlock()
+        return (cont, aTask, rTask)
+    }
+
+    private func resetPipelineTimelineAndStore(
+        transcriber: SpeechTranscriber,
+        converter: AnalyzerInputConverter,
+        analyzer: SpeechAnalyzer,
+        continuation: AsyncStream<AnalyzerInput>.Continuation
+    ) {
+        stateLock.lock()
+        cutoffEndSec = 0.0
+        latestSeenEndSec = 0.0
+        segments.removeAll()
+        pcmAccumulator.removeAll(keepingCapacity: true)
+        didLogSpeechConvertError = false
         self.transcriber = transcriber
-
-        let status = await AssetInventory.status(forModules: [transcriber])
-        if status == .supported || status == .downloading {
-            onStatusChange?("正在准备本地语音模型(\(locale.identifier))...")
-            if let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-                try await req.downloadAndInstall()
-            }
-        } else if status == .unsupported {
-            throw NSError(domain: "SpeechEngine", code: 2, userInfo: [NSLocalizedDescriptionKey: "Locale \(locale.identifier) unsupported"])
-        }
-
-        let converter = try await AnalyzerInputConverter.converter(compatibleWith: [transcriber])
         self.speechConverter = converter
-
-        inputContinuation?.finish()
-        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
-        self.inputContinuation = continuation
-
-        let analyzer = SpeechAnalyzer(modules: [transcriber])
         self.analyzer = analyzer
+        self.inputContinuation = continuation
+        stateLock.unlock()
+    }
 
-        Task.detached { [weak self] in
+    private func attachPipelineTasks(analyzerTask: Task<Void, Never>, resultsTask: Task<Void, Never>) {
+        stateLock.lock()
+        self.analyzerTask = analyzerTask
+        self.resultsTask = resultsTask
+        stateLock.unlock()
+    }
+
+    private func rebuildSpeechAnalyzerPipeline(locale: Locale) async throws {
+        let old = takeAndClearPipelineForTeardown()
+        old.continuation?.finish()
+        old.analyzerTask?.cancel()
+        old.resultsTask?.cancel()
+
+        let newTranscriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+        let newConverter = try await AnalyzerInputConverter.converter(compatibleWith: [newTranscriber])
+        let (stream, newContinuation) = AsyncStream<AnalyzerInput>.makeStream()
+        let newAnalyzer = SpeechAnalyzer(modules: [newTranscriber])
+
+        resetPipelineTimelineAndStore(
+            transcriber: newTranscriber,
+            converter: newConverter,
+            analyzer: newAnalyzer,
+            continuation: newContinuation
+        )
+
+        let newAnalyzerTask = Task.detached { [weak self] in
             do {
-                try await analyzer.start(inputSequence: stream)
+                try await newAnalyzer.start(inputSequence: stream)
+            } catch is CancellationError {
+                return
             } catch {
                 fputs("[SpeechEngine] SpeechAnalyzer start error: \(error)\n", stderr)
                 self?.onStatusChange?("ASR 错误: \(error.localizedDescription)")
             }
         }
 
-        Task.detached { [weak self] in
+        let newResultsTask = Task.detached { [weak self] in
             do {
-                for try await result in transcriber.results {
+                for try await result in newTranscriber.results {
+                    if Task.isCancelled { break }
                     self?.handleTranscriberResult(result)
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                let nsErr = error as NSError
                 fputs("[SpeechEngine] transcriber.results error: \(error)\n", stderr)
+                if nsErr.domain == "SFSpeechErrorDomain" && nsErr.code == 17,
+                   self?.isEngineRunning == true {
+                    self?.scheduleAudioReconfigure()
+                }
             }
         }
 
+        attachPipelineTasks(analyzerTask: newAnalyzerTask, resultsTask: newResultsTask)
+    }
+
+    static func verifyMicSwitchPipelineRebuild() async -> Bool {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            return true
+        }
+        let desired = Locale(identifier: "zh-CN")
+        let locale = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
+        let status = await AssetInventory.status(forModules: [SpeechTranscriber(locale: locale, preset: .progressiveTranscription)])
+        guard status == .installed else {
+            return true
+        }
+
+        let defaultID = defaultInputDeviceID()
+        for cycle in 1...2 {
+            let eng = AVAudioEngine()
+            _ = setInputDevice(defaultID, on: eng.inputNode)
+            let hwFormat = eng.inputNode.outputFormat(forBus: 0)
+            guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0,
+                  let monoFmt = AVAudioFormat(
+                      commonFormat: .pcmFormatFloat32,
+                      sampleRate: hwFormat.sampleRate,
+                      channels: 1,
+                      interleaved: false
+                  ) else {
+                return false
+            }
+
+            let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+            guard let converter = try? await AnalyzerInputConverter.converter(compatibleWith: [transcriber]) else {
+                return false
+            }
+            let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+            let analyzer = SpeechAnalyzer(modules: [transcriber])
+            final class Code17Tracker: @unchecked Sendable {
+                private let lock = NSLock()
+                private var hit = false
+                func markHit() { lock.lock(); hit = true; lock.unlock() }
+                func didHit() -> Bool { lock.lock(); defer { lock.unlock() }; return hit }
+            }
+            let tracker = Code17Tracker()
+
+            let aTask = Task.detached {
+                try? await analyzer.start(inputSequence: stream)
+            }
+            let rTask = Task.detached {
+                do {
+                    for try await _ in transcriber.results {
+                        if Task.isCancelled { break }
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    let nsErr = error as NSError
+                    if nsErr.domain == "SFSpeechErrorDomain" && nsErr.code == 17 {
+                        tracker.markHit()
+                    }
+                }
+            }
+
+            eng.inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, when in
+                guard let monoBuf = extractMonoFloatBuffer(buffer, monoFormat: monoFmt),
+                      let inputs = try? converter.convert(monoBuf, at: when) else {
+                    return
+                }
+                for item in inputs {
+                    continuation.yield(item)
+                }
+            }
+            eng.prepare()
+            do {
+                try eng.start()
+            } catch {
+                eng.inputNode.removeTap(onBus: 0)
+                eng.stop()
+                continuation.finish()
+                aTask.cancel()
+                rTask.cancel()
+                fputs("[SpeechEngine] verifyMicSwitchPipelineRebuild cycle \(cycle) start error: \(error)\n", stderr)
+                return false
+            }
+
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+            continuation.finish()
+            aTask.cancel()
+            rTask.cancel()
+
+            if tracker.didHit() {
+                return false
+            }
+        }
+        return true
+    }
+
+    func start() async throws {
+        guard !isEngineRunning else { return }
+        guard SpeechTranscriber.isAvailable else {
+            throw NSError(domain: "SpeechEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "SpeechTranscriber unavailable"])
+        }
+
+        let desired = Locale(identifier: "zh-CN")
+        let locale = await SpeechTranscriber.supportedLocale(equivalentTo: desired) ?? desired
+        self.resolvedLocale = locale
+        let probeTranscriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+
+        let status = await AssetInventory.status(forModules: [probeTranscriber])
+        if status == .supported || status == .downloading {
+            onStatusChange?("正在准备本地语音模型(\(locale.identifier))...")
+            if let req = try await AssetInventory.assetInstallationRequest(supporting: [probeTranscriber]) {
+                try await req.downloadAndInstall()
+            }
+        } else if status == .unsupported {
+            throw NSError(domain: "SpeechEngine", code: 2, userInfo: [NSLocalizedDescriptionKey: "Locale \(locale.identifier) unsupported"])
+        }
+
+        try await rebuildSpeechAnalyzerPipeline(locale: locale)
         let activeDeviceName = try mountAndStartAudioHardware(reason: "start")
         installAudioHardwareListeners()
-        isRunning = true
+        setEngineRunning(true)
         onStatusChange?("本地语音已就绪 (\(activeDeviceName))")
         onDevicesChanged?(Self.listInputDevices(), currentSelectedDeviceUID)
+        onOutputDevicesChanged?(Self.listOutputDevices())
     }
 
     private func scheduleAudioReconfigure() {
         stateLock.lock()
         let running = isRunning
         configRestartWorkItem?.cancel()
+        configRestartWorkItem = nil
+        reconfigureTask?.cancel()
         guard running else {
+            reconfigureTask = nil
             stateLock.unlock()
             return
         }
-        let work = DispatchWorkItem { [weak self] in
-            self?.reconfigureAudioInput()
+        let task = Task<Void, Never> { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.reconfigureAudioInputAsync()
         }
-        configRestartWorkItem = work
+        reconfigureTask = task
         stateLock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
-    private func reconfigureAudioInput() {
-        stateLock.lock()
-        let running = isRunning
-        configRestartWorkItem?.cancel()
-        configRestartWorkItem = nil
-        stateLock.unlock()
-        guard running else { return }
-
+    private func reconfigureAudioInputAsync() async {
+        guard isEngineRunning else { return }
+        cleanupCurrentAudioEngine()
         do {
+            try await rebuildSpeechAnalyzerPipeline(locale: resolvedLocale)
             let activeDeviceName = try mountAndStartAudioHardware(reason: "reconfigure")
+            setEngineRunning(true)
             onStatusChange?("音频设备已切换至 \(activeDeviceName)，语音流已自动恢复")
+        } catch is CancellationError {
+            return
         } catch {
             fputs("[SpeechEngine] Reconfigure restart failed: \(error)\n", stderr)
             onStatusChange?("音频恢复失败: \(error.localizedDescription)")
@@ -620,15 +944,20 @@ final class SpeechEngine: @unchecked Sendable {
     }
 
     func stop() {
-        guard isRunning else { return }
-        isRunning = false
+        guard isEngineRunning else { return }
+        setEngineRunning(false)
         stateLock.lock()
         configRestartWorkItem?.cancel()
         configRestartWorkItem = nil
+        reconfigureTask?.cancel()
+        reconfigureTask = nil
         stateLock.unlock()
         uninstallAudioHardwareListeners()
         cleanupCurrentAudioEngine()
-        inputContinuation?.finish()
+        let old = takeAndClearPipelineForTeardown()
+        old.continuation?.finish()
+        old.analyzerTask?.cancel()
+        old.resultsTask?.cancel()
     }
 
     private func handleTranscriberResult(_ result: SpeechTranscriber.Result) {
@@ -764,24 +1093,31 @@ final class SpeechEngine: @unchecked Sendable {
         return maxAbsSample > 5000
     }
 
-    private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
+    private func snapshotAudioProcessingState() -> (
+        muted: Bool,
+        monoFmt: AVAudioFormat?,
+        pcmConv: AVAudioConverter?,
+        speechConv: AnalyzerInputConverter?,
+        continuation: AsyncStream<AnalyzerInput>.Continuation?
+    ) {
         stateLock.lock()
-        let muted = isMuted
-        let monoFmt = monoFloatFormat
-        let pcmConv = pcmConverter
-        stateLock.unlock()
+        defer { stateLock.unlock() }
+        return (isMuted, monoFloatFormat, pcmConverter, speechConverter, inputContinuation)
+    }
 
-        if muted {
+    private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
+        let snap = snapshotAudioProcessingState()
+        if snap.muted {
             return
         }
 
-        guard let monoFmt = monoFmt,
+        guard let monoFmt = snap.monoFmt,
               let monoBuf = Self.extractMonoFloatBuffer(buffer, monoFormat: monoFmt) else {
             return
         }
 
         // Branch A: Feed native macOS SpeechAnalyzer with 1-ch Float32 buffer
-        if let speechConverter = self.speechConverter, let continuation = self.inputContinuation {
+        if let speechConverter = snap.speechConv, let continuation = snap.continuation {
             do {
                 let inputs = try speechConverter.convert(monoBuf, at: when)
                 for item in inputs {
@@ -802,7 +1138,7 @@ final class SpeechEngine: @unchecked Sendable {
         }
 
         // Branch B: Convert 1-ch Float32 to 16kHz mono int16 PCM and emit 5120-byte (160ms) chunks
-        guard let pcmConv = pcmConv else { return }
+        guard let pcmConv = snap.pcmConv else { return }
         let ratio = targetPCMFormat.sampleRate / monoBuf.format.sampleRate
         let capacity = AVAudioFrameCount(max(64, Int(ceil(Double(monoBuf.frameLength) * ratio)) + 16))
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetPCMFormat, frameCapacity: capacity) else { return }

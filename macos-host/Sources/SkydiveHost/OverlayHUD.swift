@@ -21,6 +21,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     var onToggleCursorless: ((Bool) -> Void)?
     var onToggleDryRun: ((Bool) -> Void)?
     var onSelectMicrophone: ((String) -> Void)?
+    var onSelectOutputSpeaker: ((String) -> Void)?
 
     private var panel: NSPanel!
     private var vadDot: NSView!
@@ -41,6 +42,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     private var isDryRun = false
     private var statusItem: NSStatusItem?
     private var micSubmenu: NSMenu?
+    private var speakerSubmenu: NSMenu?
     private var cursorlessMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
     private var muteMenuItem: NSMenuItem?
@@ -124,6 +126,12 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         micMenuItem.submenu = sub
         menu.addItem(micMenuItem)
         micSubmenu = sub
+
+        let speakerMenuItem = NSMenuItem(title: "输出扬声器", action: nil, keyEquivalent: "")
+        let spkSub = NSMenu(title: "输出扬声器")
+        speakerMenuItem.submenu = spkSub
+        menu.addItem(speakerMenuItem)
+        speakerSubmenu = spkSub
 
         menu.addItem(NSMenuItem.separator())
 
@@ -426,6 +434,27 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     @objc private func handleMicMenuItemSelected(_ sender: NSMenuItem) {
         let uid = (sender.representedObject as? String) ?? ""
         onSelectMicrophone?(uid)
+    }
+
+    @objc private func handleSpeakerMenuItemSelected(_ sender: NSMenuItem) {
+        let uid = (sender.representedObject as? String) ?? ""
+        onSelectOutputSpeaker?(uid)
+    }
+
+    func updateOutputSpeakers(_ devices: [AudioOutputDeviceInfo]) {
+        guard let sub = speakerSubmenu else { return }
+        sub.removeAllItems()
+        for dev in devices {
+            let item = NSMenuItem(
+                title: "🔊 \(dev.name)",
+                action: #selector(handleSpeakerMenuItemSelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = dev.uid
+            item.state = dev.isDefault ? .on : .off
+            sub.addItem(item)
+        }
     }
 
     func updateMicrophones(_ devices: [AudioInputDeviceInfo], selectedUID: String) {

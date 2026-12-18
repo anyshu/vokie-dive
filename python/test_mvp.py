@@ -34,6 +34,7 @@ def test_1_swift_self_test() -> None:
     assert data.get("multiChannelDownmixPassed") is True, "7-ch VPIO mono downmix test failed"
     assert data.get("audioDeviceEnumerationPassed") is True, "Audio input device enumeration failed"
     assert data.get("audioEngineBootPassed") is True, "AudioEngine boot check failed"
+    assert data.get("micSwitchPipelinePassed") is True, "Mic-switch SpeechAnalyzer rebuild test failed"
     assert Path(data["somDebugImagePath"]).exists(), "SoM debug image missing"
     print("PASS: Test 1")
 
