@@ -61,6 +61,8 @@ final class SpeechEngine: @unchecked Sendable {
     private var segments: [TranscriptSegment] = []
     private var cutoffEndSec: Double = 0.0
     private var latestSeenEndSec: Double = 0.0
+    private var latestAudioEndTime: CMTime = .zero
+    private var lastSpeculativeFinalizeTime: CMTime = .zero
     private var pcmAccumulator = Data()
     private var isMuted = false
     private var isRunning = false
@@ -658,6 +660,23 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.unlock()
     }
 
+    func prepareFinalize(quietMarginSec: Double = 0.16) {
+        let target: (SpeechAnalyzer, CMTime)? = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard let analyzer else { return nil }
+            let margin = CMTime(seconds: max(0.0, quietMarginSec), preferredTimescale: 16000)
+            let voicedTime = CMTimeMaximum(.zero, CMTimeSubtract(latestAudioEndTime, margin))
+            guard CMTimeCompare(voicedTime, lastSpeculativeFinalizeTime) > 0 else { return nil }
+            lastSpeculativeFinalizeTime = voicedTime
+            return (analyzer, voicedTime)
+        }()
+        guard let (targetAnalyzer, voicedTime) = target else { return }
+        Task {
+            _ = try? await targetAnalyzer.finalize(through: voicedTime)
+        }
+    }
+
     private func configureVoiceProcessingIfSupported(on inputNode: AVAudioInputNode) {
         guard ProcessInfo.processInfo.environment["SKYDIVE_AEC"] != "0" else {
             isAECEnabled = false
@@ -711,6 +730,8 @@ final class SpeechEngine: @unchecked Sendable {
         speechConverter = nil
         analyzer = nil
         transcriber = nil
+        latestAudioEndTime = .zero
+        lastSpeculativeFinalizeTime = .zero
         stateLock.unlock()
         return (cont, aTask, rTask)
     }
@@ -724,6 +745,8 @@ final class SpeechEngine: @unchecked Sendable {
         stateLock.lock()
         cutoffEndSec = 0.0
         latestSeenEndSec = 0.0
+        latestAudioEndTime = .zero
+        lastSpeculativeFinalizeTime = .zero
         segments.removeAll()
         pcmAccumulator.removeAll(keepingCapacity: true)
         didLogSpeechConvertError = false
@@ -750,7 +773,16 @@ final class SpeechEngine: @unchecked Sendable {
         let newTranscriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
         let newConverter = try await AnalyzerInputConverter.converter(compatibleWith: [newTranscriber])
         let (stream, newContinuation) = AsyncStream<AnalyzerInput>.makeStream()
-        let newAnalyzer = SpeechAnalyzer(modules: [newTranscriber])
+        let newAnalyzer = SpeechAnalyzer(
+            modules: [newTranscriber],
+            options: SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
+        )
+        let contextTerms = SpeechContextCatalog.contextualStrings()
+        if !contextTerms.isEmpty {
+            let analysisContext = AnalysisContext()
+            analysisContext.contextualStrings[.general] = contextTerms
+            try? await newAnalyzer.setContext(analysisContext)
+        }
 
         resetPipelineTimelineAndStore(
             transcriber: newTranscriber,
@@ -1184,8 +1216,26 @@ final class SpeechEngine: @unchecked Sendable {
         if let speechConverter = snap.speechConv, let continuation = snap.continuation {
             do {
                 let inputs = try speechConverter.convert(monoBuf, at: when)
+                var maxEnd: CMTime?
+                var fallbackDur = CMTime.zero
                 for item in inputs {
                     continuation.yield(item)
+                    let dur = item.bufferDuration.isNumeric ? item.bufferDuration : .zero
+                    if let start = item.bufferStartTime, start.isNumeric {
+                        let end = CMTimeAdd(start, dur)
+                        maxEnd = maxEnd.map { CMTimeMaximum($0, end) } ?? end
+                    } else if dur > .zero {
+                        fallbackDur = CMTimeAdd(fallbackDur, dur)
+                    }
+                }
+                if maxEnd != nil || fallbackDur > .zero {
+                    stateLock.lock()
+                    if let end = maxEnd {
+                        latestAudioEndTime = CMTimeMaximum(latestAudioEndTime, end)
+                    } else {
+                        latestAudioEndTime = CMTimeAdd(latestAudioEndTime, fallbackDur)
+                    }
+                    stateLock.unlock()
                 }
             } catch {
                 var shouldLog = false

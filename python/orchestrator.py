@@ -32,6 +32,9 @@ skill_cache = SkillCache()
 FILLER_WORDS = {"嗯", "啊", "呃", "哦", "哎", "额", "um", "uh"}
 PAUSE_LISTENING_COMMANDS = {"停止收音", "停止录音", "停止监听", "关闭麦克风", "暂停收音", "暂停监听"}
 STOP_COMMANDS = {"停", "停下", "停止", "取消", "别动", "停一下", "停止执行", "全部取消", "全部停止"} | PAUSE_LISTENING_COMMANDS
+MIDFLIGHT_ABANDON_PHRASES = frozenset({
+    "算了", "不要了", "不用了", "别弄了", "取消吧", "还是算了", "never mind", "scratch that",
+})
 CONFIRM_YES = {"确认", "确定", "执行", "可以", "好的", "继续", "同意"}
 CONFIRM_NO = {"取消", "不要", "算了", "拒绝", "不执行"}
 DEIXIS_ACT_PHRASES = {
@@ -139,6 +142,11 @@ class OrchestratorState:
         self.last_stop_ts: float = 0.0
         self.last_committed_norm: str = ""
         self.last_committed_ts: float = 0.0
+
+        # Round 6: Tri-regime endpointing, speculative prepare_utterance & 15s repeat-scroll memory
+        self.last_prepare_sent_ts: float = 0.0
+        self.incomplete_hold_until: float = 0.0
+        self.last_scroll_state: dict[str, Any] | None = None
 
 
 state = OrchestratorState()
@@ -326,6 +334,7 @@ async def trigger_stop(
         state.current_utterance_text = ""
         state.last_asr_is_final = False
         state.last_asr_change_ts = 0.0
+        state.incomplete_hold_until = 0.0
     state.in_speech = False
     state.speech_prob = 0.0
     state.steer_instruction = None
@@ -342,6 +351,7 @@ async def trigger_stop(
         state.cancel_current_event.set()
         asyncio.create_task(send_host_json({"type": "abort_execution"}))
     if clear_queue:
+        state.last_scroll_state = None
         for item in state.queued_items:
             item.status = "cancelled"
         state.queued_items.clear()
@@ -373,14 +383,177 @@ COMMAND_VERBS = (
     "输入", "打字", "写", "发送", "搜索", "搜", "查找", "查一下", "查询",
     "网页", "浏览器", "百度", "谷歌", "必应", "哔哩", "b站", "网易", "音乐",
     "播放", "放一首", "听", "暂停", "点击", "点一下", "双击",
-    "滚动", "往下", "往上", "回车", "复制", "粘贴", "刷新", "返回", "新建", "保存",
-    "后退", "前进", "撤销", "撤回", "顶部", "底部", "音量", "静音", "标签页",
+    "滚动", "往下", "往上", "翻页", "page down", "page up", "再滑", "再滚",
+    "回车", "复制", "粘贴", "刷新", "返回", "新建", "保存",
+    "后退", "前进", "撤销", "撤回", "重做", "恢复撤销", "反撤销", "redo",
+    "页内查找", "页面查找", "网页查找", "放大", "缩小",
+    "顶部", "底部", "音量", "静音", "标签页",
     "第一", "第二", "第三", "第四", "第五",
     "下一首", "上一首", "换一首", "切歌", "下一个", "上一个", "下一集", "上一集", "换一个", "再来一次",
     "继续", "确认", "取消", "大声", "小声", "全屏", "最大化", "最小化",
     "分屏", "左半屏", "右半屏", "居中",
 )
 BARE_INCOMPLETE_TAILS = {"打开", "启动", "搜索", "查找", "输入", "播放", "点击", "打开网页", "打开浏览器"}
+
+_TRAILING_PAUSE_PUNCT = frozenset("，,、：:；;…")
+_TERMINAL_PUNCT = frozenset("。！？!?")
+_ALL_TRAILING_PUNCT = "，。！？；,!?;、：:…."
+_UNFINISHED_OP_CHARS = frozenset("/\\:+*÷×−＋－＝=-(")
+_CN_CONJUNCTION_SUFFIX_RE = re.compile(
+    r"(?:然后|接下来|紧接着|接着|随后|并且|而且|以及|或者|还是|如果|假如|要是|因为|所以|但是|不过|还有|另外|顺便|不仅|除了|只要|除非|虽然|(?<![不一重])再|(?<![\u4e00-\u9fff])并|(?<![总求中饱柔温])和|跟|(?<![给赋授参])与)$"
+)
+_EN_CONJUNCTION_SUFFIX_RE = re.compile(
+    r"\b(?:and|then|next|or|if|but|so|because|also|plus|with|after|while|before|until|unless)$",
+    re.IGNORECASE,
+)
+_FILLER_SUFFIX_RE = re.compile(
+    r"(?:那个啥|那个|这个|就是说|就是|怎么说|嗯+|呃+|啊+|额+|\b(?:um+|uh+|er+|ah+|hmm+|like|well))$",
+    re.IGNORECASE,
+)
+_ALWAYS_DANGLING_SUFFIX_RE = re.compile(
+    r"(?:帮我|给我|帮|把|将|(?<![收找看做得遇回想听达提])到|在|往|从|向|对|给|让|叫|使|拿|用|按|改成|改为|换成|变成|设为|调成|的|地|得|着)$"
+)
+_DANGLING_CN_VERB_SUFFIX_RE = re.compile(
+    r"(?:打开|开启|启动|关闭|删除|删掉|移除|卸载|安装|下载|发送|发给|传给|搜索|查找|查一下|查|查看|看一下|计算|算一下|新建|创建|复制|粘贴|移动|点击|点一下|输入|保存|写入|修改|调整|设置)$"
+)
+_EN_DANGLING_SUFFIX_RE = re.compile(
+    r"\b(?:open|launch|start|close|search|find|lookup|delete|remove|send|change|set|create|click|type|run|execute|calculate|compute|move|copy|save|write|to|in|on|at|for|from|by|about|into|onto|of|the|a|an|my|this|that|these|those)$",
+    re.IGNORECASE,
+)
+_COMPLETE_SINGLE_PHRASES_RE = (
+    r"(?:停止|停下|停一下|停止执行|暂停|暂停播放|继续播放|恢复播放|播放暂停|取消|全部取消|全部停止|继续|"
+    r"刷新|刷新页面|刷新网页|刷新一下|刷新当前页|刷新当前页面|重新加载|截图|返回|返回上一页|返回上页|退回上一页|"
+    r"上一页|下一页|网页后退|网页前进|前进|前进一页|后退|翻页|往下翻页|向下翻页|往上翻页|向上翻页|上一页翻页|"
+    r"往下滚|向下滚动|往下翻|向下滚|往下滚动|向下翻|往下滑|向下滑|"
+    r"往上滚|向上滚动|往上翻|向上滚|往上滚动|向上翻|往上滑|向上滑|"
+    r"回到顶部|滚到顶部|返回顶部|滑到顶部|滚到底部|到底部|滑到底部|拉到底部|"
+    r"再滑一点|再滚一点|再往下一点|再往上一点|继续滑|继续滚|再来一次|"
+    r"确定|确认|完成|是的|退出|全屏|切换全屏|进入全屏|退出全屏|最小化|最小化窗口|窗口最小化|"
+    r"撤销|撤回|撤销一下|撤回一下|重做|恢复撤销|反撤销|"
+    r"页面查找|页内查找|网页查找|放大页面|网页放大|放大字号|缩小页面|网页缩小|缩小字号|"
+    r"大声点|声音大一点|调大音量|音量加|音量调大|声音大点|大声一点|音量大一点|增大音量|"
+    r"小声点|声音小一点|调小音量|音量减|音量调小|声音小点|小声一点|音量小一点|减小音量|降低音量|"
+    r"系统静音|静音电脑|电脑静音|取消静音系统|取消系统静音|解除系统静音|电脑取消静音|"
+    r"窗口放左边|左半屏|分屏到左边|靠左分屏|窗口放右边|右半屏|分屏到右边|靠右分屏|"
+    r"最大化窗口|窗口铺满|铺满屏幕|窗口最大化|窗口居中|居中窗口|"
+    r"新建标签页|新开标签页|新建tab|新开tab|打开新标签页|关闭标签页|关闭当前页|关掉标签页|关掉当前页|关闭当前标签页|"
+    r"下一个标签页|切到下一个标签|上一个标签页|切到上一个标签|恢复关闭的标签页|恢复刚关的网页|"
+    r"算了|不要了|不用了|别弄了|取消吧|还是算了|"
+    r"stop|cancel|pause|resume|refresh|reload|back|done|yes|ok|undo|redo|page up|page down|never mind|scratch that)"
+)
+_COMPLETE_COMMAND_RE = re.compile(
+    rf"^(?:(?:请|帮我|给我|帮|麻烦你|麻烦|(?:please|can you|could you)\s*)*{_COMPLETE_SINGLE_PHRASES_RE}"
+    rf"|(?:请|帮我|给我|帮|麻烦你|麻烦)*[把将].+\S"
+    rf"|(?:请|帮我|给我|帮|麻烦你|麻烦)*(?:打开|开启|启动|关闭|搜索|查找|查一下|查看|播放|点击|双击|输入|发送|保存|复制|切换到|切到|不对|不是|改成|改为|换成)\s*\S.*"
+    rf"|(?:请|帮我|给我|帮|麻烦你|麻烦|(?:please|can you|could you)\s*)*(?:open|launch|start|close|search|find|calculate|compute|run|click|type|delete|send|create|check|show|go to)\s+\S.*)$",
+    re.IGNORECASE,
+)
+
+
+def _has_unclosed_delimiters(text: str) -> bool:
+    parens = full_parens = brackets = braces = cjk_quotes = curly_quotes = 0
+    for ch in text:
+        if ch == "(":
+            parens += 1
+        elif ch == ")":
+            parens = max(0, parens - 1)
+        elif ch == "（":
+            full_parens += 1
+        elif ch == "）":
+            full_parens = max(0, full_parens - 1)
+        elif ch == "[":
+            brackets += 1
+        elif ch == "]":
+            brackets = max(0, brackets - 1)
+        elif ch == "{":
+            braces += 1
+        elif ch == "}":
+            braces = max(0, braces - 1)
+        elif ch == "「":
+            cjk_quotes += 1
+        elif ch == "」":
+            cjk_quotes = max(0, cjk_quotes - 1)
+        elif ch == "“":
+            curly_quotes += 1
+        elif ch == "”":
+            curly_quotes = max(0, curly_quotes - 1)
+    return any((parens, full_parens, brackets, braces, cjk_quotes, curly_quotes))
+
+
+def _is_unclosed_dot(text: str) -> bool:
+    if not text.endswith("."):
+        return False
+    body = text[:-1]
+    if not body:
+        return True
+    prev = body[-1]
+    if prev.isdigit() or prev in "/\\:@_-.+":
+        return True
+    idx = len(body)
+    while idx > 0:
+        c = body[idx - 1]
+        if c.isascii() and (c.isalnum() or c in "_-"):
+            idx -= 1
+        else:
+            break
+    token = body[idx:]
+    if not token:
+        return False
+    lower = token.lower()
+    if lower in ("www", "http", "https"):
+        return True
+    prefix = body[:idx].strip()
+    if prefix and not prefix[-1].isascii():
+        return True
+    if not prefix and token == lower:
+        return True
+    return False
+
+
+def classify_utterance_regime(text: str, is_final: bool = False) -> str:
+    """Classify an ASR transcript into 'complete', 'neutral', or 'incomplete'."""
+    _ = is_final
+    trimmed = text.strip()
+    if not trimmed:
+        return "neutral"
+    if _has_unclosed_delimiters(trimmed):
+        return "incomplete"
+    last = trimmed[-1]
+    if last in _UNFINISHED_OP_CHARS or last in _TRAILING_PAUSE_PUNCT:
+        return "incomplete"
+    if _is_unclosed_dot(trimmed):
+        return "incomplete"
+    core = trimmed.strip(_ALL_TRAILING_PUNCT).strip()
+    if not core:
+        return "incomplete"
+    if (
+        _CN_CONJUNCTION_SUFFIX_RE.search(core)
+        or _EN_CONJUNCTION_SUFFIX_RE.search(core)
+        or _FILLER_SUFFIX_RE.search(core)
+        or _ALWAYS_DANGLING_SUFFIX_RE.search(core)
+        or _EN_DANGLING_SUFFIX_RE.search(core)
+    ):
+        return "incomplete"
+    m_verb = _DANGLING_CN_VERB_SUFFIX_RE.search(core)
+    if m_verb is not None:
+        prefix_before_verb = core[:m_verb.start()].strip()
+        has_preverbal_obj = bool(re.search(r"[把将].+", prefix_before_verb))
+        has_governing_verb = bool(
+            prefix_before_verb
+            and re.match(
+                r"^(?:请|帮我|给我|帮|麻烦你|麻烦)*(?:打开|开启|启动|关闭|搜索|查找|查一下|查看|点击|双击|切换到|切到|进入)\S*$",
+                prefix_before_verb,
+            )
+            and not _CN_CONJUNCTION_SUFFIX_RE.search(prefix_before_verb)
+            and not _ALWAYS_DANGLING_SUFFIX_RE.search(prefix_before_verb)
+        )
+        if not has_preverbal_obj and not has_governing_verb:
+            return "incomplete"
+    if last in _TERMINAL_PUNCT or last == ".":
+        return "complete"
+    if _COMPLETE_COMMAND_RE.match(core):
+        return "complete"
+    return "neutral"
 
 
 def is_actionable_voice_command(
@@ -431,9 +604,12 @@ def is_midflight_steering_command(text: str) -> tuple[bool, str]:
     cleaned = normalize_command(text)
     if not cleaned or len(cleaned) <= 1:
         return False, cleaned
+    if cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES:
+        return False, cleaned
     steer_markers = (
         "不对", "不是", "错了", "换成", "改成", "改为",
         "不要这个", "别点这个", "点第", "选第", "下面那", "上面那", "旁边那",
+        "等一下", "等等", "说错了", "我说错了", "其实", "重来", "重新来", "不是这个",
     )
     if any(m in cleaned for m in steer_markers):
         return True, cleaned
@@ -446,15 +622,18 @@ async def commit_utterance(reason: str) -> None:
             state.current_utterance_text = ""
             state.last_asr_is_final = False
             state.last_asr_change_ts = 0.0
+            state.incomplete_hold_until = 0.0
         return
 
     async with state.utterance_lock:
         raw = state.current_utterance_text.strip()
         if not raw:
+            state.incomplete_hold_until = 0.0
             return
         state.current_utterance_text = ""
         state.last_asr_is_final = False
         state.last_asr_change_ts = 0.0
+        state.incomplete_hold_until = 0.0
 
     await send_host_json({"type": "commit_utterance"})
 
@@ -488,11 +667,14 @@ async def commit_utterance(reason: str) -> None:
         print(f"[orchestrator] Ignored post-stop trailing utterance ({reason}): {cleaned!r}", flush=True)
         return
 
-    if state.voiceprint_enrolled and reason == "jev_turn" and spk_verified is False:
+    if state.voiceprint_enrolled and reason in ("jev_turn", "jev_turn_held") and spk_verified is False:
         print(f"[orchestrator] Rejected non-owner voice (prob={spk_prob}): {cleaned!r}", flush=True)
         return
 
     if state.running_task is not None and state.pending_confirmation is None:
+        if cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES:
+            await trigger_stop(clear_queue=False, reason=f"voice_abandon:{cleaned}")
+            return
         is_steer, steer_text = is_midflight_steering_command(cleaned)
         if is_steer:
             state.steer_instruction = steer_text
@@ -809,8 +991,49 @@ def _build_deixis_followup_actions(
     return [click_act, {"action": "done", "summary": f"已点击标注目标「{target_desc}」"}]
 
 
+_COMMIT_ACTION_KEYWORDS = (
+    "发送", "提交", "发布", "付款", "支付", "转账", "确认",
+    "send", "submit", "post",
+)
+
+
+def _is_commit_or_send_action(
+    action_obj: dict[str, Any],
+    ui_elements: list[dict[str, Any]],
+) -> bool:
+    act = str(action_obj.get("action") or "")
+    if act == "type_text" and bool(action_obj.get("submit")):
+        return True
+    if act == "hotkey":
+        keys = [str(k).strip().lower() for k in (action_obj.get("keys") or [])]
+        if any(k in ("enter", "return", "kp_enter") for k in keys):
+            return True
+    target_text = ""
+    if act == "click_id":
+        tid = action_obj.get("id")
+        el = next((e for e in ui_elements if e.get("id") == tid), None)
+        if el:
+            target_text = str(el.get("text", ""))
+    elif act == "click_text":
+        target_text = str(action_obj.get("text", ""))
+    elif act == "click":
+        cx = float(action_obj.get("x", -1000))
+        cy = float(action_obj.get("y", -1000))
+        for el in ui_elements:
+            if abs(float(el.get("x", 0)) - cx) < 35 and abs(float(el.get("y", 0)) - cy) < 25:
+                target_text = str(el.get("text", ""))
+                break
+        if not target_text:
+            target_text = str(action_obj.get("text", ""))
+    if target_text:
+        low = target_text.lower()
+        return any(kw in low for kw in _COMMIT_ACTION_KEYWORDS)
+    return False
+
+
 async def task_runner_loop() -> None:
     base_max_steps = int(os.environ.get("SKYDIVE_MAX_STEPS", "8"))
+    action_timeout = float(os.environ.get("SKYDIVE_ACTION_TIMEOUT", "20.0"))
     while True:
         task = await state.task_queue.get()
         try:
@@ -850,6 +1073,9 @@ async def task_runner_loop() -> None:
             last_ui_elements: list[dict[str, Any]] = []
             finished = False
             ttfa_recorded = False
+            task_write_uncertain = False
+            stale_reobserve_count = 0
+            uncertain_reobserve_used = False
             max_steps = base_max_steps
             step_idx = 1
 
@@ -863,6 +1089,7 @@ async def task_runner_loop() -> None:
                     working_instruction,
                     state.installed_apps,
                     recent_memory=state.session_memory,
+                    recent_scroll=state.last_scroll_state,
                 )
                 if (not state.dry_run and not is_deixis_followup)
                 else None
@@ -913,12 +1140,17 @@ async def task_runner_loop() -> None:
                     exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
                     t_exec0 = time.monotonic()
                     try:
-                        exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=20.0)
+                        exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=action_timeout)
                         result_obj = exec_resp.get("result", exec_resp)
                     except Exception as exc:
                         result_obj = {"ok": False, "error": str(exc)}
                     finally:
                         task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+                    if act_name == "scroll" and not (isinstance(result_obj, dict) and result_obj.get("ok") is False):
+                        state.last_scroll_state = {
+                            "dy": int(action_obj.get("dy", -480)),
+                            "ts": time.monotonic(),
+                        }
                     if isinstance(result_obj, dict) and result_obj.get("ok") is False:
                         task.status = "failed"
                         task.summary = str(result_obj.get("error", "Preflight execute failed"))
@@ -1007,10 +1239,11 @@ async def task_runner_loop() -> None:
                     res = history[-1].setdefault("result", {})
                     if isinstance(res, dict):
                         res["screen_changed"] = False
-                        res["note"] = (
-                            f"Screen barely changed (diff={diff_score:.4f}); "
-                            "try a different element id/text or coordinates."
-                        )
+                        if not res.get("uncertain_write") and not res.get("stale_observation"):
+                            res["note"] = (
+                                f"Screen barely changed (diff={diff_score:.4f}); "
+                                "try a different element id/text or coordinates."
+                            )
 
                 ui_elements = obs.get("ui_elements") or obs.get("ocr_elements") or []
                 last_ui_elements = ui_elements
@@ -1036,7 +1269,7 @@ async def task_runner_loop() -> None:
 
                 last_result_settled = False
                 vlm_counted_this_step = False
-                skill_cache_for_attempt: Any = skill_cache
+                skill_cache_for_attempt: Any = None if task_write_uncertain else skill_cache
                 deixis_actions: list[dict[str, Any]] | None = None
 
                 if step_idx == 1 and state.last_annotated_target is not None:
@@ -1152,6 +1385,7 @@ async def task_runner_loop() -> None:
                                 if (
                                     task.vlm_calls > 0
                                     and not state.dry_run
+                                    and not task_write_uncertain
                                     and "dry_run" not in task.accel_tags
                                     and os.environ.get("SKYDIVE_SKILL_CACHE", "1") != "0"
                                 ):
@@ -1237,12 +1471,40 @@ async def task_runner_loop() -> None:
                                         exec_payload["replace"] = True
                                     t_exec0 = time.monotonic()
                                     try:
-                                        exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=20.0)
+                                        exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=action_timeout)
                                     finally:
                                         task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
                                     result_obj = exec_resp.get("result", exec_resp)
                             except Exception as exc:
-                                result_obj = {"ok": False, "error": str(exc)}
+                                if _is_commit_or_send_action(action_obj, ui_elements):
+                                    task_write_uncertain = True
+                                    if "uncertain_write_guard" not in task.accel_tags:
+                                        task.accel_tags.append("uncertain_write_guard")
+                                    result_obj = {
+                                        "ok": False,
+                                        "error": str(exc),
+                                        "uncertain_write": True,
+                                        "note": (
+                                            "CRITICAL: Submit/send receipt is UNKNOWN (timeout/interrupted). "
+                                            "Inspect live UI first to check if it already took effect; NEVER blindly repeat send/submit."
+                                        ),
+                                    }
+                                else:
+                                    result_obj = {"ok": False, "error": str(exc)}
+
+                            if act_name == "scroll" and not state.dry_run and not (isinstance(result_obj, dict) and result_obj.get("ok") is False):
+                                state.last_scroll_state = {
+                                    "dy": int(action_obj.get("dy", -480)),
+                                    "ts": time.monotonic(),
+                                }
+
+                            if isinstance(result_obj, dict) and result_obj.get("stale_observation") is True:
+                                result_obj = dict(result_obj)
+                                result_obj.setdefault(
+                                    "note",
+                                    "Window focus or frame changed (stale_observation); action was NOT executed. "
+                                    "Re-observe live UI and re-ground coordinates on the next step.",
+                                )
 
                             executed_in_step += 1
                             prev_exec_result = result_obj if isinstance(result_obj, dict) else None
@@ -1272,8 +1534,33 @@ async def task_runner_loop() -> None:
                                     {"type": "voice_say", "text": str(action_obj.get("label", "在这里"))[:18]}
                                 )
 
+                            if isinstance(result_obj, dict) and result_obj.get("stale_observation") is True:
+                                if "stale_reobserve" not in task.accel_tags:
+                                    task.accel_tags.append("stale_reobserve")
+                                state.prefetched_obs = None
+                                need_skill_fallback = False
+                                if step_idx == max_steps and stale_reobserve_count < 2:
+                                    max_steps += 1
+                                    stale_reobserve_count += 1
+                                print(
+                                    f"[task {task.id}] Stale observation detected on {act_name}; aborting micro-batch to re-observe",
+                                    flush=True,
+                                )
+                                break
+
+                            if isinstance(result_obj, dict) and result_obj.get("uncertain_write") is True:
+                                need_skill_fallback = False
+                                if step_idx == max_steps and not uncertain_reobserve_used:
+                                    max_steps += 1
+                                    uncertain_reobserve_used = True
+                                print(
+                                    f"[task {task.id}] Sticky write-uncertainty guard triggered on {act_name}; forcing live UI check",
+                                    flush=True,
+                                )
+                                break
+
                             if isinstance(result_obj, dict) and result_obj.get("ok") is False:
-                                if source_tag == "skill_cache" and attempt == 0:
+                                if source_tag == "skill_cache" and attempt == 0 and not task_write_uncertain:
                                     skill_cache.invalidate(working_instruction, state.installed_apps, last_frontmost_app)
                                     if "skill_evicted" not in task.accel_tags:
                                         task.accel_tags.append("skill_evicted")
@@ -1360,15 +1647,24 @@ async def jev_client_loop() -> None:
                         state.in_speech = bool(evt.get("in_speech", False))
                         if evt.get("speech_onset") or (not prev_in and state.in_speech):
                             state.speech_onset_ts = time.monotonic()
+                            state.incomplete_hold_until = 0.0
                             await send_host_json({"type": "voice_stop"})
                             if state.running_task is not None and state.pending_confirmation is None:
                                 state.running_task.step_text = "👂 检测到开口，准备实时调整..."
+                        elif (
+                            state.speech_prob < 0.42
+                            and state.current_utterance_text.strip()
+                            and (time.monotonic() - state.last_prepare_sent_ts) >= 0.25
+                        ):
+                            state.last_prepare_sent_ts = time.monotonic()
+                            await send_host_json({"type": "prepare_utterance"})
                         await broadcast_hud_state(force=(prev_in != state.in_speech))
                     elif etype == "voiceprint_enrolled":
                         state.voiceprint_enrolled = True
                         state.voiceprint_armed = False
                         async with state.utterance_lock:
                             state.current_utterance_text = ""
+                            state.incomplete_hold_until = 0.0
                         await send_host_json({"type": "commit_utterance"})
                         await send_host_json({"type": "feedback_sound", "kind": "enrolled"})
                         await broadcast_hud_state(force=True)
@@ -1380,7 +1676,22 @@ async def jev_client_loop() -> None:
                         if evt.get("turn_complete") is True:
                             state.last_speaker_prob = evt.get("speaker_prob")
                             state.last_speaker_verified = evt.get("speaker_verified")
-                            await commit_utterance("jev_turn")
+                            forced = bool(evt.get("forced", False))
+                            cur_txt = state.current_utterance_text.strip()
+                            if state.incomplete_hold_until > 0.0:
+                                state.incomplete_hold_until = 0.0
+                                await commit_utterance("jev_turn_held")
+                            elif (
+                                not forced
+                                and cur_txt
+                                and classify_utterance_regime(cur_txt, is_final=state.last_asr_is_final) == "incomplete"
+                            ):
+                                state.incomplete_hold_until = time.monotonic() + 0.65
+                                state.last_prepare_sent_ts = time.monotonic()
+                                await send_host_json({"type": "prepare_utterance"})
+                            else:
+                                state.incomplete_hold_until = 0.0
+                                await commit_utterance("jev_turn")
         except Exception as exc:
             state.jev_ws = None
             state.speech_prob = 0.0
@@ -1392,15 +1703,27 @@ async def jev_client_loop() -> None:
 
 async def asr_watchdog_loop() -> None:
     while True:
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.12)
         text = state.current_utterance_text.strip()
         if not text or state.last_asr_change_ts <= 0:
+            state.incomplete_hold_until = 0.0
             continue
-        elapsed = time.monotonic() - state.last_asr_change_ts
-        if state.last_asr_is_final and elapsed >= 1.2:
-            await commit_utterance("asr_final_timeout")
-        elif elapsed >= 2.2 and not state.in_speech:
-            await commit_utterance("asr_idle_timeout")
+        now = time.monotonic()
+        if state.incomplete_hold_until > 0.0:
+            if now >= state.incomplete_hold_until and not state.in_speech:
+                state.incomplete_hold_until = 0.0
+                await commit_utterance("jev_turn_held")
+            continue
+        elapsed = now - state.last_asr_change_ts
+        regime = classify_utterance_regime(text, is_final=state.last_asr_is_final)
+        if state.last_asr_is_final:
+            final_cutoff = 0.55 if regime == "complete" else (1.55 if regime == "incomplete" else 0.95)
+            if elapsed >= final_cutoff:
+                await commit_utterance("asr_final_timeout")
+        elif not state.in_speech:
+            idle_cutoff = 2.5 if regime == "incomplete" else 2.0
+            if elapsed >= idle_cutoff:
+                await commit_utterance("asr_idle_timeout")
 
 
 @app.on_event("startup")
@@ -1574,6 +1897,21 @@ async def host_ws(ws: WebSocket) -> None:
                     state.last_asr_change_ts = time.monotonic()
                     if state.running_task is not None and cleaned in STOP_COMMANDS:
                         await commit_utterance("instant_stop")
+                    elif (
+                        state.running_task is not None
+                        and state.pending_confirmation is None
+                        and is_final
+                        and cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES
+                    ):
+                        await commit_utterance("instant_abandon")
+                    elif (
+                        state.incomplete_hold_until > 0.0
+                        and not state.in_speech
+                        and text.strip()
+                        and classify_utterance_regime(text, is_final=is_final) in ("complete", "neutral")
+                    ):
+                        state.incomplete_hold_until = 0.0
+                        await commit_utterance("jev_turn_held")
                     elif not is_final and text.strip():
                         asyncio.create_task(maybe_speculative_prewarm(text))
                 elif mtype == "manual_instruction":
@@ -1613,6 +1951,7 @@ async def host_ws(ws: WebSocket) -> None:
                             state.current_utterance_text = ""
                             state.last_asr_is_final = False
                             state.last_asr_change_ts = 0.0
+                            state.incomplete_hold_until = 0.0
                         state.in_speech = False
                         state.speech_prob = 0.0
                         if state.jev_ws is not None:

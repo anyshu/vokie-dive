@@ -106,6 +106,12 @@
 - **AX + 精确 OCR 并发 & 80 元素视口优先配额**：`ScreenObserver` 并发执行 `Task.detached` Vision OCR 与网页正文优先（`AXWebArea`/`AXScrollArea`/`AXSplitGroup` 先于 `AXTabGroup`/`AXToolbar`）的 AX 遍历；当元素数超过 `80` 时优先保留最多 `68` 个正文/输入控件，再以顶栏标签补齐至 `80`，彻底避免多标签页挤占网页正文编号；`ActionExecutor.clickByID` 支持越界数字 ID 按屏幕文本自愈匹配。
 - **`Holo4-27B-NVFP4` `[0, 1000]` 32px 网格与 `enable_thinking: false`**：远端 vLLM 默认推流宽度对齐 `1280`（匹配 Holo4 的 32px patch 网格，JPEG 阈值 `240 KB` / `0.64`），`deploy/vllm_rtx5090.sh` 与 `deploy/docker-compose.rtx5090.yml` 均默认配置 `--dtype bfloat16 --enable-chunked-prefill --default-chat-template-kwargs '{"enable_thinking": false}' --trust-remote-code`，兼顾 `[0, 1000]` 归一化定位精度与极低首包延迟。
 
+## Round 6 新增能力说明（BestWay 借鉴增强）
+- **三态语义断句（Tri-Regime Semantic Endpointing）与投机性提前定稿**：`classify_utterance_regime` 将话语实时判定为 `complete | neutral | incomplete`（识别未闭合括号/引号、悬空连词、语气填充词、未完域名/路径及无前置宾语的悬空及物动词）；静音初期（`speech_prob < 0.42`）下发 `prepare_utterance` 触发提前定稿，非强制 `turn_complete` 遇到 `incomplete` 残句自动留出 `650 ms` 续说保护窗口，同时 `asr_watchdog_loop` 按三态动态分档提速收尾。
+- **Zero-VLM 极速路由扩展与 `15s` 连续滚动记忆**：新增翻页（`翻页` / `往上翻页` / `page up` / `page down`）、重做（`重做` / `redo`）、页内查找（`页内查找`）、页面缩放（`放大页面` / `缩小页面`）极速快捷路由，并支持 `15s` 连续滚动方向记忆（「再滑一点 / 再滚一点 / 继续滑 / 继续滚 / 再来一次」沿最近滚动方向零 VLM 续滚，精确豁免 `"再"` 复合词拦截）。
+- **陈旧观察自动重观察 & 写操作未明防重发护栏**：执行返回 `stale_observation` 时立即截断微批次剩余动作并触发 `stale_reobserve` 下一轮重采样（不误删 `SkillCache`）；发送/提交/支付类动作执行超时或失联时触发粘性 `uncertain_write_guard`，截断批次、禁用自动重放并向模型注入 `CRITICAL` 核验提示。
+- **执行中口头放弃与纠偏词表扩展**：执行途中说「算了 / 不要了 / 不用了 / never mind / scratch that」直接触发 `voice_abandon` 刹停任务而不浪费 VLM 推理；同步扩充「等一下 / 说错了 / 其实 / 重来 / 不是这个」实时纠偏识别。
+
 ## 基准评测（`python/bench_vlm.py`）
 
 ```bash

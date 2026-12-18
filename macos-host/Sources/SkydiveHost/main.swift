@@ -247,6 +247,9 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         }
 
         switch type {
+        case "prepare_utterance":
+            speechEngine.prepareFinalize()
+
         case "commit_utterance":
             speechEngine.commitUtterance()
             Task { @MainActor in
@@ -492,6 +495,72 @@ func runSelfTest() -> Never {
             && overQuotaMerged.filter { $0.y >= 125 }.count == 68
         )
 
+        let catalogStrings = SpeechContextCatalog.contextualStrings()
+        let speechContextCatalogPassed = !catalogStrings.isEmpty
+            && catalogStrings.count <= 120
+            && !ScreenObserver.shared.installedApps.isEmpty
+
+        let redactedWithPlaceholder = ScreenObserver.sanitizeAXLabel(
+            role: "AXSecureTextField",
+            subrole: nil,
+            title: nil,
+            desc: nil,
+            placeholder: "输入密码",
+            value: "s3cr3t!"
+        )
+        let redactedEmpty = ScreenObserver.sanitizeAXLabel(
+            role: "AXTextField",
+            subrole: "AXSecureTextField",
+            title: nil,
+            desc: nil,
+            placeholder: nil,
+            value: "s3cr3t!"
+        )
+        let secureFieldRedactionPassed = redactedWithPlaceholder.isSecure
+            && !redactedWithPlaceholder.label.contains("s3cr3t!")
+            && redactedWithPlaceholder.label == "输入密码"
+            && redactedEmpty.isSecure
+            && !redactedEmpty.label.contains("s3cr3t!")
+            && redactedEmpty.label == "[密码框]"
+
+        let baseRect = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let sameWindow = ScreenObserver.isWindowObservationStale(
+            observedPID: 4242,
+            observedMode: "window",
+            observedRect: baseRect,
+            currentFrontPID: 4242,
+            ownPID: 9999,
+            currentWindowRect: CGRect(x: 105, y: 104, width: 804, height: 600)
+        )
+        let changedApp = ScreenObserver.isWindowObservationStale(
+            observedPID: 4242,
+            observedMode: "window",
+            observedRect: baseRect,
+            currentFrontPID: 5151,
+            ownPID: 9999,
+            currentWindowRect: baseRect
+        )
+        let movedWindow = ScreenObserver.isWindowObservationStale(
+            observedPID: 4242,
+            observedMode: "window",
+            observedRect: baseRect,
+            currentFrontPID: 4242,
+            ownPID: 9999,
+            currentWindowRect: CGRect(x: 140, y: 100, width: 800, height: 600)
+        )
+        let displayMode = ScreenObserver.isWindowObservationStale(
+            observedPID: 4242,
+            observedMode: "display",
+            observedRect: baseRect,
+            currentFrontPID: 5151,
+            ownPID: 9999,
+            currentWindowRect: CGRect(x: 300, y: 300, width: 500, height: 500)
+        )
+        let staleObservationGuardPassed = !sameWindow.stale
+            && changedApp.stale
+            && movedWindow.stale
+            && !displayMode.stale
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -514,6 +583,9 @@ func runSelfTest() -> Never {
             "audioEngineBootPassed": audioBootOK,
             "micSwitchPipelinePassed": switchOK,
             "trueStopStartPassed": trueStopOK,
+            "speechContextCatalogPassed": speechContextCatalogPassed,
+            "secureFieldRedactionPassed": secureFieldRedactionPassed,
+            "staleObservationGuardPassed": staleObservationGuardPassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -526,7 +598,20 @@ func runSelfTest() -> Never {
            let jsonStr = String(data: data, encoding: .utf8) {
             print(jsonStr)
         }
-        exitCode = (speechInfo.available && somTest.passed && somTest.windowCoordPassed && viewportQuotaPassed && multiChOK && audioDeviceEnumOK && audioBootOK && switchOK && trueStopOK) ? 0 : 1
+        exitCode = (
+            speechInfo.available
+            && somTest.passed
+            && somTest.windowCoordPassed
+            && viewportQuotaPassed
+            && multiChOK
+            && audioDeviceEnumOK
+            && audioBootOK
+            && switchOK
+            && trueStopOK
+            && speechContextCatalogPassed
+            && secureFieldRedactionPassed
+            && staleObservationGuardPassed
+        ) ? 0 : 1
         sem.signal()
     }
 

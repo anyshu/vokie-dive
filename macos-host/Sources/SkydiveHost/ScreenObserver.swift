@@ -35,6 +35,197 @@ struct ObservationResult: Codable {
     let installed_apps: [String]
     let ui_elements: [UIElement]
     let ocr_elements: [UIElement]
+    let observation_epoch: UInt64
+    let frontmost_pid: Int32
+}
+
+enum SpeechContextCatalog {
+    private struct Snapshot {
+        let timestamp: TimeInterval
+        let strings: [String]
+        let appAliases: [String]
+    }
+
+    private static let lock = NSLock()
+    private static var cache: Snapshot?
+    private static var warming = false
+
+    static func warm() {
+        let shouldStart: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let cache, now - cache.timestamp < 120 { return false }
+            if warming { return false }
+            warming = true
+            return true
+        }()
+        guard shouldStart else { return }
+        Task.detached(priority: .utility) {
+            let snapshot = buildSnapshot()
+            lock.withLock {
+                cache = snapshot
+                warming = false
+            }
+        }
+    }
+
+    static func contextualStrings() -> [String] {
+        let cached: Snapshot? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache
+        }()
+        if let cached {
+            if ProcessInfo.processInfo.systemUptime - cached.timestamp >= 120 {
+                warm()
+            }
+            return cached.strings
+        }
+        let snapshot = buildSnapshot()
+        lock.lock()
+        cache = snapshot
+        warming = false
+        lock.unlock()
+        return snapshot.strings
+    }
+
+    static func installedAppAliases() -> [String] {
+        let cached: Snapshot? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache
+        }()
+        if let cached {
+            if ProcessInfo.processInfo.systemUptime - cached.timestamp >= 120 {
+                warm()
+            }
+            return cached.appAliases
+        }
+        let snapshot = buildSnapshot()
+        lock.lock()
+        cache = snapshot
+        warming = false
+        lock.unlock()
+        return snapshot.appAliases
+    }
+
+    private static func localizedPlistKeys() -> [String] {
+        var keys = ["zh_CN", "zh-Hans", "zh_Hans", "en"]
+        let current = Locale.current.identifier
+        if !keys.contains(current) {
+            keys.insert(current, at: 0)
+        }
+        return keys
+    }
+
+    private static func buildSnapshot() -> Snapshot {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let appDirs = [
+            "/Applications",
+            "/Applications/Utilities",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            home + "/Applications"
+        ]
+
+        var appAliases = [String]()
+        var seenAppAliases = Set<String>()
+        var terms = [String]()
+        var seenTerms = Set<String>()
+
+        func addTerm(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard clean.count >= 2, clean.count <= 40, seenTerms.insert(clean.lowercased()).inserted else { return }
+            terms.append(clean)
+        }
+
+        func addAlias(_ raw: String?) {
+            guard let raw else { return }
+            var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.hasSuffix(".app") {
+                name = String(name.dropLast(4))
+            }
+            guard name.count >= 2, name.count <= 48, seenAppAliases.insert(name.lowercased()).inserted else { return }
+            appAliases.append(name)
+            addTerm(name)
+        }
+
+        let localeKeys = localizedPlistKeys()
+        for dir in appDirs {
+            guard let items = try? fm.contentsOfDirectory(
+                at: URL(fileURLWithPath: dir, isDirectory: true),
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in items where url.pathExtension == "app" {
+                addAlias(url.deletingPathExtension().lastPathComponent)
+
+                let plistURL = url.appendingPathComponent("Contents/Info.plist")
+                if let data = try? Data(contentsOf: plistURL),
+                   let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                    addAlias(plist["CFBundleDisplayName"] as? String)
+                    addAlias(plist["CFBundleName"] as? String)
+                }
+
+                let loctableURL = url.appendingPathComponent("Contents/Resources/InfoPlist.loctable")
+                if let data = try? Data(contentsOf: loctableURL),
+                   let table = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                    for key in localeKeys {
+                        if let entry = table[key] as? [String: Any] {
+                            addAlias(entry["CFBundleDisplayName"] as? String)
+                            addAlias(entry["CFBundleName"] as? String)
+                        }
+                    }
+                }
+
+                for lproj in ["zh_CN.lproj", "zh-Hans.lproj", "en.lproj"] {
+                    let stringsURL = url.appendingPathComponent("Contents/Resources/\(lproj)/InfoPlist.strings")
+                    if let data = try? Data(contentsOf: stringsURL),
+                       let entry = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                        addAlias(entry["CFBundleDisplayName"] as? String)
+                        addAlias(entry["CFBundleName"] as? String)
+                    }
+                }
+            }
+        }
+
+        let workspaceRoots = [
+            home + "/Desktop",
+            home + "/Documents",
+            home + "/Github",
+            home + "/Projects",
+            home + "/Developer",
+            home + "/Workspace",
+            home + "/working/github",
+            home + "/working/gitbfb"
+        ]
+        for root in workspaceRoots where fm.fileExists(atPath: root) {
+            guard let items = try? fm.contentsOfDirectory(
+                at: URL(fileURLWithPath: root, isDirectory: true),
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            var dirCount = 0
+            for url in items {
+                guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                addTerm(url.lastPathComponent)
+                dirCount += 1
+                if dirCount >= 24 || terms.count >= 120 { break }
+            }
+            if terms.count >= 120 { break }
+        }
+
+        let sortedApps = appAliases.sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+        return Snapshot(
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            strings: Array(terms.prefix(120)),
+            appAliases: sortedApps
+        )
+    }
 }
 
 private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -84,6 +275,9 @@ final class ScreenObserver: @unchecked Sendable {
     private var _cachedObsPID: pid_t = -1
     private var _obsCacheDirty: Bool = true
     private var _dirtyMotionFrames: Int = 0
+    private var _latestObservationEpoch: UInt64 = 0
+    private var _latestObservedPID: pid_t = -1
+    private var _latestObservedMode: String = "display"
     let installedApps: [String]
 
     private init() {
@@ -149,16 +343,57 @@ final class ScreenObserver: @unchecked Sendable {
     }
 
     private static func scanInstalledApps() -> [String] {
-        var names = Set<String>()
-        let fm = FileManager.default
-        for dir in ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"] {
-            if let items = try? fm.contentsOfDirectory(atPath: dir) {
-                for item in items where item.hasSuffix(".app") {
-                    names.insert(String(item.dropLast(4)))
-                }
+        return SpeechContextCatalog.installedAppAliases()
+    }
+
+    static func isWindowObservationStale(
+        observedPID: pid_t,
+        observedMode: String,
+        observedRect: CGRect,
+        currentFrontPID: pid_t,
+        ownPID: pid_t,
+        currentWindowRect: CGRect?
+    ) -> (stale: Bool, reason: String?) {
+        guard observedPID > 0, observedMode == "window" else {
+            return (false, nil)
+        }
+        if currentFrontPID > 0 && currentFrontPID != ownPID && currentFrontPID != observedPID {
+            return (true, "stale_observation: frontmost app changed from pid \(observedPID) to \(currentFrontPID)")
+        }
+        if let cur = currentWindowRect {
+            if abs(cur.minX - observedRect.minX) > 28
+                || abs(cur.minY - observedRect.minY) > 28
+                || abs(cur.width - observedRect.width) > 40
+                || abs(cur.height - observedRect.height) > 40 {
+                return (true, "stale_observation: target window moved or resized")
             }
         }
-        return names.sorted()
+        return (false, nil)
+    }
+
+    func validateLiveActionTarget() -> (valid: Bool, reason: String?) {
+        let snap = withLock {
+            (pid: _latestObservedPID, mode: _latestObservedMode, rect: _latestCaptureRect)
+        }
+        guard snap.pid > 0, snap.mode == "window" else {
+            return (true, nil)
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let currentFrontPID = frontApp?.processIdentifier ?? -1
+        let frontName = frontApp?.localizedName ?? ""
+        let currentWinRect: CGRect? = (currentFrontPID == snap.pid || currentFrontPID == ownPID)
+            ? findFrontmostWindowViaCG(pid: snap.pid, frontName: currentFrontPID == ownPID ? "" : frontName)?.rect
+            : nil
+        let res = Self.isWindowObservationStale(
+            observedPID: snap.pid,
+            observedMode: snap.mode,
+            observedRect: snap.rect,
+            currentFrontPID: currentFrontPID,
+            ownPID: ownPID,
+            currentWindowRect: currentWinRect
+        )
+        return (!res.stale, res.reason)
     }
 
     func hasScreenCapturePermission() -> Bool {
@@ -404,10 +639,45 @@ final class ScreenObserver: @unchecked Sendable {
         }
     }
 
+    private static let nodeAttrKeys: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        kAXPlaceholderValueAttribute,
+        kAXValueAttribute
+    ]
+    private static let nodeAttrKeysCF: CFArray = nodeAttrKeys as CFArray
+
+    static func sanitizeAXLabel(
+        role: String,
+        subrole: String?,
+        title: String?,
+        desc: String?,
+        placeholder: String?,
+        value: String?
+    ) -> (isSecure: Bool, label: String) {
+        let isSecure = (role == "AXSecureTextField" || subrole == "AXSecureTextField")
+        func clean(_ s: String?) -> String? {
+            guard let s else { return nil }
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if isSecure {
+            let label = clean(title) ?? clean(desc) ?? clean(placeholder) ?? "[密码框]"
+            return (true, label)
+        }
+        let label = clean(title) ?? clean(desc) ?? clean(placeholder) ?? clean(value) ?? ""
+        return (false, label)
+    }
+
     private func axRoleShort(_ role: String) -> String? {
         switch role {
         case "AXButton": return "button"
         case "AXTextField": return "input"
+        case "AXSecureTextField": return "input"
         case "AXTextArea": return "input"
         case "AXSearchField": return "search"
         case "AXLink": return "link"
@@ -424,6 +694,47 @@ final class ScreenObserver: @unchecked Sendable {
         case "AXStaticText": return "text"
         default: return nil
         }
+    }
+
+    private func copyAXNodeAttributes(_ element: AXUIElement) -> [String: AnyObject]? {
+        var valuesRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(element, Self.nodeAttrKeysCF, [], &valuesRef)
+        guard err == .success,
+              let rawValues = valuesRef as? [AnyObject],
+              rawValues.count == Self.nodeAttrKeys.count else {
+            return nil
+        }
+        var attrs: [String: AnyObject] = [:]
+        attrs.reserveCapacity(Self.nodeAttrKeys.count)
+        for (idx, val) in rawValues.enumerated() {
+            if val is NSNull { continue }
+            if CFGetTypeID(val) == AXValueGetTypeID() {
+                let axType = AXValueGetType(val as! AXValue)
+                if axType == .axError || axType == .illegal {
+                    continue
+                }
+            }
+            attrs[Self.nodeAttrKeys[idx]] = val
+        }
+        return attrs
+    }
+
+    private func trimmedString(from attrVal: AnyObject?) -> String? {
+        guard let s = attrVal as? String else { return nil }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func cgPoint(from attrVal: AnyObject?) -> CGPoint? {
+        guard let val = attrVal, CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero
+        return AXValueGetValue(val as! AXValue, .cgPoint, &pt) ? pt : nil
+    }
+
+    private func cgSize(from attrVal: AnyObject?) -> CGSize? {
+        guard let val = attrVal, CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+        var sz = CGSize.zero
+        return AXValueGetValue(val as! AXValue, .cgSize, &sz) ? sz : nil
     }
 
     private func axStringAttr(_ element: AXUIElement, _ attr: String) -> String? {
@@ -528,7 +839,7 @@ final class ScreenObserver: @unchecked Sendable {
         var queue: [(el: AXUIElement, depth: Int)] = [(startEl, 0)]
         var head = 0
         var visited = 0
-        let maxVisited = 700
+        let maxVisited = 850
         let maxDepth = 16
         let deadline = CFAbsoluteTimeGetCurrent() + 0.26
         var rawAX: [(element: UIElement, ref: AXUIElement)] = []
@@ -541,10 +852,11 @@ final class ScreenObserver: @unchecked Sendable {
             head += 1
             visited += 1
 
-            if let roleRaw = axStringAttr(current, kAXRoleAttribute),
+            if let attrs = copyAXNodeAttributes(current),
+               let roleRaw = trimmedString(from: attrs[kAXRoleAttribute]),
                let shortRole = axRoleShort(roleRaw),
-               let pos = axPointAttr(current, kAXPositionAttribute),
-               let size = axSizeAttr(current, kAXSizeAttribute),
+               let pos = cgPoint(from: attrs[kAXPositionAttribute]),
+               let size = cgSize(from: attrs[kAXSizeAttribute]),
                size.width >= 10, size.height >= 10,
                size.width <= captureRect.width * 0.96,
                size.height <= captureRect.height * 0.88 {
@@ -557,12 +869,16 @@ final class ScreenObserver: @unchecked Sendable {
                     let normW = max(1, min(1000, Int((size.width / captureRect.width * 1000.0).rounded())))
                     let normH = max(1, min(1000, Int((size.height / captureRect.height * 1000.0).rounded())))
 
-                    let label = axStringAttr(current, kAXTitleAttribute)
-                        ?? axStringAttr(current, kAXDescriptionAttribute)
-                        ?? axStringAttr(current, kAXPlaceholderValueAttribute)
-                        ?? axStringAttr(current, kAXValueAttribute)
-                        ?? ""
-                    let clipped = String(label.replacingOccurrences(of: "\n", with: " ").prefix(40))
+                    let subroleRaw = trimmedString(from: attrs[kAXSubroleAttribute])
+                    let sanitized = Self.sanitizeAXLabel(
+                        role: roleRaw,
+                        subrole: subroleRaw,
+                        title: attrs[kAXTitleAttribute] as? String,
+                        desc: attrs[kAXDescriptionAttribute] as? String,
+                        placeholder: attrs[kAXPlaceholderValueAttribute] as? String,
+                        value: attrs[kAXValueAttribute] as? String
+                    )
+                    let clipped = String(sanitized.label.replacingOccurrences(of: "\n", with: " ").prefix(40))
 
                     let skipStaticText = (shortRole == "text") && (clipped.isEmpty || clipped.count > 32 || size.height > 48)
                     // Skip giant unlabeled rows & verbose non-interactive static blocks
@@ -985,7 +1301,13 @@ final class ScreenObserver: @unchecked Sendable {
         }
 
         let roiB64 = roiFocus.flatMap { cropROI(normX: $0.x, normY: $0.y) } ?? ""
-        let curTiles = withLock { _isStreaming ? _latestActiveTiles : 0 }
+        let snapState = withLock { () -> (tiles: Int, epoch: UInt64) in
+            _latestObservationEpoch &+= 1
+            _latestObservedPID = frontPID
+            _latestObservedMode = captureMode
+            return (_isStreaming ? _latestActiveTiles : 0, _latestObservationEpoch)
+        }
+        let curTiles = snapState.tiles
 
         let result = ObservationResult(
             screenshot_path: somPath,
@@ -1008,7 +1330,9 @@ final class ScreenObserver: @unchecked Sendable {
             screen_height: Int(mainBounds.height),
             installed_apps: installedApps,
             ui_elements: merged,
-            ocr_elements: merged
+            ocr_elements: merged,
+            observation_epoch: snapState.epoch,
+            frontmost_pid: frontPID
         )
         if roiFocus == nil {
             withLock {

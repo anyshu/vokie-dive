@@ -145,7 +145,44 @@ _SYS_SHORTCUT_RULES: list[tuple[frozenset[str], dict[str, Any], str]] = [
         {"action": "hotkey", "keys": ["cmd", "shift", "t"]},
         "已恢复关闭的标签页",
     ),
+    (
+        frozenset({"翻页", "往下翻页", "向下翻页", "page down"}),
+        {"action": "scroll", "dy": -960},
+        "已向下翻页",
+    ),
+    (
+        frozenset({"往上翻页", "向上翻页", "上一页翻页", "page up"}),
+        {"action": "scroll", "dy": 960},
+        "已向上翻页",
+    ),
+    (
+        frozenset({"重做", "恢复撤销", "反撤销", "redo"}),
+        {"action": "hotkey", "keys": ["cmd", "shift", "z"]},
+        "已重做",
+    ),
+    (
+        frozenset({"页面查找", "页内查找", "网页查找"}),
+        {"action": "hotkey", "keys": ["cmd", "f"]},
+        "已打开页内查找",
+    ),
+    (
+        frozenset({"放大页面", "网页放大", "放大字号"}),
+        {"action": "hotkey", "keys": ["cmd", "="]},
+        "已放大页面",
+    ),
+    (
+        frozenset({"缩小页面", "网页缩小", "缩小字号"}),
+        {"action": "hotkey", "keys": ["cmd", "-"]},
+        "已缩小页面",
+    ),
 ]
+
+REPEAT_SCROLL_WINDOW_SEC = 15.0
+REPEAT_SCROLL_PHRASES = frozenset({
+    "再滑一点", "再滚一点", "再往下一点", "再往上一点", "继续滑", "继续滚", "再来一次",
+})
+_REPEAT_SCROLL_DOWN_PHRASES = frozenset({"再往下一点"})
+_REPEAT_SCROLL_UP_PHRASES = frozenset({"再往上一点"})
 
 _SYS_SHORTCUT_LOOKUP: dict[str, tuple[dict[str, Any], str]] = {
     phrase.lower(): (act, summary)
@@ -154,18 +191,52 @@ _SYS_SHORTCUT_LOOKUP: dict[str, tuple[dict[str, Any], str]] = {
 }
 
 
-def fast_system_shortcut_action(instruction: str) -> list[dict[str, Any]] | None:
+def fast_system_shortcut_action(
+    instruction: str,
+    frontmost_app: str = "",
+    recent_scroll: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]] | None:
     """Match unambiguous single-intent desktop/browser/media/volume commands in <1ms."""
+    _ = frontmost_app
     raw = instruction.strip()
     if not raw:
         return None
-    if any(marker in raw for marker in _SYS_COMPOUND_OR_GUIDE_MARKERS):
-        return None
     cleaned = raw.rstrip("。！! ").strip()
-    cleaned = re.sub(r"^(?:请|帮我|麻烦你|麻烦|给我)+\s*", "", cleaned)
+    cleaned = re.sub(r"^(?:请|帮我|麻烦你|麻烦|给我)+\s*", "", cleaned).strip()
     if not cleaned:
         return None
-    hit = _SYS_SHORTCUT_LOOKUP.get(cleaned.lower())
+    norm_key = cleaned.lower()
+    is_repeat_scroll = norm_key in REPEAT_SCROLL_PHRASES
+    for marker in _SYS_COMPOUND_OR_GUIDE_MARKERS:
+        # Only exact repeat-scroll phrases may bypass the "再" compound-intent guard.
+        if marker == "再" and is_repeat_scroll:
+            continue
+        if marker in raw:
+            return None
+
+    if is_repeat_scroll:
+        cur_ts = time.monotonic() if now is None else float(now)
+        fresh_dy: int | None = None
+        if recent_scroll and recent_scroll.get("dy") is not None:
+            age = cur_ts - float(recent_scroll.get("ts", 0.0))
+            if 0.0 <= age <= REPEAT_SCROLL_WINDOW_SEC:
+                prev_dy = int(recent_scroll.get("dy", 0))
+                if prev_dy != 0:
+                    fresh_dy = prev_dy
+
+        if norm_key in _REPEAT_SCROLL_DOWN_PHRASES:
+            dy = -abs(fresh_dy) if fresh_dy is not None else -480
+            return [{"action": "scroll", "dy": dy}, {"action": "done", "summary": "已继续向下滚动"}]
+        if norm_key in _REPEAT_SCROLL_UP_PHRASES:
+            return [{"action": "scroll", "dy": 480}, {"action": "done", "summary": "已继续向上滚动"}]
+        if fresh_dy is None:
+            return None
+        dy = -480 if fresh_dy < 0 else 480
+        summary = "已继续向下滚动" if dy < 0 else "已继续向上滚动"
+        return [{"action": "scroll", "dy": dy}, {"action": "done", "summary": summary}]
+
+    hit = _SYS_SHORTCUT_LOOKUP.get(norm_key)
     if hit is None:
         return None
     action_tpl, summary = hit
@@ -230,9 +301,10 @@ def try_zero_observe_preflight(
     instruction: str,
     installed_apps: list[str],
     recent_memory: list[dict[str, Any]] | None = None,
+    recent_scroll: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str] | None:
     """Zero-observe preflight for screen-independent shortcuts, web/Bilibili searches, and single app launches."""
-    sys_fast = fast_system_shortcut_action(instruction)
+    sys_fast = fast_system_shortcut_action(instruction, recent_scroll=recent_scroll)
     if sys_fast is not None:
         return sys_fast, "sys_fast_route"
 

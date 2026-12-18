@@ -102,6 +102,26 @@ final class ActionExecutor {
         }
 
         let waitSettle = (actionDict["wait_settle"] as? Bool) ?? false
+        let hasTargetID = numberValue(actionDict["id"]) != nil
+        let requiresFreshObservation = (
+            action == "click_id"
+            || action == "click_text"
+            || action == "click"
+            || action == "right_click"
+            || action == "drag"
+            || (action == "type_text" && hasTargetID)
+        )
+        if requiresFreshObservation && (actionDict["allow_stale"] as? Bool) != true {
+            let check = ScreenObserver.shared.validateLiveActionTarget()
+            if !check.valid {
+                return [
+                    "ok": false,
+                    "error": check.reason ?? "stale_observation",
+                    "stale_observation": true
+                ]
+            }
+        }
+
         let result: [String: Any]
 
         switch action {
@@ -774,15 +794,15 @@ final class ActionExecutor {
     }
 
     private func sendHotkey(keys: [String], waitSettle: Bool = false) async -> [String: Any] {
-        var flags: CGEventFlags = []
+        var modifiers: CGEventFlags = []
         var mainKey: CGKeyCode?
         for raw in keys {
             let k = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             switch k {
-            case "cmd", "command", "meta": flags.insert(.maskCommand)
-            case "shift": flags.insert(.maskShift)
-            case "alt", "option": flags.insert(.maskAlternate)
-            case "ctrl", "control": flags.insert(.maskControl)
+            case "cmd", "command", "meta": modifiers.insert(.maskCommand)
+            case "shift": modifiers.insert(.maskShift)
+            case "alt", "option": modifiers.insert(.maskAlternate)
+            case "ctrl", "control": modifiers.insert(.maskControl)
             default:
                 mainKey = keyCodeMap[k]
             }
@@ -790,13 +810,44 @@ final class ActionExecutor {
         guard let code = mainKey else {
             return ["ok": false, "error": "Unknown hotkey keys: \(keys)"]
         }
+
+        let modifierOrder: [(flag: CGEventFlags, keyCode: CGKeyCode)] = [
+            (.maskControl, 59),
+            (.maskAlternate, 58),
+            (.maskShift, 56),
+            (.maskCommand, 55),
+        ].filter { modifiers.contains($0.flag) }
+
         let src = makeAIEventSource()
-        let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)
-        down?.flags = flags
-        let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
-        up?.flags = flags
-        postAIEvent(down)
-        postAIEvent(up)
+        var runningFlags = CGEventFlags()
+        var releaseOrder: [(keyCode: CGKeyCode, flags: CGEventFlags)] = []
+
+        for mod in modifierOrder {
+            let previousFlags = runningFlags
+            runningFlags.insert(mod.flag)
+            if let modDown = CGEvent(keyboardEventSource: src, virtualKey: mod.keyCode, keyDown: true) {
+                modDown.flags = runningFlags
+                postAIEvent(modDown)
+            }
+            releaseOrder.append((mod.keyCode, previousFlags))
+        }
+
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true) {
+            down.flags = runningFlags
+            postAIEvent(down)
+        }
+        if let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+            up.flags = runningFlags
+            postAIEvent(up)
+        }
+
+        for mod in releaseOrder.reversed() {
+            if let modUp = CGEvent(keyboardEventSource: src, virtualKey: mod.keyCode, keyDown: false) {
+                modUp.flags = mod.flags
+                postAIEvent(modUp)
+            }
+        }
+
         try? await Task.sleep(nanoseconds: 60_000_000)
         var out: [String: Any] = ["ok": true, "detail": "hotkey \(keys.joined(separator: "+"))"]
         if waitSettle {
@@ -805,9 +856,51 @@ final class ActionExecutor {
         return out
     }
 
+    private func preferredScrollLocation() -> CGPoint? {
+        guard let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else {
+            return nil
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let cursor = CGEvent(source: nil)?.location
+        var frontRect: CGRect?
+        var cursorOverOwnWindow = false
+
+        for window in windows {
+            guard let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  !rect.isEmpty else {
+                continue
+            }
+            // SkydiveHost HUD/pill windows use elevated levels (.floating / .screenSaver), so match ownPID across all layers.
+            if ownerPID == ownPID, let cursor, rect.contains(cursor) {
+                cursorOverOwnWindow = true
+            }
+            if ownerPID == frontPID,
+               (window[kCGWindowLayer as String] as? Int) == 0,
+               frontRect == nil {
+                frontRect = rect
+            }
+        }
+
+        guard let frontRect else { return nil }
+        if let cursor, !cursorOverOwnWindow, frontRect.contains(cursor) {
+            return nil
+        }
+        return CGPoint(x: frontRect.midX, y: frontRect.midY)
+    }
+
     private func scroll(dx: Int32, dy: Int32) -> [String: Any] {
         let src = makeAIEventSource()
-        postAIEvent(CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+        guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
+            return ["ok": false, "error": "Failed to create scroll CGEvent"]
+        }
+        if let targetLocation = preferredScrollLocation() {
+            ev.location = targetLocation
+        }
+        postAIEvent(ev)
         return ["ok": true, "detail": "scroll dy=\(dy)"]
     }
 

@@ -19,6 +19,7 @@ HOST_BIN = ROOT_DIR / "macos-host" / ".build" / "release" / "SkydiveHost"
 if str(PY_DIR) not in sys.path:
     sys.path.insert(0, str(PY_DIR))
 
+from orchestrator import classify_utterance_regime  # noqa: E402
 from turbo_engine import try_zero_observe_preflight  # noqa: E402
 from vlm_brain import IncrementalActionExtractor, VLMBrain, load_dotenv_file  # noqa: E402
 
@@ -135,6 +136,63 @@ def _eval_offline_routing() -> list[dict[str, Any]]:
         and res10[0][0] == {"action": "window_tile", "layout": "left_half"}
     )
     cases.append(("case_10_window_tile", ok10, {"instruction": "窗口放左边", "result": res10}))
+
+    # 11: Round 6 15s repeat-scroll memory & compound guard
+    res11_hit = try_zero_observe_preflight("再滑一点", apps, recent_scroll={"dy": -480, "ts": now_ts - 4.0})
+    res11_exp = try_zero_observe_preflight("再滑一点", apps, recent_scroll={"dy": -480, "ts": now_ts - 20.0})
+    res11_cmp = try_zero_observe_preflight("再滑一点然后点击登录", apps, recent_scroll={"dy": -480, "ts": now_ts - 1.0})
+    ok11 = (
+        res11_hit is not None
+        and res11_hit[1] == "sys_fast_route"
+        and res11_hit[0][0] == {"action": "scroll", "dy": -480}
+        and res11_exp is None
+        and res11_cmp is None
+    )
+    cases.append(
+        (
+            "case_11_repeat_scroll_memory",
+            ok11,
+            {"hit": res11_hit, "expired": res11_exp, "compound": res11_cmp},
+        )
+    )
+
+    # 12: Round 6 page/redo/find/zoom shortcuts
+    r12_page = try_zero_observe_preflight("翻页", apps)
+    r12_redo = try_zero_observe_preflight("重做", apps)
+    r12_find = try_zero_observe_preflight("页内查找", apps)
+    r12_zoom = try_zero_observe_preflight("放大页面", apps)
+    ok12 = (
+        r12_page is not None and r12_page[0][0] == {"action": "scroll", "dy": -960}
+        and r12_redo is not None and r12_redo[0][0] == {"action": "hotkey", "keys": ["cmd", "shift", "z"]}
+        and r12_find is not None and r12_find[0][0] == {"action": "hotkey", "keys": ["cmd", "f"]}
+        and r12_zoom is not None and r12_zoom[0][0] == {"action": "hotkey", "keys": ["cmd", "="]}
+    )
+    cases.append(
+        (
+            "case_12_round6_shortcuts",
+            ok12,
+            {"page": r12_page, "redo": r12_redo, "find": r12_find, "zoom": r12_zoom},
+        )
+    )
+
+    # 13: Round 6 tri-regime semantic endpointing
+    regime_checks = {
+        "打开 Chrome": classify_utterance_regime("打开 Chrome"),
+        "打开 Chrome 然后": classify_utterance_regime("打开 Chrome 然后"),
+        "打开": classify_utterance_regime("打开"),
+        "打开 github.": classify_utterance_regime("打开 github."),
+        "打开「设置": classify_utterance_regime("打开「设置"),
+        "今天天气不错": classify_utterance_regime("今天天气不错"),
+    }
+    ok13 = (
+        regime_checks["打开 Chrome"] == "complete"
+        and regime_checks["打开 Chrome 然后"] == "incomplete"
+        and regime_checks["打开"] == "incomplete"
+        and regime_checks["打开 github."] == "incomplete"
+        and regime_checks["打开「设置"] == "incomplete"
+        and regime_checks["今天天气不错"] == "neutral"
+    )
+    cases.append(("case_13_tri_regime_endpointing", ok13, regime_checks))
 
     return [{"name": name, "passed": ok, "detail": detail} for name, ok, detail in cases]
 
