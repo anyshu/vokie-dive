@@ -4,7 +4,8 @@ import CoreGraphics
 import Foundation
 
 private final class KeyableHUDPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+    var allowKeyFocus = true
+    override var canBecomeKey: Bool { allowKeyFocus }
     override var canBecomeMain: Bool { false }
 }
 
@@ -575,6 +576,9 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     }
 
     @objc private func handleInputSubmit() {
+        if isAIRunningTask {
+            return
+        }
         let text = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         inputField.stringValue = ""
@@ -644,6 +648,14 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         }
     }
 
+    func releaseKeyFocusForAI() {
+        (panel as? KeyableHUDPanel)?.allowKeyFocus = false
+        if let p = panel, p.isKeyWindow || p.firstResponder !== p {
+            p.makeFirstResponder(nil)
+            p.resignKey()
+        }
+    }
+
     func updateTasks(
         running: String?,
         stepText: String?,
@@ -652,6 +664,10 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         pendingConfirmation: String? = nil
     ) {
         isAIRunningTask = (running != nil)
+        (panel as? KeyableHUDPanel)?.allowKeyFocus = !isAIRunningTask
+        if isAIRunningTask {
+            releaseKeyFocusForAI()
+        }
         refreshStatusBarTitle()
         if !isAIRunningTask {
             humanMoveAccum = 0
@@ -673,7 +689,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         queueLabel?.stringValue = "⏳ 待执行队列: \(queuedCount)\(preview)   |   Option+Space 静音 · 动鼠标让权 · Esc×2 中断"
     }
 
-    func dodgeIfOverlapping(at cgPoint: CGPoint, duration: Double = 0.34) {
+    func dodgeIfOverlapping(at cgPoint: CGPoint, duration: Double = 0.90) {
         guard let panel = panel, let primary = NSScreen.screens.first else { return }
         let cocoaPt = NSPoint(x: cgPoint.x, y: primary.frame.height - cgPoint.y)
         guard panel.frame.insetBy(dx: -18, dy: -18).contains(cocoaPt) else { return }

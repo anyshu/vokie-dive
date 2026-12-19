@@ -2,6 +2,7 @@ import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from difflib import SequenceMatcher
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from turbo_engine import (
     find_netease_app,
     has_explicit_local_app_intent,
     parse_bilibili_intent,
+    parse_site_search_intent,
     site_home_url,
     strip_app_modifiers,
     strip_leading_spoken_filler,
@@ -74,7 +76,7 @@ Rules:
 - NEVER click or guess an ID from read-only Screen Text Context (OCR) — OCR text has NO clickability guarantee. If a target button/icon has no numbered red box, visually inspect the clean screenshot pixels and use {"action": "click", "x": <0..1000>, "y": <0..1000>, "count": 1}.
 - NEVER invent an ID not listed in UI Elements.
 - Pure graphical icon controls (such as a media player's circular play/pause triangle button ▶ / ||, previous/next track |◀ ▶|, modal dialog close ×, speaker/volume icon, or settings gear) frequently have NO numbered red box! When the target icon itself has NO red box around it, you MUST use {"action": "click", "x": <0..1000>, "y": <0..1000>, "count": 1} (or {"action": "annotate", "x": ..., "y": ..., ...} when guiding) aimed directly at the visual center of that icon — NEVER click or annotate a neighboring numbered box (such as loop/shuffle mode icons, song titles, or lyrics) as a substitute!
-- For search or text inputs WITHOUT a numbered red box: click the input box and immediately type in ONE micro-batch instead of splitting across turns: {"actions": [{"action": "click", "x": <0..1000>, "y": <0..1000>, "count": 1}, {"action": "type_text", "text": "...", "replace": true, "submit": true}]}. Do NOT emit a separate hotkey cmd+a step when "replace": true handles clearing.
+- For search or text inputs WITHOUT a numbered red box: click the input box and immediately type in ONE micro-batch instead of splitting across turns: {"actions": [{"action": "click", "x": <0..1000>, "y": <0..1000>, "count": 1}, {"action": "type_text", "text": "...", "replace": true, "submit": true}]}. Do NOT emit a separate hotkey cmd+a step when "replace": true handles clearing. When the target input/address bar HAS a numbered red box id, call {"action": "type_text", "id": <id>, "text": "...", "replace": true, "submit": true} directly without a separate click_id step.
 - When opening an app (e.g. "网易云音乐", "微信", "Spotify"), ALWAYS use {"action": "open_app", "name": "<app from Installed Apps>"} if it exists in Installed Apps. NEVER open its website via open_url unless the user explicitly asks for the website/browser ("网页"/"网站"/"浏览器") or the app is absent from Installed Apps.
 - In click_id or type_text, "id" MUST strictly come from the UI Elements list (1..80). NEVER mistake episode numbers or webpage text numbers (e.g. "204", "72") for a SoM element id.
 - When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.
@@ -84,6 +86,9 @@ Rules:
 - If the utterance is obvious unrelated background chatter with no desktop control or screen-Q&A intent, output {"action": "done", "summary": "ignored_chatter", "ignored": true} without opening apps or clicking.
 - On music/video list rows where play buttons only appear on hover, output {"actions": [{"action": "hover", "id": ...}, {"action": "click_id", "id": ..., "count": 2}]} or hover first.
 - When multiple consecutive actions on the SAME visible screen are obvious (e.g. type_text into id 12 then done), return {"actions": [...]}.
+- Unknown Apps & Unscanned Resources: When a spoken app name is absent from Installed Apps, pick the closest phonetic/spelling candidate from Installed Apps OR use Spotlight ({"action": "hotkey", "keys": ["cmd", "space"]}) — NEVER substitute an unrelated chat app (e.g. WeChat). For unscanned websites, online docs, or special web resources, use the browser address bar (["cmd", "l"]) or in-app search (["cmd", "k"] / ["cmd", "f"]).
+- Prefer click_text for named chats/rows/contacts: When a target chat, contact, or list item (e.g. "黄诚", "打个大西瓜") appears visibly on screen without a clearly labeled red box, prefer {"action": "click_text", "text": "<exact visible text>"} over guessing raw (x, y) coordinates.
+- Verify recipient & stop cleanly: Before type_text(..., submit=true) in a chat app, verify the active chat header or input placeholder ("给 XXX 发消息") matches the target recipient/group; if it shows someone else, switch to the right chat FIRST. Once type_text(..., submit=true) sends a message/prompt and the sent bubble or AI loading/response state is visible, return "done" immediately — NEVER click a newly appeared Stop/Cancel button.
 - Consult Recent Session Context and Scratchpad for follow-up pronouns ("刚才", "第三首", "查到的内容").
 - If a previous step reports "screen_changed": false, do NOT repeat that same action; pick a different id/text or coordinates.
 - Do NOT output "wait" unless a webpage is actively blank/loading; if the goal is already visible or complete, output "done".
@@ -93,7 +98,11 @@ Rules:
 - Long tasks may span many screens (open app -> navigate -> search -> open result -> act). Output "done" ONLY when the ENTIRE User Task is visibly complete; NEVER output "done" after an intermediate sub-step.
 - Consult Progress Log (oldest first): NEVER redo completed sub-steps. If the log shows an action failing or causing no visible change, switch strategy (different element, scroll, hotkey, or open_url).
 - "type_text" MUST carry the COMPLETE target text in ONE action. NEVER split a word or phrase across multiple type_text actions.
-- Optionally append "memo" (<=30 Chinese chars) AFTER "actions" describing current progress and next sub-goal, e.g. {"actions":[...],"memo":"已进入B站搜索结果，下一步点第一集"}."""
+- When an "Execution Plan" is present, follow its active [→] step strictly in order; NEVER skip intermediate steps (such as creating a new session/conversation or entering the target chat), and do NOT output "done" until all plan steps are visibly complete.
+- Copy any quoted text from User Task character-for-character into type_text with ZERO edits or paraphrasing; ONLY use "$T1"/"$T2" slot tokens if an explicit "Verbatim Text Slots" block is shown below User Task.
+- Optionally append "memo" (<=30 Chinese chars) AFTER "actions" describing current progress and next sub-goal, e.g. {"actions":[...],"memo":"已进入B站搜索结果，下一步点第一集"}.
+- To navigate to a known website or URL in a browser, prefer {"action": "open_url", "url": "https://..."} instead of manually clicking '+' and typing into the address bar.
+- Keep JSON minimal: omit default "count": 1 and "replace": false; include "memo" ONLY on key phase transitions (e.g. entering results or player page). Avoid unnecessary "wait" when the target UI is already visible."""
 
 
 class VLMBrain:
@@ -316,10 +325,15 @@ class VLMBrain:
         wants_browser = "浏览器" in inst_low
         wants_wechat = "微信" in inst_low
 
-        prioritized: list[str] = []
-        others: list[str] = []
+        ascii_tokens = [tok for tok in re.findall(r"[a-z0-9]{2,}", inst_low)]
+        _skeleton = lambda s: re.sub(r"[aeiouyh]", "", s.lower())
+
+        scored_fuzzy: list[tuple[float, str]] = []
+        exact_prioritized: list[str] = []
+        exact_seen: set[str] = set()
         for app_name in dedup:
             app_low = app_name.lower()
+            app_compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", app_low)
             is_match = (
                 (len(app_low) >= 2 and app_low in inst_low)
                 or (wants_netease and ("netease" in app_low or "网易" in app_name))
@@ -327,10 +341,96 @@ class VLMBrain:
                 or (wants_wechat and ("wechat" in app_low or "微信" in app_name))
             )
             if is_match:
-                prioritized.append(app_name)
-            else:
-                others.append(app_name)
-        return (prioritized + others)[:limit]
+                exact_prioritized.append(app_name)
+                exact_seen.add(app_low)
+                continue
+            if ascii_tokens and app_compact:
+                best_score = 0.0
+                app_skel = _skeleton(app_compact)
+                for tok in ascii_tokens:
+                    tok_skel = _skeleton(tok)
+                    r_raw = SequenceMatcher(None, tok, app_compact).ratio()
+                    r_skel = (
+                        SequenceMatcher(None, tok_skel, app_skel).ratio()
+                        if (tok_skel and app_skel)
+                        else 0.0
+                    )
+                    prefix_bonus = 0.15 if (len(tok) >= 3 and len(app_compact) >= 3 and tok[:3] == app_compact[:3]) else 0.0
+                    score = min(1.0, max(r_raw, 0.5 * (r_raw + r_skel)) + prefix_bonus)
+                    if score > best_score:
+                        best_score = score
+                if best_score >= 0.50:
+                    scored_fuzzy.append((best_score, app_name))
+
+        scored_fuzzy.sort(key=lambda pair: (-pair[0], pair[1].lower()))
+        for _, app_name in scored_fuzzy[:8]:
+            if app_name.lower() not in exact_seen:
+                exact_prioritized.append(app_name)
+                exact_seen.add(app_name.lower())
+        others = [a for a in dedup if a.lower() not in exact_seen]
+        return (exact_prioritized + others)[:limit]
+
+    @staticmethod
+    def _detect_phonetic_app_hint(instruction: str, installed: list[str]) -> tuple[str, list[str]] | None:
+        inst = strip_leading_spoken_filler(instruction).strip()
+        if not inst or not installed:
+            return None
+        m = re.match(
+            r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*([A-Za-z0-9][A-Za-z0-9 ._-]{1,24}|[\u4e00-\u9fffA-Za-z0-9]{2,16})",
+            inst,
+        )
+        if not m:
+            return None
+        spoken = strip_app_modifiers(m.group(1).strip(" ，,。！？!?、：:;；\"'“”‘’"))
+        if not spoken or len(spoken) < 2:
+            return None
+        generic_nouns = {
+            "网页", "网站", "浏览器", "页面", "桌面", "文件", "窗口",
+            "链接", "设置", "视频", "音乐", "歌曲", "标签页", "主页",
+        }
+        if spoken in generic_nouns:
+            return None
+        if site_home_url(spoken) is not None:
+            return None
+        if _resolve_app_name(spoken, installed) is not None:
+            return None
+
+        tok = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", spoken.lower())
+        if len(tok) < 2:
+            return None
+        _skel = lambda s: re.sub(r"[aeiouyh]", "", s.lower())
+        tok_skel = _skel(tok)
+
+        seen_apps: set[str] = set()
+        scored: list[tuple[float, int, str]] = []
+        for raw in installed:
+            name = str(raw).strip()
+            if not name or name.lower() in seen_apps:
+                continue
+            seen_apps.add(name.lower())
+            app_compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", name.lower())
+            if not app_compact:
+                continue
+            r_raw = SequenceMatcher(None, tok, app_compact).ratio()
+            app_skel = _skel(app_compact)
+            r_skel = (
+                SequenceMatcher(None, tok_skel, app_skel).ratio()
+                if (tok_skel and app_skel)
+                else 0.0
+            )
+            prefix_bonus = (
+                0.15
+                if (len(tok) >= 3 and len(app_compact) >= 3 and tok[:3] == app_compact[:3])
+                else 0.0
+            )
+            score = min(1.0, max(r_raw, 0.5 * (r_raw + r_skel)) + prefix_bonus)
+            if score >= 0.62:
+                scored.append((score, abs(len(app_compact) - len(tok)), name))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda item: (-item[0], item[1], item[2].lower()))
+        return spoken, [item[2] for item in scored[:3]]
 
     @staticmethod
     def _format_ui_elements(elements: list[dict[str, Any]], limit: int = 80) -> str:
@@ -495,7 +595,9 @@ class VLMBrain:
             lines.append(f"Already Executed Portion: {executed_prefix}")
         latest_delta = str(live_voice_state.get("latest_delta") or "").strip()
         if latest_delta:
-            lines.append(f"New Spoken Delta (execute next): {latest_delta}")
+            lines.append(
+                f"New Spoken Delta (execute NEXT without redoing Already Executed Portion): {latest_delta}"
+            )
         return "\n".join(lines) + "\n"
 
     def _build_user_prompt(
@@ -512,8 +614,9 @@ class VLMBrain:
         installed = screen_info.get("installed_apps", [])
         ui_elements = screen_info.get("ui_elements") or []
         ocr_elements = screen_info.get("ocr_elements") or []
+        ui_limit = max(20, int(os.environ.get("SKYDIVE_VLM_UI_LIMIT", "80") or "80"))
         ui_text = (
-            self._format_ui_elements(ui_elements)
+            self._format_ui_elements(ui_elements, limit=ui_limit)
             if ui_elements
             else "(none — locate target visually on the screenshot and use click(x, y))"
         )
@@ -521,8 +624,17 @@ class VLMBrain:
             1 for e in ui_elements
             if e.get("source") == "ax" and e.get("role") != "text"
         )
+        labeled_ax_count = sum(
+            1 for e in ui_elements
+            if e.get("source") == "ax" and e.get("role") != "text" and str(e.get("text", "")).strip()
+        )
+        empty_ax_count = max(0, ax_interactive_count - labeled_ax_count)
         ocr_section = ""
-        if ax_interactive_count < 12 and ocr_elements:
+        if (
+            ax_interactive_count < 12
+            or labeled_ax_count < 10
+            or (ax_interactive_count > 0 and empty_ax_count * 2 >= ax_interactive_count)
+        ) and ocr_elements:
             existing_keys = {
                 (str(e.get("text", "")).strip(), int(e.get("x", 0) or 0), int(e.get("y", 0) or 0))
                 for e in ui_elements
@@ -541,7 +653,11 @@ class VLMBrain:
         progress_log = self._format_progress_log(history)
 
         ctx_block = ""
+        plan_block = ""
         if session_context:
+            plan_raw = str(session_context.get("task_plan_block") or "").strip()
+            if plan_raw:
+                plan_block = plan_raw + "\n\n"
             recent = session_context.get("recent_tasks") or []
             scratchpad = str(session_context.get("scratchpad") or "").strip()
             memos = [str(m).strip() for m in (session_context.get("memos") or []) if str(m).strip()]
@@ -567,9 +683,21 @@ class VLMBrain:
 
         # Order stable prefix fields first to maximize vLLM --enable-prefix-caching KV hits
         selected_apps = self._select_prompt_installed_apps(instruction, [str(a) for a in installed])
+        hint_block = ""
+        app_hint = self._detect_phonetic_app_hint(instruction, [str(a) for a in installed])
+        if app_hint is not None:
+            spoken_name, cands = app_hint
+            hint_block = (
+                f'App Name Hint: "{spoken_name}" is not an exact installed app; '
+                f"closest phonetic/spelling match(es) in Installed Apps: {', '.join(cands)}. "
+                f'Prefer open_app("{cands[0]}") if it fits the user\'s intent (or Spotlight cmd+space); '
+                f"NEVER substitute an unrelated app like WeChat.\n"
+            )
         return (
             f"Installed Apps: {', '.join(selected_apps)}\n"
             f"User Task: {instruction}\n"
+            f"{hint_block}"
+            f"{plan_block}"
             f"{live_block}"
             f"{ctx_block}"
             f"Current Step: {step_idx} | Capture Mode: {capture_mode}\n"
@@ -659,6 +787,19 @@ class VLMBrain:
                     if history[-1].get("result", {}).get("ok") is not False:
                         return {"action": "done", "summary": f"已在 B 站打开搜索: {clean_q}"}
                 return None
+
+        # Site search (GitHub, YouTube, Zhihu, Taobao, JD, Xiaohongshu, Douyin)
+        site_search = parse_site_search_intent(inst)
+        if site_search is not None:
+            site_name, url, clean_q, has_followup = site_search
+            if step_idx == 1:
+                return {"action": "open_url", "url": url}
+            if has_followup:
+                return None
+            if step_idx == 2 and history and history[-1]["action"].get("action") == "open_url":
+                if history[-1].get("result", {}).get("ok") is not False:
+                    return {"action": "done", "summary": f"已在 {site_name} 打开搜索: {clean_q}"}
+            return None
 
         # Web search (with Bilibili window-title awareness)
         m_web = re.match(
@@ -1031,8 +1172,9 @@ class VLMBrain:
         capture_mode = screen_info.get("capture_mode", "display")
         ui_elements = screen_info.get("ui_elements") or []
         ocr_elements = screen_info.get("ocr_elements") or []
+        ui_limit = max(20, int(os.environ.get("SKYDIVE_VLM_UI_LIMIT", "80") or "80"))
         ui_text = (
-            self._format_ui_elements(ui_elements)
+            self._format_ui_elements(ui_elements, limit=ui_limit)
             if ui_elements
             else "(none — locate target visually on the screenshot and use click(x, y))"
         )
@@ -1040,8 +1182,17 @@ class VLMBrain:
             1 for e in ui_elements
             if e.get("source") == "ax" and e.get("role") != "text"
         )
+        labeled_ax_count = sum(
+            1 for e in ui_elements
+            if e.get("source") == "ax" and e.get("role") != "text" and str(e.get("text", "")).strip()
+        )
+        empty_ax_count = max(0, ax_interactive_count - labeled_ax_count)
         ocr_section = ""
-        if ax_interactive_count < 12 and ocr_elements:
+        if (
+            ax_interactive_count < 12
+            or labeled_ax_count < 10
+            or (ax_interactive_count > 0 and empty_ax_count * 2 >= ax_interactive_count)
+        ) and ocr_elements:
             existing_keys = {
                 (str(e.get("text", "")).strip(), int(e.get("x", 0) or 0), int(e.get("y", 0) or 0))
                 for e in ui_elements

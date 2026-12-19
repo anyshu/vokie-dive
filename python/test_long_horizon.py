@@ -22,12 +22,24 @@ if str(PY_DIR) not in sys.path:
 
 from continuous_stream import extract_closed_executable_prefix  # noqa: E402
 from orchestrator import (  # noqa: E402
+    _is_same_ineffective_target,
     _recent_identical_actions,
     classify_utterance_regime,
     is_actionable_voice_command,
     is_midflight_steering_command,
 )
-from turbo_engine import try_zero_observe_preflight  # noqa: E402
+from planner import (  # noqa: E402
+    PlanStep,
+    TaskPlan,
+    TaskPlanner,
+    extract_quoted_literals,
+    resolve_and_guard_type_text,
+)
+from turbo_engine import (  # noqa: E402
+    extract_command_template,
+    parse_site_search_intent,
+    try_zero_observe_preflight,
+)
 from vlm_brain import VLMBrain  # noqa: E402
 
 
@@ -446,6 +458,185 @@ def test_h_integration_15_steps() -> None:
     print("PASS: test_h_integration_15_steps")
 
 
+def test_i_site_search_and_app_alias() -> None:
+    res = try_zero_observe_preflight(
+        "打开 Google Chrome 新建标签页访问 GitHub 并搜索 vllm",
+        ["Google Chrome"],
+    )
+    assert res is not None, "Expected preflight result for GitHub search"
+    actions, tag = res
+    assert tag == "zero_obs_launch", tag
+    assert actions[0] == {"action": "open_url", "url": "https://github.com/search?q=vllm"}, actions
+
+    parsed = parse_site_search_intent("在知乎搜索大模型并点击第一条")
+    assert parsed is not None, parsed
+    site_name, url, clean_q, has_followup = parsed
+    assert site_name == "知乎" and clean_q == "大模型" and has_followup is True, parsed
+    assert "zhihu.com/search" in url and "%E5%A4%A7%E6%A8%A1%E5%9E%8B" in url, url
+    assert try_zero_observe_preflight("在知乎搜索大模型并点击第一条", ["Google Chrome"]) is None
+
+    brain = VLMBrain()
+    step1 = brain._try_fast_route(
+        "在知乎搜索大模型并点击第一条",
+        1,
+        [],
+        {"installed_apps": ["Google Chrome"], "frontmost_app": "Finder"},
+    )
+    assert step1 == {"action": "open_url", "url": url}, step1
+    step2 = brain._try_fast_route(
+        "在知乎搜索大模型并点击第一条",
+        2,
+        [{"step": 1, "action": step1, "result": {"ok": True}}],
+        {"installed_apps": ["Google Chrome"], "frontmost_app": "Google Chrome"},
+    )
+    assert step2 is None, f"Expected step 2 fast_route to yield to VLM on follow-up, got {step2}"
+
+    assert _is_same_ineffective_target(
+        {"action": "open_app", "name": "网易云音乐"},
+        {"action": "open_app", "name": "NeteaseMusic"},
+        [],
+    ) is True
+    print("PASS: test_i_site_search_and_app_alias")
+
+
+def test_j_planner_slots_and_verbatim_guard() -> None:
+    lits1 = extract_quoted_literals('打开 Multi，找到“打个大西瓜”群，发送一条：“大家好，我是 Vokie Dive。”')
+    assert lits1 == ["打个大西瓜", "大家好，我是 Vokie Dive。"], lits1
+    lits2 = extract_quoted_literals("打开 Dimcode，新建 session 或 conversation，并输入‘今天上海的天气如何？’ and 'hello'")
+    assert lits2 == ["今天上海的天气如何？", "hello"], lits2
+
+    plan_moti = TaskPlan(
+        instruction='打开 Multi，找到“打个大西瓜”群，发送一条：“大家好，我是 Vokie Dive。”',
+        resolved_app="Moti",
+        slots={"$T1": "打个大西瓜", "$T2": "大家好，我是 Vokie Dive。"},
+        steps=[
+            PlanStep(id=1, kind="open_app", goal="打开 Moti", app="Moti"),
+            PlanStep(id=2, kind="navigate", goal="进入 $T1 群聊", text_slot="$T1"),
+            PlanStep(id=3, kind="input_and_send", goal="发送 $T2", text_slot="$T2", submit=True),
+        ],
+    )
+    assert resolve_and_guard_type_text("$T2", plan_moti, plan_moti.instruction) == (
+        "大家好，我是 Vokie Dive。",
+        "slot_expand",
+    )
+    assert resolve_and_guard_type_text("$T1", None, plan_moti.instruction) == (
+        "大家好，我是 Vokie Dive。",
+        "slot_fallback_expand",
+    )
+    assert resolve_and_guard_type_text("你好，我是 Vokie Dive。", plan_moti, plan_moti.instruction) == (
+        "大家好，我是 Vokie Dive。",
+        "verbatim_guard",
+    )
+    assert resolve_and_guard_type_text("“大家好，我是 Vokie Dive。”", plan_moti, plan_moti.instruction) == (
+        "大家好，我是 Vokie Dive。",
+        "strip_outer_quotes",
+    )
+    assert resolve_and_guard_type_text("打个大西瓜", plan_moti, plan_moti.instruction) == (
+        "打个大西瓜",
+        None,
+    )
+
+    plan_dim = TaskPlan(
+        instruction="打开 Dimcode，新建 session 或 conversation，并输入‘今天上海的天气如何？’",
+        resolved_app="DimAgent",
+        slots={"$T1": "今天上海的天气如何？"},
+        steps=[
+            PlanStep(id=1, kind="open_app", goal="打开 DimAgent", app="DimAgent"),
+            PlanStep(id=2, kind="create_new", goal="新建 session 或 conversation"),
+            PlanStep(id=3, kind="input_and_send", goal="输入 $T1", text_slot="$T1", submit=True),
+        ],
+    )
+    assert resolve_and_guard_type_text("今天台灣的天气如何？", plan_dim, plan_dim.instruction) == (
+        "今天上海的天气如何？",
+        "verbatim_guard",
+    )
+
+    # Pattern 3 regression guard
+    assert extract_command_template(
+        "打开 DimAgent，新建 session 或 conversation，并输入‘今天上海的天气如何？’",
+        ["DimAgent", "Antigravity"],
+    ) is None
+    tpl_ok = extract_command_template("打开 Antigravity 并输入你好", ["Antigravity"])
+    assert tpl_ok is not None and tpl_ok[0] == "app_type:antigravity" and tpl_ok[1]["text"] == "你好", tpl_ok
+
+    prompt_open = TaskPlanner.format_plan_for_prompt(plan_moti, "Moti", set())
+    assert "[✓] 1. [open_app]" in prompt_open and "[→] 2. [navigate]" in prompt_open, prompt_open
+    prompt_sent = TaskPlanner.format_plan_for_prompt(plan_moti, "Moti", {"$T2"})
+    assert "[✓] 3. [input_and_send]" in prompt_sent, prompt_sent
+    print("PASS: test_j_planner_slots_and_verbatim_guard")
+
+
+def test_k_freefall_streaming_and_app_promotion() -> None:
+    many_apps = [f"DummyApp_{i:03d}" for i in range(135)] + ["Moti", "DimAgent", "Antigravity"]
+    promoted_moti = VLMBrain._select_prompt_installed_apps(
+        "打开 Multi，找到“黄诚”，发送一条：“大家好，我是 Vokie Dive。”",
+        many_apps,
+        limit=120,
+    )
+    assert "Moti" in promoted_moti, f"Expected Moti promoted into top 120, got {promoted_moti[:15]}"
+
+    promoted_dim = VLMBrain._select_prompt_installed_apps(
+        "打开 Dimcode，新建 session 或 conversation",
+        many_apps,
+        limit=120,
+    )
+    assert "DimAgent" in promoted_dim, f"Expected DimAgent promoted into top 120, got {promoted_dim[:15]}"
+
+    semi_ax_screen = {
+        "frontmost_app": "Moti",
+        "window_title": "Moti",
+        "capture_mode": "window",
+        "installed_apps": ["Moti"],
+        "ui_elements": [
+            {"id": i, "source": "ax", "role": "button", "text": "", "x": 40, "y": 100 + i * 25}
+            for i in range(1, 21)
+        ],
+        "ocr_elements": [
+            {"source": "ocr", "role": "text", "text": "黄诚", "x": 180, "y": 600},
+            {"source": "ocr", "role": "text", "text": "俞涛", "x": 180, "y": 650},
+        ],
+    }
+    brain = VLMBrain()
+    prompt = brain._build_user_prompt(
+        "找到黄诚并发送消息",
+        1,
+        [],
+        semi_ax_screen,
+    )
+    assert "Screen Text Context" in prompt and "黄诚" in prompt, prompt
+
+    hint_multi = VLMBrain._detect_phonetic_app_hint(
+        "打开 Multi，找到“黄诚”，发送一条：“大家好，我是 Vokie Dive。”",
+        many_apps,
+    )
+    assert hint_multi is not None and hint_multi[0] == "Multi" and hint_multi[1][0] == "Moti", hint_multi
+
+    hint_dim = VLMBrain._detect_phonetic_app_hint(
+        "打开 Dimcode，新建 session 或 conversation",
+        many_apps,
+    )
+    assert hint_dim is not None and hint_dim[0] == "Dimcode" and hint_dim[1][0] == "DimAgent", hint_dim
+
+    assert VLMBrain._detect_phonetic_app_hint("打开 Moti，找到黄诚", many_apps) is None
+    assert VLMBrain._detect_phonetic_app_hint("打开 B站", many_apps) is None
+
+    multi_prompt = brain._build_user_prompt(
+        "打开 Multi，找到“黄诚”，发送一条：“大家好，我是 Vokie Dive。”",
+        1,
+        [],
+        {
+            "frontmost_app": "Finder",
+            "window_title": "Desktop",
+            "capture_mode": "display",
+            "installed_apps": many_apps,
+            "ui_elements": [],
+            "ocr_elements": [],
+        },
+    )
+    assert "App Name Hint:" in multi_prompt and 'open_app("Moti")' in multi_prompt, multi_prompt
+    print("PASS: test_k_freefall_streaming_and_app_promotion")
+
+
 if __name__ == "__main__":
     test_a_voice_filter()
     test_b_steering()
@@ -455,4 +646,7 @@ if __name__ == "__main__":
     test_f_recent_identical_actions()
     test_g_site_preflight()
     test_h_integration_15_steps()
+    test_i_site_search_and_app_alias()
+    test_j_planner_slots_and_verbatim_guard()
+    test_k_freefall_streaming_and_app_promotion()
     print("ALL LONG HORIZON TESTS PASSED")

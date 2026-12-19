@@ -25,9 +25,15 @@ from continuous_stream import (
     merge_session_instruction,
     split_spoken_clauses,
 )
+from planner import (
+    TaskPlan,
+    TaskPlanner,
+    resolve_and_guard_type_text,
+)
 from turbo_engine import (
     SkillCache,
     _resolve_app_name,
+    canonical_app_key,
     find_netease_app,
     has_explicit_local_app_intent,
     headless_web_lookup,
@@ -39,6 +45,7 @@ from vlm_brain import VLMBrain
 app = FastAPI(title="Skydive MVP Orchestrator")
 brain = VLMBrain()
 skill_cache = SkillCache()
+task_planner = TaskPlanner()
 
 FILLER_WORDS = {"嗯", "啊", "呃", "哦", "哎", "额", "um", "uh"}
 PAUSE_LISTENING_COMMANDS = {"停止收音", "停止录音", "停止监听", "关闭麦克风", "暂停收音", "暂停监听"}
@@ -1517,9 +1524,9 @@ def _is_same_ineffective_target(
         idx2 = int(prev_action.get("index", 0) or 0)
         return bool(t1 and t1 == t2 and idx1 == idx2)
     if act1 == "open_app" and act2 == "open_app":
-        n1 = str(action_obj.get("name", "")).strip().lower()
-        n2 = str(prev_action.get("name", "")).strip().lower()
-        return bool(n1 and n1 == n2)
+        k1 = canonical_app_key(str(action_obj.get("name", "")))
+        k2 = canonical_app_key(str(prev_action.get("name", "")))
+        return bool(k1 and k1 == k2)
     return False
 
 
@@ -1652,6 +1659,10 @@ async def task_runner_loop() -> None:
             history: list[dict[str, Any]] = []
             vlm_turns: list[dict[str, Any]] = []
             task_memos: list[str] = []
+            task_plan: TaskPlan | None = None
+            planner_attempted = False
+            completed_text_slots: set[str] = set()
+            premature_done_rejects = 0
             consecutive_waits = 0
             total_wait_sec = 0.0
             prev_raw_frame: np.ndarray | None = None
@@ -1917,6 +1928,7 @@ async def task_runner_loop() -> None:
                             working_instruction = f"{task.instruction}（实时纠偏：{steer_txt}）"
                             delta_instruction = working_instruction
                         task.step_text = f"⚡ 实时纠偏: {steer_txt}"
+                        task_plan = None
                         if "live_steer" not in task.accel_tags:
                             task.accel_tags.append("live_steer")
                         max_steps = min(continuous_max_steps if task.is_continuous_session else max_steps + 2, max(max_steps, step_idx + 2))
@@ -1968,6 +1980,36 @@ async def task_runner_loop() -> None:
 
                 obs: dict[str, Any]
                 step_observe_ms = 0
+                should_plan_now = (
+                    step_idx == 1
+                    and not planner_attempted
+                    and not is_deixis_followup
+                    and not state.dry_run
+                    and task_planner.is_enabled()
+                    and task_planner.should_plan(working_instruction, state.installed_apps)
+                )
+                async def _plan_with_cancel(apps_list: list[str], front_app: str) -> TaskPlan | None:
+                    plan_fut = asyncio.create_task(
+                        task_planner.plan_task(working_instruction, apps_list, front_app)
+                    )
+                    cancel_fut = asyncio.create_task(state.cancel_current_event.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {plan_fut, cancel_fut},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if state.cancel_current_event.is_set() and not plan_fut.done():
+                            plan_fut.cancel()
+                            with contextlib.suppress(BaseException):
+                                await plan_fut
+                            return None
+                        return await plan_fut
+                    finally:
+                        if not cancel_fut.done():
+                            cancel_fut.cancel()
+                            with contextlib.suppress(BaseException):
+                                await cancel_fut
+
                 if step_idx == 1 and state.prefetched_obs is not None and (time.monotonic() - state.prefetched_ts) <= 3.5:
                     obs = state.prefetched_obs
                     state.prefetched_obs = None
@@ -1977,7 +2019,16 @@ async def task_runner_loop() -> None:
                     state.prefetched_obs = None
                     t_obs0 = time.monotonic()
                     try:
-                        obs = await host_rpc("observe_request", extra=obs_extra or None, timeout=15.0)
+                        if should_plan_now and state.installed_apps:
+                            planner_attempted = True
+                            task.step_text = "规划任务步骤..."
+                            await broadcast_hud_state(force=True)
+                            obs, task_plan = await asyncio.gather(
+                                host_rpc("observe_request", extra=obs_extra or None, timeout=15.0),
+                                _plan_with_cancel(state.installed_apps, last_frontmost_app),
+                            )
+                        else:
+                            obs = await host_rpc("observe_request", extra=obs_extra or None, timeout=15.0)
                     except Exception as exc:
                         step_observe_ms = max(0, int((time.monotonic() - t_obs0) * 1000))
                         task.observe_ms += step_observe_ms
@@ -1995,6 +2046,73 @@ async def task_runner_loop() -> None:
                     state.installed_apps = [str(a) for a in obs["installed_apps"]]
 
                 last_frontmost_app = str(obs.get("frontmost_app", "Unknown"))
+                if (
+                    step_idx == 1
+                    and not planner_attempted
+                    and not is_deixis_followup
+                    and not state.dry_run
+                    and task_planner.is_enabled()
+                    and task_planner.should_plan(working_instruction, state.installed_apps)
+                ):
+                    planner_attempted = True
+                    task_plan = await _plan_with_cancel(
+                        state.installed_apps,
+                        last_frontmost_app,
+                    )
+                if state.cancel_current_event.is_set():
+                    task.status = "cancelled"
+                    break
+
+                if step_idx == 1 and task_plan is not None:
+                    if "vokie_flash_planner" not in task.accel_tags:
+                        task.accel_tags.append("vokie_flash_planner")
+                    print(
+                        f"[task {task.id}] (vokie_flash_planner) {task_plan.elapsed_ms}ms "
+                        f"app={task_plan.resolved_app} slots={json.dumps(task_plan.slots, ensure_ascii=False)} "
+                        f"steps={[s.goal for s in task_plan.steps]}",
+                        flush=True,
+                    )
+                    if (
+                        task_plan.resolved_app
+                        and canonical_app_key(last_frontmost_app) != canonical_app_key(task_plan.resolved_app)
+                    ):
+                        open_act = {"action": "open_app", "name": task_plan.resolved_app}
+                        task.fast_hits += 1
+                        task.current_step = step_idx
+                        task.step_text = format_step_label(step_idx, open_act)
+                        await broadcast_hud_state(force=True)
+                        print(
+                            f"[task {task.id}] (planner_open_app) {task.step_text} -> {json.dumps(open_act, ensure_ascii=False)}",
+                            flush=True,
+                        )
+                        if not ttfa_recorded:
+                            task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
+                            ttfa_recorded = True
+                        exec_payload = dict(open_act)
+                        exec_payload["wait_settle"] = True
+                        t_exec0 = time.monotonic()
+                        try:
+                            exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=action_timeout)
+                            open_res = exec_resp.get("result", exec_resp)
+                        except Exception as exc:
+                            open_res = {"ok": False, "error": str(exc)}
+                        finally:
+                            task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+                        history.append(
+                            {
+                                "step": step_idx,
+                                "action": open_act,
+                                "result": open_res,
+                                "ui_elements": obs.get("ui_elements") or [],
+                            }
+                        )
+                        print(
+                            f"[task {task.id}] step {step_idx} perf: observe_ms={step_observe_ms} "
+                            f"vlm_first_action_ms=0 prompt_tokens=-",
+                            flush=True,
+                        )
+                        step_idx += 1
+                        continue
                 screenshot_path = obs.get("screenshot_path")
                 screenshot_b64 = obs.get("screenshot_b64")
                 roi_b64 = obs.get("roi_b64")
@@ -2043,6 +2161,12 @@ async def task_runner_loop() -> None:
                     "vlm_turns": vlm_turns,
                     "memos": task_memos[-3:],
                 }
+                if task_plan is not None:
+                    session_context["task_plan_block"] = task_planner.format_plan_for_prompt(
+                        task_plan,
+                        last_frontmost_app,
+                        completed_text_slots,
+                    )
                 if task.is_continuous_session:
                     session_context["live_voice_state"] = {
                         "is_continuous": True,
@@ -2094,6 +2218,7 @@ async def task_runner_loop() -> None:
                     for attempt in range(2):
                         executed_in_step = 0
                         prev_exec_result: dict[str, Any] | None = None
+                        prev_executed_act_name: str = ""
                         need_skill_fallback = False
                         need_stream_replan = False
 
@@ -2108,10 +2233,31 @@ async def task_runner_loop() -> None:
                             if state.steer_event.is_set():
                                 break
 
+                            if (
+                                task.is_continuous_session
+                                and state.live_goal_version > processed_goal_version
+                                and executed_in_step >= 1
+                            ):
+                                need_stream_replan = True
+                                if "stream_replan" not in task.accel_tags:
+                                    task.accel_tags.append("stream_replan")
+                                print(
+                                    f"[task {task.id}] StreamGuard aborted stale micro-batch on live_goal_version update",
+                                    flush=True,
+                                )
+                                break
+
                             act_name = action_obj.get("action")
+                            nav_changed_guard = (
+                                prev_executed_act_name in ("click_id", "click", "click_text", "open_app", "open_url")
+                                and act_name in ("click_id", "click", "click_text", "right_click", "type_text", "done")
+                            )
                             if (
                                 executed_in_step >= 1
-                                and act_name in ("click_id", "click", "click_text", "right_click")
+                                and (
+                                    act_name in ("click_id", "click", "click_text", "right_click")
+                                    or nav_changed_guard
+                                )
                                 and isinstance(prev_exec_result, dict)
                             ):
                                 changed_tiles = int(prev_exec_result.get("active_tiles", 0) or 0)
@@ -2122,7 +2268,7 @@ async def task_runner_loop() -> None:
                                         task.accel_tags.append("visual_guard")
                                     print(
                                         f"[task {task.id}] Visual guard aborted stale batch before {act_name} "
-                                        f"(active_tiles={changed_tiles}, app_switched={app_switched})",
+                                        f"(prev={prev_executed_act_name}, active_tiles={changed_tiles}, app_switched={app_switched})",
                                         flush=True,
                                     )
                                     break
@@ -2169,6 +2315,40 @@ async def task_runner_loop() -> None:
                                     break
 
                                 done_summary = str(action_obj.get("summary", "done"))
+                                _failure_markers = ("未安装", "找不到", "不存在", "无法", "失败", "not found", "not installed")
+                                missing_plan_slots = [
+                                    s.text_slot
+                                    for s in (task_plan.steps if task_plan else [])
+                                    if s.kind == "input_and_send"
+                                    and s.text_slot
+                                    and s.text_slot not in completed_text_slots
+                                ]
+                                if (
+                                    missing_plan_slots
+                                    and premature_done_rejects < 1
+                                    and step_idx < max_steps
+                                    and not any(m in done_summary.lower() for m in _failure_markers)
+                                ):
+                                    premature_done_rejects += 1
+                                    history.append(
+                                        {
+                                            "step": step_idx,
+                                            "action": action_obj,
+                                            "result": {
+                                                "ok": False,
+                                                "note": (
+                                                    f"CRITICAL: Planned input_and_send step ({', '.join(missing_plan_slots)}) "
+                                                    "has NOT been executed yet. Continue executing the remaining plan steps instead of returning done early."
+                                                ),
+                                            },
+                                            "ui_elements": ui_elements,
+                                        }
+                                    )
+                                    print(
+                                        f"[task {task.id}] Rejected premature done at step {step_idx} (missing {missing_plan_slots})",
+                                        flush=True,
+                                    )
+                                    break
                                 if action_obj.get("note"):
                                     state.scratchpad = str(action_obj["note"]).strip()
 
@@ -2265,6 +2445,20 @@ async def task_runner_loop() -> None:
                                 finished = True
                                 break
                             if state.steer_event.is_set():
+                                break
+
+                            if (
+                                task.is_continuous_session
+                                and state.live_goal_version > processed_goal_version
+                                and executed_in_step >= 1
+                            ):
+                                need_stream_replan = True
+                                if "stream_replan" not in task.accel_tags:
+                                    task.accel_tags.append("stream_replan")
+                                print(
+                                    f"[task {task.id}] StreamGuard aborted stale micro-batch on live_goal_version update",
+                                    flush=True,
+                                )
                                 break
 
                             if act_name in ("click", "click_id", "click_text") and consecutive_no_change_clicks >= 3:
@@ -2432,6 +2626,21 @@ async def task_runner_loop() -> None:
                                         await send_host_json({"type": "preview_box", "element": preview_el, "color": "cyan", "duration": 0.9})
                                     result_obj = {"ok": True, "dry_run": True, "settled": True, "detail": f"dry_run skipped {act_name}"}
                                 else:
+                                    if act_name == "type_text":
+                                        raw_type_txt = str(action_obj.get("text", ""))
+                                        resolved_txt, guard_reason = resolve_and_guard_type_text(
+                                            raw_type_txt,
+                                            task_plan,
+                                            working_instruction,
+                                        )
+                                        if guard_reason:
+                                            print(
+                                                f"[task {task.id}] ({guard_reason}) type_text: {raw_type_txt!r} -> {resolved_txt!r}",
+                                                flush=True,
+                                            )
+                                            action_obj["text"] = resolved_txt
+                                            if guard_reason not in task.accel_tags:
+                                                task.accel_tags.append(guard_reason)
                                     exec_payload = dict(action_obj)
                                     exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
                                     if state.cursorless and act_name in ("click_id", "type_text"):
@@ -2444,6 +2653,15 @@ async def task_runner_loop() -> None:
                                     finally:
                                         task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
                                     result_obj = exec_resp.get("result", exec_resp)
+                                    if (
+                                        act_name == "type_text"
+                                        and task_plan is not None
+                                        and not (isinstance(result_obj, dict) and result_obj.get("ok") is False)
+                                    ):
+                                        typed_final = str(action_obj.get("text", ""))
+                                        for slot_key, slot_val in task_plan.slots.items():
+                                            if slot_val == typed_final:
+                                                completed_text_slots.add(slot_key)
                             except Exception as exc:
                                 if _is_commit_or_send_action(action_obj, ui_elements):
                                     task_write_uncertain = True
@@ -2501,6 +2719,7 @@ async def task_runner_loop() -> None:
 
                             executed_in_step += 1
                             prev_exec_result = result_obj if isinstance(result_obj, dict) else None
+                            prev_executed_act_name = str(act_name or "")
                             history.append(
                                 {
                                     "step": step_idx,

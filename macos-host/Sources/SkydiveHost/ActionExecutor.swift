@@ -188,7 +188,7 @@ final class ActionExecutor {
             let targetID = numberValue(actionDict["id"]).map { Int($0) }
             let replaceExplicit = actionDict["replace"] as? Bool
             let cursorless = (actionDict["cursorless"] as? Bool) ?? false
-            result = await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless)
+            result = await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless, waitSettle: waitSettle)
 
         case "hotkey":
             let keys = actionDict["keys"] as? [String] ?? []
@@ -299,7 +299,8 @@ final class ActionExecutor {
                     minWaitMs: 350,
                     maxWaitMs: 1600,
                     waitSettle: waitSettle,
-                    label: "open_app(\(resolved.displayName))"
+                    label: "open_app(\(resolved.displayName))",
+                    expectedAppNames: [resolved.displayName, "NeteaseMusic", "网易云音乐"]
                 )
             }
             for candidatePath in ["/Applications/NeteaseMusic.app", NSHomeDirectory() + "/Applications/NeteaseMusic.app"] {
@@ -312,7 +313,8 @@ final class ActionExecutor {
                         minWaitMs: 350,
                         maxWaitMs: 1600,
                         waitSettle: waitSettle,
-                        label: "open_app(NeteaseMusic)"
+                        label: "open_app(NeteaseMusic)",
+                        expectedAppNames: ["NeteaseMusic", "网易云音乐"]
                     )
                 }
             }
@@ -330,7 +332,8 @@ final class ActionExecutor {
                     minWaitMs: 350,
                     maxWaitMs: 1600,
                     waitSettle: waitSettle,
-                    label: "open_app(\(resolved.displayName))"
+                    label: "open_app(\(resolved.displayName))",
+                    expectedAppNames: [resolved.displayName]
                 )
             }
             if isAppAlreadyFrontmost(names: ["Safari"]) {
@@ -341,7 +344,8 @@ final class ActionExecutor {
                 minWaitMs: 350,
                 maxWaitMs: 1600,
                 waitSettle: waitSettle,
-                label: "open_app(Safari)"
+                label: "open_app(Safari)",
+                expectedAppNames: ["Safari"]
             )
         }
 
@@ -354,7 +358,8 @@ final class ActionExecutor {
                 minWaitMs: 350,
                 maxWaitMs: 1600,
                 waitSettle: waitSettle,
-                label: "open_app(\(resolved.displayName))"
+                label: "open_app(\(resolved.displayName))",
+                expectedAppNames: [resolved.displayName, cleanedName]
             )
         }
 
@@ -367,7 +372,8 @@ final class ActionExecutor {
             minWaitMs: 350,
             maxWaitMs: 1600,
             waitSettle: waitSettle,
-            label: "open_app(\(cleanedName))"
+            label: "open_app(\(cleanedName))",
+            expectedAppNames: [cleanedName]
         )
         if (res["ok"] as? Bool) != true {
             let closest = SpeechContextCatalog.closestAppNames(to: cleanedName, limit: 5)
@@ -395,7 +401,8 @@ final class ActionExecutor {
         minWaitMs: Int,
         maxWaitMs: Int,
         waitSettle: Bool,
-        label: String
+        label: String,
+        expectedAppNames: [String] = []
     ) async -> [String: Any] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -409,6 +416,15 @@ final class ActionExecutor {
                 let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                 let errText = String(data: errData, encoding: .utf8) ?? "open failed"
                 return ["ok": false, "error": errText.trimmingCharacters(in: .whitespacesAndNewlines)]
+            }
+            if !expectedAppNames.isEmpty {
+                let deadline = CFAbsoluteTimeGetCurrent() + 1.4
+                while CFAbsoluteTimeGetCurrent() < deadline {
+                    if isAppAlreadyFrontmost(names: expectedAppNames) {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                }
             }
             if waitSettle {
                 let settled = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: minWaitMs, maxWaitMs: maxWaitMs)
@@ -490,11 +506,14 @@ final class ActionExecutor {
                 return abortedResult()
             }
             let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)
+            down?.flags = []
             down?.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
             let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
+            up?.flags = []
             up?.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
             setMouseDown(true)
             postAIEvent(down)
+            try? await Task.sleep(nanoseconds: 18_000_000)
             postAIEvent(up)
             setMouseDown(false)
             try? await Task.sleep(nanoseconds: 15_000_000)
@@ -765,18 +784,34 @@ final class ActionExecutor {
         guard !query.isEmpty else {
             return ["ok": false, "error": "Empty click_text query"]
         }
+        let qLower = query.lowercased()
+        func rankMatches(_ raw: [UIElement]) -> [UIElement] {
+            return raw.sorted { a, b in
+                let ta = a.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let tb = b.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let exactA = (ta == qLower) ? 0 : 1
+                let exactB = (tb == qLower) ? 0 : 1
+                if exactA != exactB { return exactA < exactB }
+                let prefixA = ta.hasPrefix(qLower) ? 0 : 1
+                let prefixB = tb.hasPrefix(qLower) ? 0 : 1
+                if prefixA != prefixB { return prefixA < prefixB }
+                if ta.count != tb.count { return ta.count < tb.count }
+                return a.y < b.y
+            }
+        }
         let interactiveMatches = ScreenObserver.shared.latestUIElements.filter {
             ScreenObserver.isInteractiveAX($0) && $0.text.localizedCaseInsensitiveContains(query)
         }
         let matches: [UIElement]
         if !interactiveMatches.isEmpty {
-            matches = interactiveMatches
+            matches = rankMatches(interactiveMatches)
         } else {
             let fallbackUI = ScreenObserver.shared.latestUIElements.filter { $0.text.localizedCaseInsensitiveContains(query) }
             if !fallbackUI.isEmpty {
-                matches = fallbackUI
+                matches = rankMatches(fallbackUI)
             } else {
-                matches = ScreenObserver.shared.latestOCRElements.filter { $0.text.localizedCaseInsensitiveContains(query) }
+                let ocrMatches = ScreenObserver.shared.latestOCRElements.filter { $0.text.localizedCaseInsensitiveContains(query) }
+                matches = rankMatches(ocrMatches)
             }
         }
         guard !matches.isEmpty else {
@@ -798,14 +833,101 @@ final class ActionExecutor {
         }
     }
 
+    private func postModifierCombo(keyCode: CGKeyCode, modifiers: CGEventFlags, source: CGEventSource?) async {
+        let modifierOrder: [(flag: CGEventFlags, keyCode: CGKeyCode)] = [
+            (.maskControl, 59),
+            (.maskAlternate, 58),
+            (.maskShift, 56),
+            (.maskCommand, 55),
+        ].filter { modifiers.contains($0.flag) }
+
+        var runningFlags = CGEventFlags()
+        var releaseOrder: [(keyCode: CGKeyCode, flags: CGEventFlags)] = []
+        for mod in modifierOrder {
+            let previousFlags = runningFlags
+            runningFlags.insert(mod.flag)
+            if let modDown = CGEvent(keyboardEventSource: source, virtualKey: mod.keyCode, keyDown: true) {
+                modDown.flags = runningFlags
+                postAIEvent(modDown)
+            }
+            releaseOrder.append((mod.keyCode, previousFlags))
+        }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
+            down.flags = runningFlags
+            postAIEvent(down)
+        }
+        try? await Task.sleep(nanoseconds: 12_000_000)
+        if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+            up.flags = runningFlags
+            postAIEvent(up)
+        }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+
+        for mod in releaseOrder.reversed() {
+            if let modUp = CGEvent(keyboardEventSource: source, virtualKey: mod.keyCode, keyDown: false) {
+                modUp.flags = mod.flags
+                postAIEvent(modUp)
+            }
+        }
+    }
+
+    private func postKeyTap(keyCode: CGKeyCode, flags: CGEventFlags = [], source: CGEventSource?) async {
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
+            down.flags = flags
+            postAIEvent(down)
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+            up.flags = flags
+            postAIEvent(up)
+        }
+    }
+
+    private func typeUnicodeDirect(_ text: String, source: CGEventSource?, cancelGen: UInt64) async -> Bool {
+        let units = Array(text.utf16)
+        guard !units.isEmpty else { return true }
+        var idx = 0
+        while idx < units.count {
+            if isCancelled(since: cancelGen) {
+                return false
+            }
+            let end = min(units.count, idx + 8)
+            var chunk = Array(units[idx..<end])
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
+                down.flags = []
+                down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                postAIEvent(down)
+            }
+            try? await Task.sleep(nanoseconds: 8_000_000)
+            if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+                up.flags = []
+                up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                postAIEvent(up)
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            idx = end
+        }
+        return !isCancelled(since: cancelGen)
+    }
+
     private func typeText(
         text: String,
         submit: Bool,
         targetID: Int? = nil,
         replaceExplicit: Bool? = nil,
-        cursorless: Bool = false
+        cursorless: Bool = false,
+        waitSettle: Bool = false
     ) async -> [String: Any] {
         let gen = currentCancelGen()
+        await MainActor.run {
+            OverlayHUD.shared.releaseKeyFocusForAI()
+        }
+        if let frontApp = NSWorkspace.shared.frontmostApplication,
+           frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            frontApp.activate(options: [])
+        }
         if cursorless,
            let tid = targetID,
            let axRef = ScreenObserver.shared.latestAXRef(for: tid) {
@@ -830,8 +952,7 @@ final class ActionExecutor {
                     }
                     if AXUIElementPerformAction(axRef, kAXConfirmAction as CFString) != .success {
                         let src = makeAIEventSource()
-                        postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true))
-                        postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false))
+                        await postKeyTap(keyCode: 36, flags: [], source: src)
                     }
                     try? await Task.sleep(nanoseconds: 60_000_000)
                 }
@@ -841,12 +962,22 @@ final class ActionExecutor {
 
         var shouldReplace = replaceExplicit ?? false
         if let tid = targetID {
+            var effectiveTID = tid
+            if let el = ScreenObserver.shared.latestElement(for: tid),
+               el.role == "button", el.w <= 65, el.h <= 65 {
+                let sameRowInputs = ScreenObserver.shared.latestUIElements
+                    .filter { ($0.role == "input" || $0.role == "search") && abs($0.y - el.y) <= 35 }
+                    .sorted { abs($0.x - el.x) < abs($1.x - el.x) }
+                if let healedInput = sameRowInputs.first {
+                    effectiveTID = healedInput.id
+                }
+            }
             if replaceExplicit == nil,
-               let el = ScreenObserver.shared.latestElement(for: tid),
-               el.role == "search" {
+               let el = ScreenObserver.shared.latestElement(for: effectiveTID),
+               (el.role == "search" || (el.role == "input" && submit)) {
                 shouldReplace = true
             }
-            let clickRes = await clickByID(tid, count: 1, waitSettle: false, cancelGen: gen)
+            let clickRes = await clickByID(effectiveTID, count: 1, waitSettle: false, cancelGen: gen)
             if (clickRes["ok"] as? Bool) != true {
                 return clickRes
             }
@@ -858,58 +989,69 @@ final class ActionExecutor {
         if isCancelled(since: gen) {
             return abortedResult()
         }
-        let pbInfo: (prev: String?, changeCount: Int) = await MainActor.run {
-            let pb = NSPasteboard.general
-            let old = pb.string(forType: .string)
-            pb.clearContents()
-            pb.setString(text, forType: .string)
-            return (old, pb.changeCount)
-        }
-        try? await Task.sleep(nanoseconds: 25_000_000)
-        if isCancelled(since: gen) {
-            restoreClipboardIfUnchanged(pbInfo)
-            return abortedResult()
-        }
 
         let src = makeAIEventSource()
         if shouldReplace {
-            // Cmd+A to atomically replace existing search/input content without pressing Esc
-            let aDown = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true)
-            aDown?.flags = .maskCommand
-            let aUp = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
-            aUp?.flags = .maskCommand
-            postAIEvent(aDown)
-            postAIEvent(aUp)
+            // Cmd+A + Backspace to atomically replace existing search/input content without pressing Esc
+            await postModifierCombo(keyCode: 0, modifiers: .maskCommand, source: src)
             try? await Task.sleep(nanoseconds: 20_000_000)
+            await postKeyTap(keyCode: 51, flags: [], source: src)
+            try? await Task.sleep(nanoseconds: 25_000_000)
         }
 
         if isCancelled(since: gen) {
-            restoreClipboardIfUnchanged(pbInfo)
             return abortedResult()
         }
 
-        // Cmd+V (keyCode 9 = 'v')
-        let vDown = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true)
-        vDown?.flags = .maskCommand
-        let vUp = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)
-        vUp?.flags = .maskCommand
-        postAIEvent(vDown)
-        postAIEvent(vUp)
+        let typeMode = (ProcessInfo.processInfo.environment["SKYDIVE_TYPE_MODE"] ?? "auto")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let useUnicodeDirect = (
+            typeMode != "paste"
+            && !text.isEmpty
+            && text.utf16.count <= 64
+            && !text.contains("\n")
+            && !text.contains("\r")
+        )
 
-        try? await Task.sleep(nanoseconds: 95_000_000)
+        var pbInfo: (prev: String?, changeCount: Int)? = nil
+        if useUnicodeDirect {
+            let ok = await typeUnicodeDirect(text, source: src, cancelGen: gen)
+            if !ok || isCancelled(since: gen) {
+                return abortedResult()
+            }
+        } else {
+            let savedPB: (prev: String?, changeCount: Int) = await MainActor.run {
+                let pb = NSPasteboard.general
+                let old = pb.string(forType: .string)
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                return (old, pb.changeCount)
+            }
+            pbInfo = savedPB
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            if isCancelled(since: gen) {
+                restoreClipboardIfUnchanged(savedPB)
+                return abortedResult()
+            }
+            await postModifierCombo(keyCode: 9, modifiers: .maskCommand, source: src)
+        }
+
+        try? await Task.sleep(nanoseconds: 150_000_000)
 
         if submit {
             if isCancelled(since: gen) {
-                restoreClipboardIfUnchanged(pbInfo)
+                if let savedPB = pbInfo {
+                    restoreClipboardIfUnchanged(savedPB)
+                }
                 return abortedResult()
             }
-            postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true))
-            postAIEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false))
-            try? await Task.sleep(nanoseconds: 40_000_000)
+            await postKeyTap(keyCode: 36, flags: [], source: src)
+            try? await Task.sleep(nanoseconds: 60_000_000)
         }
 
-        if let prev = pbInfo.prev {
-            let expectedChangeCount = pbInfo.changeCount
+        if let savedPB = pbInfo, let prev = savedPB.prev {
+            let expectedChangeCount = savedPB.changeCount
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
                 let pb = NSPasteboard.general
                 if pb.changeCount == expectedChangeCount {
@@ -918,10 +1060,21 @@ final class ActionExecutor {
                 }
             }
         }
-        return ["ok": true, "detail": "typed \(text.count) chars (submit=\(submit), replace=\(shouldReplace))"]
+
+        var out: [String: Any] = ["ok": true, "detail": "typed \(text.count) chars (submit=\(submit), replace=\(shouldReplace))"]
+        if waitSettle {
+            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(
+                minWaitMs: submit ? 160 : 80,
+                maxWaitMs: submit ? 700 : 350
+            )
+        }
+        return out
     }
 
     private func sendHotkey(keys: [String], waitSettle: Bool = false) async -> [String: Any] {
+        await MainActor.run {
+            OverlayHUD.shared.releaseKeyFocusForAI()
+        }
         var modifiers: CGEventFlags = []
         var mainKey: CGKeyCode?
         for raw in keys {
@@ -992,7 +1145,7 @@ final class ActionExecutor {
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let cursor = CGEvent(source: nil)?.location
-        var frontRect: CGRect?
+        var frontCandidates: [(rect: CGRect, title: String)] = []
         var cursorOverOwnWindow = false
 
         for window in windows {
@@ -1007,13 +1160,13 @@ final class ActionExecutor {
                 cursorOverOwnWindow = true
             }
             if ownerPID == frontPID,
-               (window[kCGWindowLayer as String] as? Int) == 0,
-               frontRect == nil {
-                frontRect = rect
+               (window[kCGWindowLayer as String] as? Int) == 0 {
+                let title = window[kCGWindowName as String] as? String ?? ""
+                frontCandidates.append((rect: rect, title: title))
             }
         }
 
-        guard let frontRect else { return nil }
+        guard let frontRect = ScreenObserver.selectPrimaryWindow(candidates: frontCandidates)?.rect else { return nil }
         if let cursor, !cursorOverOwnWindow, frontRect.contains(cursor) {
             return nil
         }

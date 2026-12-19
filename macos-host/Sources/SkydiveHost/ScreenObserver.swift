@@ -1111,8 +1111,12 @@ final class ScreenObserver: @unchecked Sendable {
                         let clipped = String(sanitized.label.replacingOccurrences(of: "\n", with: " ").prefix(40))
 
                         let skipStaticText = (shortRole == "text") && (clipped.isEmpty || clipped.count > 32 || size.height > 48)
-                        // Skip giant unlabeled rows & verbose non-interactive static blocks
-                        if !(shortRole == "row" && clipped.isEmpty) && !skipStaticText {
+                        let isScrollbarSliver = clipped.isEmpty
+                            && shortRole != "input"
+                            && shortRole != "search"
+                            && ((normW <= 22 && normH >= 260) || (normH <= 14 && normW >= 320))
+                        // Skip giant unlabeled rows, scrollbar slivers & verbose non-interactive static blocks
+                        if !(shortRole == "row" && clipped.isEmpty) && !skipStaticText && !isScrollbarSliver {
                             let el = UIElement(
                                 id: 0,
                                 source: "ax",
@@ -1426,24 +1430,52 @@ final class ScreenObserver: @unchecked Sendable {
         return ctx.makeImage()
     }
 
+    static func selectPrimaryWindow(
+        candidates: [(rect: CGRect, title: String)]
+    ) -> (rect: CGRect, title: String)? {
+        let valid = candidates.filter { $0.rect.width >= 300 && $0.rect.height >= 200 }
+        guard !valid.isEmpty else { return nil }
+        let maxArea = valid.map { $0.rect.width * $0.rect.height }.max() ?? 0
+        let mainLike = valid.filter { cand in
+            let area = cand.rect.width * cand.rect.height
+            return area >= maxArea * 0.55 && (cand.rect.height >= 360 || maxArea < 600 * 400)
+        }
+        guard !mainLike.isEmpty else {
+            return valid.max(by: { ($0.rect.width * $0.rect.height) < ($1.rect.width * $1.rect.height) })
+        }
+        if let firstTitled = mainLike.first(where: { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            let firstTitledArea = firstTitled.rect.width * firstTitled.rect.height
+            if let largestUntitled = mainLike
+                .filter({ $0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                .max(by: { ($0.rect.width * $0.rect.height) < ($1.rect.width * $1.rect.height) }),
+               (largestUntitled.rect.width * largestUntitled.rect.height) > firstTitledArea * 1.8 {
+                return largestUntitled
+            }
+            return firstTitled
+        }
+        return mainLike.first
+    }
+
     private func findFrontmostWindowViaCG(pid: pid_t, frontName: String) -> (rect: CGRect, title: String)? {
         guard pid > 0, frontName != "Finder" else { return nil }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
+        var candidates: [(rect: CGRect, title: String)] = []
         for info in list {
             guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
             let layer = info[kCGWindowLayer as String] as? Int ?? -1
             if layer != 0 { continue }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                   rect.width >= 300, rect.height >= 200 else {
                 continue
             }
             let title = info[kCGWindowName as String] as? String ?? ""
-            return (rect, title)
+            candidates.append((rect: rect, title: title))
         }
-        return nil
+        return Self.selectPrimaryWindow(candidates: candidates)
     }
 
     func cropROI(normX: Double, normY: Double, patchPx: Int = 320) -> String? {
@@ -1547,15 +1579,21 @@ final class ScreenObserver: @unchecked Sendable {
             guard let mainDisplay = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
                 throw NSError(domain: "ScreenObserver", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display found"])
             }
-            let candidateWindow = (!forceFullscreen && frontName != "Finder")
-                ? content.windows.first(where: {
+            let candidateWindow: SCWindow? = {
+                guard !forceFullscreen, frontName != "Finder" else { return nil }
+                let matchingWindows = content.windows.filter {
                     $0.owningApplication?.processID == frontPID
                         && $0.isOnScreen
                         && $0.windowLayer == 0
                         && $0.frame.width >= 300
                         && $0.frame.height >= 200
-                })
-                : nil
+                }
+                let candidates = matchingWindows.map { (rect: $0.frame, title: $0.title ?? "") }
+                guard let chosen = Self.selectPrimaryWindow(candidates: candidates) else { return nil }
+                return matchingWindows.first(where: {
+                    $0.frame == chosen.rect && ($0.title ?? "") == chosen.title
+                }) ?? matchingWindows.first
+            }()
 
             let filter: SCContentFilter
             if let win = candidateWindow {
@@ -1598,7 +1636,7 @@ final class ScreenObserver: @unchecked Sendable {
 
         let backend = ProcessInfo.processInfo.environment["SKYDIVE_VLM_BACKEND"]?.lowercased() ?? "mlx"
         let isRemoteBackend = (backend == "vllm" || backend == "openai")
-        let defaultVlmWidth = isRemoteBackend ? 1280 : 768
+        let defaultVlmWidth = isRemoteBackend ? 960 : 768
         let vlmMaxWidth = Int(ProcessInfo.processInfo.environment["SKYDIVE_VLM_IMAGE_WIDTH"] ?? "") ?? defaultVlmWidth
         let rawDownscaled = downscaleImage(capturedCG, maxWidth: vlmMaxWidth) ?? capturedCG
 
@@ -1614,11 +1652,15 @@ final class ScreenObserver: @unchecked Sendable {
             .lowercased()
         let axElements = extractAXElements(pid: frontPID, captureRect: captureRect)
         let interactiveAX = axElements.filter { Self.isInteractiveAX($0.element) }
+        let labeledInteractiveAX = interactiveAX.filter { !$0.element.text.isEmpty }
+        let emptyAXTextCount = interactiveAX.filter { $0.element.text.isEmpty }.count
         let needsOCR = (somMode == "legacy")
             || interactiveAX.count < 12
-            || interactiveAX.contains(where: { $0.element.text.isEmpty })
+            || labeledInteractiveAX.count < 10
+            || (interactiveAX.count > 0 && emptyAXTextCount * 2 >= interactiveAX.count)
+        let ocrFastMode = useFastOCR || interactiveAX.count >= 12
         let ocrElements: [UIElement] = needsOCR
-            ? runVisionOCROnImage(rawDownscaled, fast: useFastOCR)
+            ? runVisionOCROnImage(rawDownscaled, fast: ocrFastMode)
             : []
 
         let merged: [UIElement]

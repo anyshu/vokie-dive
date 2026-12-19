@@ -608,6 +608,21 @@ func runSelfTest() -> Never {
             && movedWindow.stale
             && !displayMode.stale
 
+        let popupFiltered = ScreenObserver.selectPrimaryWindow(candidates: [
+            (rect: CGRect(x: 0, y: 60, width: 1200, height: 310), title: ""),
+            (rect: CGRect(x: 0, y: 25, width: 1920, height: 1055), title: "New Tab - Google Chrome")
+        ])
+        let normalZOrder = ScreenObserver.selectPrimaryWindow(candidates: [
+            (rect: CGRect(x: 0, y: 25, width: 1400, height: 900), title: "Win A"),
+            (rect: CGRect(x: 100, y: 50, width: 1400, height: 900), title: "Win B")
+        ])
+        let singleUntitled = ScreenObserver.selectPrimaryWindow(candidates: [
+            (rect: CGRect(x: 100, y: 80, width: 1050, height: 700), title: "")
+        ])
+        let popupWindowRejectionPassed = (popupFiltered?.title == "New Tab - Google Chrome")
+            && (normalZOrder?.title == "Win A")
+            && (singleUntitled?.rect.width == 1050)
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -643,6 +658,7 @@ func runSelfTest() -> Never {
             "appBundleResolutionPassed": appBundleResolutionPassed,
             "secureFieldRedactionPassed": secureFieldRedactionPassed,
             "staleObservationGuardPassed": staleObservationGuardPassed,
+            "popupWindowRejectionPassed": popupWindowRejectionPassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -671,6 +687,7 @@ func runSelfTest() -> Never {
             && appBundleResolutionPassed
             && secureFieldRedactionPassed
             && staleObservationGuardPassed
+            && popupWindowRejectionPassed
         ) ? 0 : 1
         sem.signal()
     }

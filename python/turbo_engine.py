@@ -310,6 +310,22 @@ SITE_HOME_URLS: dict[str, tuple[str, str]] = {
     "github": ("https://github.com", "GitHub"),
 }
 
+SITE_SEARCH_URLS: dict[str, tuple[str, str]] = {
+    "github": ("GitHub", "https://github.com/search?q={q}"),
+    "youtube": ("YouTube", "https://www.youtube.com/results?search_query={q}"),
+    "油管": ("YouTube", "https://www.youtube.com/results?search_query={q}"),
+    "知乎": ("知乎", "https://www.zhihu.com/search?type=content&q={q}"),
+    "淘宝": ("淘宝", "https://s.taobao.com/search?q={q}"),
+    "京东": ("京东", "https://search.jd.com/Search?keyword={q}"),
+    "小红书": ("小红书", "https://www.xiaohongshu.com/search_result?keyword={q}"),
+    "抖音": ("抖音", "https://www.douyin.com/search/{q}"),
+}
+
+_SITE_SEARCH_RE = re.compile(
+    r"^(?:请|帮我)?(?:(?:打开|启动|切到|切换到)?\s*(?:google\s*chrome|chrome|safari|浏览器|网页)?\s*(?:并|然后|再)?\s*(?:新建(?:一个)?标签页|新开(?:一个)?标签页|新建tab|新开tab)?\s*)?(?:打开|访问|去|到|进入|在)?\s*(github|youtube|油管|知乎|淘宝|京东|小红书|抖音)(?:网站|网页|首页|官网|上|里)?\s*(?:并|然后|再|去|里|上)?\s*(?:搜索|搜一下|搜一搜|搜|查找|查一下|查)\s*(.+)$",
+    re.IGNORECASE,
+)
+
 
 def clean_search_query(raw: str) -> str:
     return raw.strip().strip(" ，,。？！?!《》\"'“”‘’「」").strip()
@@ -323,6 +339,33 @@ def site_home_url(query: str) -> tuple[str, str] | None:
     if not s:
         return None
     return SITE_HOME_URLS.get(s)
+
+
+def parse_site_search_intent(instruction: str) -> tuple[str, str, str, bool] | None:
+    inst = strip_leading_spoken_filler(instruction)
+    if not inst:
+        return None
+    m = _SITE_SEARCH_RE.match(inst)
+    if not m:
+        return None
+    site_key = m.group(1).strip().lower()
+    site_entry = SITE_SEARCH_URLS.get(site_key)
+    if not site_entry:
+        return None
+    site_name, url_tpl = site_entry
+    raw_q = m.group(2)
+    guide_markers = ("在哪", "哪里", "哪个", "指给我看", "教我", "别点", "不要点", "吗", "？", "?")
+    has_followup = bool(
+        any(mk in inst for mk in guide_markers)
+        or _FOLLOWUP_CONTINUATION_RE.search(raw_q)
+        or any(mk in raw_q for mk in _SYS_COMPOUND_OR_GUIDE_MARKERS)
+        or any(v in raw_q for v in ("点击", "点一下", "点开", "双击", "播放", "输入"))
+    )
+    q_part = _BILI_CONTINUATION_SPLIT_RE.split(raw_q, maxsplit=1)[0]
+    clean_q = clean_search_query(q_part)
+    if not clean_q:
+        return None
+    return (site_name, url_tpl.format(q=quote(clean_q)), clean_q, has_followup)
 
 
 def parse_bilibili_intent(instruction: str) -> tuple[str, str, bool] | None:
@@ -363,6 +406,19 @@ def strip_app_modifiers(text: str) -> str:
         if cur == prev:
             break
     return cur
+
+
+def canonical_app_key(name: str) -> str:
+    cleaned = strip_app_modifiers(name).strip().lower()
+    if not cleaned:
+        return ""
+    if "netease" in cleaned or "网易" in cleaned:
+        return "neteasemusic"
+    if cleaned in ("google chrome", "chrome", "谷歌浏览器", "google浏览器", "google 浏览器", "浏览器"):
+        return "google chrome"
+    if cleaned in ("wechat", "微信"):
+        return "wechat"
+    return cleaned
 
 
 def find_netease_app(installed_apps: list[str]) -> str | None:
@@ -418,6 +474,21 @@ def try_zero_observe_preflight(
         return None
     if "播放" in inst and ("歌" in inst or "音乐" in inst):
         return None
+
+    # Single-intent site search (GitHub, YouTube, Zhihu, Taobao, JD, Xiaohongshu, Douyin)
+    site_search = parse_site_search_intent(inst)
+    if site_search is not None:
+        site_name, url, clean_q, has_followup = site_search
+        if not has_followup:
+            return (
+                [
+                    {"action": "open_url", "url": url},
+                    {"action": "done", "summary": f"已在 {site_name} 打开搜索: {clean_q}"},
+                ],
+                "zero_obs_launch",
+            )
+        return None
+
     if any(m in inst for m in _SYS_COMPOUND_OR_GUIDE_MARKERS):
         return None
     if any(v in inst for v in ("输入", "写进", "写入", "发到", "粘贴", "点击", "点一下", "双击", "打字", "发送", "播放")):
@@ -656,15 +727,23 @@ def extract_command_template(
         raw_app = m_app_type.group(1).strip()
         verb = m_app_type.group(2).strip()
         payload = m_app_type.group(3).strip()
-        matched_app = _resolve_app_name(raw_app, installed_apps)
-        if matched_app is None and frontmost_app and raw_app.lower() == frontmost_app.lower():
-            matched_app = frontmost_app
-        if matched_app and payload:
-            return f"app_type:{matched_app.lower()}", {
-                "app": matched_app,
-                "text": payload,
-                "submit": "true" if verb in ("发送", "输入", "打字") else "false",
-            }
+        _intermediate_clause_markers = (
+            "，", ",", "、", "；", ";", "。",
+            "新建", "创建", "点击", "点一下", "找到", "找", "进入",
+            "搜索", "搜", "切换", "选择", "打开", "群", "会话", "联系", "好友", "频道",
+            "session", "conversation",
+        )
+        raw_app_low = raw_app.lower()
+        if not any(m in raw_app or m in raw_app_low for m in _intermediate_clause_markers):
+            matched_app = _resolve_app_name(raw_app, installed_apps)
+            if matched_app is None and frontmost_app and raw_app.lower() == frontmost_app.lower():
+                matched_app = frontmost_app
+            if matched_app and payload:
+                return f"app_type:{matched_app.lower()}", {
+                    "app": matched_app,
+                    "text": payload,
+                    "submit": "true" if verb in ("发送", "输入", "打字") else "false",
+                }
 
     # Pattern 4: Type directly in current frontmost app
     m_here = re.match(r"^(?:请|帮我)?(?:在这里|当前窗口)?(输入|打字|写|发送)\s*[:：]?\s*(.+)$", inst)
