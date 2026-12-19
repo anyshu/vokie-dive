@@ -17,8 +17,10 @@
 	<string>com.vokie.skydive-host</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>CFBundleDisplayName</key>
+	<string>Vokie Dive</string>
 	<key>CFBundleName</key>
-	<string>SkydiveHost</string>
+	<string>Vokie Dive</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -28,10 +30,10 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>SkydiveHost 需要访问麦克风以接收实时语音指令。</string>
+	<string>Vokie Dive 需要访问麦克风以接收实时语音指令。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>SkydiveHost 需要使用系统语音识别以支持本机全双工语音控制。</string>
+	<string>Vokie Dive 需要使用系统语音识别以支持本机全双工语音控制。</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>SkydiveHost 需要通过 Apple Events 协助控制桌面应用。</string>
+	<string>Vokie Dive 需要通过 Apple Events 协助控制桌面应用。</string>
 </dict>
 </plist>

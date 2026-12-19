@@ -49,7 +49,15 @@ if [[ $HEADLESS -eq 0 ]]; then
     mkdir -p "$HOST_APP/Contents/MacOS"
     cp "$HOST_BIN" "$APP_BIN"
     cp "$HOST_PLIST" "$APP_PLIST"
-    codesign --force --deep --sign - "$HOST_APP" >/dev/null 2>&1 || true
+    SIGN_ID="${SKYDIVE_CODESIGN_IDENTITY:-}"
+    if [[ -z "$SIGN_ID" ]]; then
+      SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')"
+    fi
+    if [[ -n "$SIGN_ID" ]]; then
+      codesign --force --deep --sign "$SIGN_ID" "$HOST_APP" >/dev/null 2>&1 || codesign --force --deep --sign - "$HOST_APP" >/dev/null 2>&1 || true
+    else
+      codesign --force --deep --sign - "$HOST_APP" >/dev/null 2>&1 || true
+    fi
   fi
 fi
 

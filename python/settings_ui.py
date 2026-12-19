@@ -5,7 +5,7 @@ SETTINGS_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Skydive · VLM 大脑与语音设置</title>
+<title>Vokie Dive · VLM 大脑与语音设置</title>
 <style>
   :root {
     --bg: #0f1115;
@@ -274,7 +274,7 @@ SETTINGS_HTML = r"""<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>Skydive · VLM 大脑与语音设置</h1>
+      <h1>Vokie Dive · VLM 大脑与语音设置</h1>
     </div>
     <div class="badge" id="activeBadge">
       <span class="dot" id="activeDot"></span>
@@ -471,7 +471,10 @@ async function testConn() {
     showMsg(!!data.ok, data.message || (data.ok ? "连接成功" : "连接失败"));
     const chips = document.getElementById("discoveredModels");
     if (Array.isArray(data.models) && data.models.length > 0 && body.backend !== "mlx") {
-      for (const m of data.models.slice(0, 12)) {
+      const seen = new Set();
+      for (const m of data.models) {
+        if (seen.has(m)) continue;
+        seen.add(m);
         const span = document.createElement("span");
         span.className = "chip";
         span.textContent = m;

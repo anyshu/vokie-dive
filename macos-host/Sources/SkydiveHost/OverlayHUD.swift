@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreGraphics
 import Foundation
+import Speech
 
 private final class KeyableHUDPanel: NSPanel {
     var allowKeyFocus = true
@@ -10,7 +11,7 @@ private final class KeyableHUDPanel: NSPanel {
 }
 
 @MainActor
-final class OverlayHUD: NSObject, NSTextFieldDelegate {
+final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     static let shared = OverlayHUD()
     nonisolated static let aiEventTag: Int64 = 0x534B5944  // "SKYD"
 
@@ -26,8 +27,18 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     var onSelectMicrophone: ((String) -> Void)?
     var onSelectOutputSpeaker: ((String) -> Void)?
     var onSelectVoiceEngine: ((VoiceEngineMode) -> Void)?
+    var onRequestPermissions: ((Bool) -> Void)?
 
     private var panel: NSPanel!
+    private var hudContainer: NSVisualEffectView!
+    private var hudTintLayer: NSView!
+    private var compactDivider: NSView!
+    private var inputContainer: NSView!
+    private var expandToggleButton: NSButton!
+    private var expandMenuItem: NSMenuItem?
+    private var isExpanded = false
+    private let expandedSize = NSSize(width: 680, height: 156)
+    private let compactSize = NSSize(width: 480, height: 42)
     private var vadDot: NSView!
     private var statusLabel: NSTextField!
     private var permLabel: NSTextField!
@@ -43,6 +54,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     private var isMuted = false
     private(set) var isStopped = false
     private(set) var isAIRunningTask = false
+    private var feedbackPlayers: [String: AVAudioPlayer] = [:]
     private var isCursorless = false
     private var isDryRun = false
     private var isContinuousExecution = true
@@ -56,6 +68,11 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     private var continuousMenuItem: NSMenuItem?
     private var muteMenuItem: NSMenuItem?
     private var stopMenuItem: NSMenuItem?
+    private var permParentMenuItem: NSMenuItem?
+    private var micPermMenuItem: NSMenuItem?
+    private var screenPermMenuItem: NSMenuItem?
+    private var axPermMenuItem: NSMenuItem?
+    private var speechPermMenuItem: NSMenuItem?
     private var lastEscTime: TimeInterval = 0
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
@@ -108,22 +125,23 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     private func refreshStatusBarTitle() {
         if isStopped {
-            statusItem?.button?.title = "✦ Skydive ⏹"
+            statusItem?.button?.title = "✦ Vokie Dive ⏹"
         } else if isAIRunningTask {
-            statusItem?.button?.title = "✦ Skydive ▶"
+            statusItem?.button?.title = "✦ Vokie Dive ▶"
         } else if isMuted {
-            statusItem?.button?.title = "✦ Skydive 🔇"
+            statusItem?.button?.title = "✦ Vokie Dive 🔇"
         } else {
-            statusItem?.button?.title = "✦ Skydive"
+            statusItem?.button?.title = "✦ Vokie Dive"
         }
     }
 
     private func setupStatusBarItem() {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "✦ Skydive"
+        item.button?.title = "✦ Vokie Dive"
 
         let menu = NSMenu()
+        menu.delegate = self
 
         let togglePanelItem = NSMenuItem(
             title: "显示 / 隐藏悬浮窗",
@@ -132,6 +150,15 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         )
         togglePanelItem.target = self
         menu.addItem(togglePanelItem)
+
+        let toggleExpandItem = NSMenuItem(
+            title: "展开完整悬浮窗",
+            action: #selector(handleToggleExpandClicked),
+            keyEquivalent: ""
+        )
+        toggleExpandItem.target = self
+        menu.addItem(toggleExpandItem)
+        expandMenuItem = toggleExpandItem
 
         menu.addItem(NSMenuItem.separator())
 
@@ -161,6 +188,52 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         )
         vlmSettingsItem.target = self
         menu.addItem(vlmSettingsItem)
+
+        let permMenuItem = NSMenuItem(title: "🔐 权限状态（检测中...）", action: nil, keyEquivalent: "")
+        let permSub = NSMenu(title: "🔐 权限设置与重新申请")
+        permSub.delegate = self
+        let reqAllItem = NSMenuItem(
+            title: "一键重新申请缺失权限",
+            action: #selector(handleMenuRequestPermissions),
+            keyEquivalent: ""
+        )
+        reqAllItem.target = self
+        permSub.addItem(reqAllItem)
+
+        let resetReqItem = NSMenuItem(
+            title: "重置旧记录并重新申请",
+            action: #selector(handleMenuResetAndRequestPermissions),
+            keyEquivalent: ""
+        )
+        resetReqItem.target = self
+        permSub.addItem(resetReqItem)
+
+        permSub.addItem(NSMenuItem.separator())
+
+        let micPermItem = NSMenuItem(title: "麦克风权限：检测中...", action: #selector(handleMenuOpenMicPrivacy), keyEquivalent: "")
+        micPermItem.target = self
+        permSub.addItem(micPermItem)
+        micPermMenuItem = micPermItem
+
+        let screenPermItem = NSMenuItem(title: "录屏权限：检测中...", action: #selector(handleMenuOpenScreenPrivacy), keyEquivalent: "")
+        screenPermItem.target = self
+        permSub.addItem(screenPermItem)
+        screenPermMenuItem = screenPermItem
+
+        let axPermItem = NSMenuItem(title: "辅助功能权限：检测中...", action: #selector(handleMenuOpenAXPrivacy), keyEquivalent: "")
+        axPermItem.target = self
+        permSub.addItem(axPermItem)
+        axPermMenuItem = axPermItem
+
+        let speechPermItem = NSMenuItem(title: "语音识别权限：检测中...", action: #selector(handleMenuOpenSpeechPrivacy), keyEquivalent: "")
+        speechPermItem.target = self
+        permSub.addItem(speechPermItem)
+        speechPermMenuItem = speechPermItem
+
+        permMenuItem.submenu = permSub
+        menu.addItem(permMenuItem)
+        permParentMenuItem = permMenuItem
+        refreshPermissionMenuItems()
 
         menu.addItem(NSMenuItem.separator())
 
@@ -218,7 +291,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(
-            title: "退出 Skydive",
+            title: "退出 Vokie Dive",
             action: #selector(handleMenuQuit),
             keyEquivalent: "q"
         )
@@ -232,8 +305,8 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     private func buildPanel() {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let width: CGFloat = 700
-        let height: CGFloat = 156
+        let width = expandedSize.width
+        let height = expandedSize.height
         let x = screenFrame.midX - width / 2
         let y = screenFrame.maxY - height - 12
 
@@ -243,6 +316,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
             backing: .buffered,
             defer: false
         )
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.becomesKeyOnlyIfNeeded = true
         panel.level = .floating
         panel.isOpaque = false
@@ -252,83 +326,229 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let container = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        container.appearance = NSAppearance(named: .darkAqua)
         container.material = .hudWindow
         container.blendingMode = .behindWindow
         container.state = .active
         container.wantsLayer = true
-        container.layer?.cornerRadius = 14
+        container.layer?.cornerRadius = 16
+        container.layer?.masksToBounds = true
         container.layer?.borderWidth = 1
-        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         panel.contentView = container
+        hudContainer = container
 
-        // Row 1: VAD dot + Title/Status + Permissions + Buttons
-        vadDot = NSView(frame: NSRect(x: 16, y: height - 28, width: 10, height: 10))
+        // Deep obsidian glass tint so contrast stays crisp even in macOS Light Mode
+        let tint = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        tint.wantsLayer = true
+        tint.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.11, alpha: 0.72).cgColor
+        container.addSubview(tint)
+        hudTintLayer = tint
+
+        // Row 1: Glowing VAD orb + Status + Permissions + Sleek pill buttons + Expand toggle
+        vadDot = NSView(frame: NSRect(x: 16, y: height - 27, width: 8, height: 8))
         vadDot.wantsLayer = true
-        vadDot.layer?.cornerRadius = 5
+        vadDot.layer?.cornerRadius = 4
         vadDot.layer?.backgroundColor = NSColor.systemGray.cgColor
+        vadDot.layer?.shadowColor = NSColor.systemGray.cgColor
+        vadDot.layer?.shadowOpacity = 0.75
+        vadDot.layer?.shadowRadius = 4
+        vadDot.layer?.shadowOffset = .zero
         container.addSubview(vadDot)
 
-        statusLabel = makeLabel("Skydive MVP · 连接中...", size: 12, weight: .semibold, color: .white)
-        statusLabel.frame = NSRect(x: 32, y: height - 32, width: 172, height: 18)
+        statusLabel = makeLabel("Vokie Dive · 连接中", size: 12, weight: .semibold, color: NSColor.white.withAlphaComponent(0.92))
+        statusLabel.frame = NSRect(x: 32, y: height - 31, width: 156, height: 18)
+        statusLabel.lineBreakMode = .byTruncatingTail
         container.addSubview(statusLabel)
 
-        permLabel = makeLabel("Mic:? Screen:? AX:?", size: 11, weight: .regular, color: .secondaryLabelColor)
-        permLabel.frame = NSRect(x: 208, y: height - 32, width: 126, height: 18)
+        permLabel = makeLabel("Mic:? Screen:? AX:?", size: 10.5, weight: .medium, color: NSColor.white.withAlphaComponent(0.55))
+        permLabel.frame = NSRect(x: 192, y: height - 30, width: 118, height: 16)
+        permLabel.toolTip = "点击重新申请缺失权限"
+        let permClick = NSClickGestureRecognizer(target: self, action: #selector(handleMenuRequestPermissions))
+        permLabel.addGestureRecognizer(permClick)
         container.addSubview(permLabel)
 
-        micPopUpButton = NSPopUpButton(frame: NSRect(x: 338, y: height - 34, width: 142, height: 22), pullsDown: false)
+        micPopUpButton = NSPopUpButton(frame: NSRect(x: 314, y: height - 34, width: 132, height: 22), pullsDown: false)
         micPopUpButton.controlSize = .small
-        micPopUpButton.font = NSFont.systemFont(ofSize: 11)
+        micPopUpButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        micPopUpButton.isBordered = false
+        micPopUpButton.wantsLayer = true
+        micPopUpButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        micPopUpButton.layer?.cornerRadius = 7
         micPopUpButton.target = self
         micPopUpButton.action = #selector(handleMicPopUpChanged(_:))
         container.addSubview(micPopUpButton)
 
-        voiceprintButton = NSButton(title: "录声纹", target: self, action: #selector(handleVoiceprintClicked))
-        voiceprintButton.bezelStyle = .rounded
-        voiceprintButton.controlSize = .small
-        voiceprintButton.frame = NSRect(x: 486, y: height - 34, width: 66, height: 22)
+        voiceprintButton = makePillButton(
+            title: "录声纹",
+            tint: NSColor.white.withAlphaComponent(0.88),
+            bg: NSColor.white.withAlphaComponent(0.08),
+            action: #selector(handleVoiceprintClicked)
+        )
+        voiceprintButton.frame = NSRect(x: 454, y: height - 34, width: 58, height: 22)
         container.addSubview(voiceprintButton)
 
-        muteButton = NSButton(title: "Mute", target: self, action: #selector(handleMuteClicked))
-        muteButton.bezelStyle = .rounded
-        muteButton.controlSize = .small
-        muteButton.frame = NSRect(x: 558, y: height - 34, width: 54, height: 22)
+        muteButton = makePillButton(
+            title: "Mute",
+            tint: NSColor.white.withAlphaComponent(0.88),
+            bg: NSColor.white.withAlphaComponent(0.08),
+            action: #selector(handleMuteClicked)
+        )
+        muteButton.frame = NSRect(x: 518, y: height - 34, width: 52, height: 22)
         container.addSubview(muteButton)
 
-        stopButton = NSButton(title: "Stop", target: self, action: #selector(handleStopClicked))
-        stopButton.bezelStyle = .rounded
-        stopButton.controlSize = .small
-        stopButton.contentTintColor = .systemRed
-        stopButton.frame = NSRect(x: 618, y: height - 34, width: 68, height: 22)
+        stopButton = makePillButton(
+            title: "Stop",
+            tint: NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.45, alpha: 1.0),
+            bg: NSColor.systemRed.withAlphaComponent(0.16),
+            action: #selector(handleStopClicked)
+        )
+        stopButton.frame = NSRect(x: 576, y: height - 34, width: 56, height: 22)
         container.addSubview(stopButton)
 
+        expandToggleButton = NSButton(frame: NSRect(x: width - 36, y: height - 35, width: 24, height: 24))
+        expandToggleButton.isBordered = false
+        expandToggleButton.title = ""
+        expandToggleButton.wantsLayer = true
+        expandToggleButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        expandToggleButton.layer?.cornerRadius = 12
+        expandToggleButton.imagePosition = .imageOnly
+        expandToggleButton.contentTintColor = NSColor.white.withAlphaComponent(0.82)
+        expandToggleButton.target = self
+        expandToggleButton.action = #selector(handleToggleExpandClicked)
+        expandToggleButton.toolTip = "展开 / 收缩悬浮窗"
+        container.addSubview(expandToggleButton)
+
+        compactDivider = NSView(frame: NSRect(x: 294, y: 13, width: 1, height: 16))
+        compactDivider.wantsLayer = true
+        compactDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        container.addSubview(compactDivider)
+
         // Row 2: Live transcript
-        transcriptLabel = makeLabel("🎤 等待说话（或下方直接输入指令）...", size: 13, weight: .medium, color: NSColor.systemCyan)
-        transcriptLabel.frame = NSRect(x: 16, y: height - 62, width: width - 32, height: 20)
+        transcriptLabel = makeLabel("聆听中...", size: 13.5, weight: .medium, color: NSColor.white.withAlphaComponent(0.65))
+        transcriptLabel.frame = NSRect(x: 16, y: height - 64, width: width - 32, height: 20)
         transcriptLabel.lineBreakMode = .byTruncatingHead
         container.addSubview(transcriptLabel)
 
         // Row 3: Active task & step
-        taskLabel = makeLabel("▶ 当前任务: 空闲", size: 12, weight: .regular, color: .white)
-        taskLabel.frame = NSRect(x: 16, y: height - 88, width: width - 32, height: 18)
+        taskLabel = makeLabel("空闲", size: 12, weight: .medium, color: NSColor.white.withAlphaComponent(0.55))
+        taskLabel.frame = NSRect(x: 16, y: height - 89, width: width - 32, height: 18)
         taskLabel.lineBreakMode = .byTruncatingTail
         container.addSubview(taskLabel)
 
         // Row 4: Queue info
-        queueLabel = makeLabel("⏳ 待执行队列: 0   |   Option+Space 静音 · Esc×2 或「停下」中断", size: 11, weight: .regular, color: .secondaryLabelColor)
+        queueLabel = makeLabel("队列 0  ·  Option+Space 静音  ·  动鼠标让权  ·  Esc×2 中断", size: 11, weight: .regular, color: NSColor.white.withAlphaComponent(0.42))
         queueLabel.frame = NSRect(x: 16, y: height - 110, width: width - 32, height: 16)
         container.addSubview(queueLabel)
 
-        // Row 5: Quick text fallback input
-        inputField = NSTextField(frame: NSRect(x: 16, y: 12, width: width - 32, height: 24))
-        inputField.placeholderString = "测试/备用输入：例如「打开 Antigravity 并输入你好」后按回车..."
-        inputField.font = NSFont.systemFont(ofSize: 12)
+        // Row 5: Sleek rounded input container
+        inputContainer = NSView(frame: NSRect(x: 16, y: 12, width: width - 32, height: 28))
+        inputContainer.wantsLayer = true
+        inputContainer.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.07).cgColor
+        inputContainer.layer?.cornerRadius = 9
+        inputContainer.layer?.borderWidth = 1
+        inputContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        container.addSubview(inputContainer)
+
+        inputField = NSTextField(frame: NSRect(x: 10, y: 4, width: width - 52, height: 20))
+        inputField.placeholderString = "输入指令，按回车执行..."
+        inputField.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        inputField.textColor = .white
+        inputField.isBezeled = false
+        inputField.drawsBackground = false
+        inputField.focusRingType = .none
         inputField.isEditable = true
         inputField.isSelectable = true
         inputField.delegate = self
         inputField.target = self
         inputField.action = #selector(handleInputSubmit)
-        container.addSubview(inputField)
+        inputContainer.addSubview(inputField)
+
+        // Default to compact single-bar pill mode
+        applyExpansionState(expanded: false, animate: false)
+    }
+
+    private func makePillButton(title: String, tint: NSColor, bg: NSColor, action: Selector) -> NSButton {
+        let btn = NSButton(title: title, target: self, action: action)
+        btn.isBordered = false
+        btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        btn.contentTintColor = tint
+        btn.wantsLayer = true
+        btn.layer?.backgroundColor = bg.cgColor
+        btn.layer?.cornerRadius = 7
+        return btn
+    }
+
+    private func setExpandButtonSymbol(expanded: Bool) {
+        let symbolName = expanded ? "chevron.up" : "chevron.down"
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: expanded ? "收缩" : "展开") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            expandToggleButton.image = img.withSymbolConfiguration(cfg)
+            expandToggleButton.title = ""
+        } else {
+            expandToggleButton.title = expanded ? "▴" : "▾"
+        }
+    }
+
+    @objc private func handleToggleExpandClicked() {
+        applyExpansionState(expanded: !isExpanded, animate: true)
+    }
+
+    private func applyExpansionState(expanded: Bool, animate: Bool) {
+        isExpanded = expanded
+        let targetSize = expanded ? expandedSize : compactSize
+        let currentFrame = panel.frame
+        let screenFrame = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        var newX = currentFrame.midX - targetSize.width / 2
+        var newY = currentFrame.maxY - targetSize.height
+        newX = max(screenFrame.minX + 8, min(screenFrame.maxX - targetSize.width - 8, newX))
+        newY = max(screenFrame.minY + 8, min(screenFrame.maxY - targetSize.height - 8, newY))
+        let targetFrame = NSRect(x: newX, y: newY, width: targetSize.width, height: targetSize.height)
+
+        let expandedOnlyViews: [NSView] = [
+            statusLabel, permLabel, micPopUpButton, voiceprintButton,
+            muteButton, stopButton, queueLabel, inputContainer,
+        ]
+        for v in expandedOnlyViews {
+            v.isHidden = !expanded
+        }
+        compactDivider.isHidden = expanded
+        setExpandButtonSymbol(expanded: expanded)
+        expandMenuItem?.title = expanded ? "收缩为单条悬浮窗" : "展开完整悬浮窗"
+
+        hudContainer.frame = NSRect(origin: .zero, size: targetSize)
+        hudTintLayer.frame = NSRect(origin: .zero, size: targetSize)
+        hudContainer.layer?.cornerRadius = expanded ? 16 : (targetSize.height / 2)
+
+        if expanded {
+            let w = targetSize.width
+            let h = targetSize.height
+            vadDot.frame = NSRect(x: 16, y: h - 27, width: 8, height: 8)
+            statusLabel.frame = NSRect(x: 32, y: h - 31, width: 156, height: 18)
+            permLabel.frame = NSRect(x: 192, y: h - 30, width: 118, height: 16)
+            micPopUpButton.frame = NSRect(x: 314, y: h - 34, width: 132, height: 22)
+            voiceprintButton.frame = NSRect(x: 454, y: h - 34, width: 58, height: 22)
+            muteButton.frame = NSRect(x: 518, y: h - 34, width: 52, height: 22)
+            stopButton.frame = NSRect(x: 576, y: h - 34, width: 56, height: 22)
+            expandToggleButton.frame = NSRect(x: w - 36, y: h - 35, width: 24, height: 24)
+            transcriptLabel.font = NSFont.systemFont(ofSize: 14, weight: .medium)
+            transcriptLabel.frame = NSRect(x: 16, y: h - 64, width: w - 32, height: 20)
+            taskLabel.frame = NSRect(x: 16, y: h - 89, width: w - 32, height: 18)
+            queueLabel.frame = NSRect(x: 16, y: h - 110, width: w - 32, height: 16)
+            inputContainer.frame = NSRect(x: 16, y: 12, width: w - 32, height: 28)
+            inputField.frame = NSRect(x: 10, y: 4, width: w - 52, height: 20)
+        } else {
+            let h = targetSize.height
+            vadDot.frame = NSRect(x: 16, y: (h - 8) / 2, width: 8, height: 8)
+            transcriptLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+            transcriptLabel.frame = NSRect(x: 32, y: (h - 20) / 2, width: 254, height: 20)
+            compactDivider.frame = NSRect(x: 294, y: (h - 16) / 2, width: 1, height: 16)
+            taskLabel.frame = NSRect(x: 304, y: (h - 18) / 2, width: 134, height: 18)
+            expandToggleButton.frame = NSRect(x: targetSize.width - 34, y: (h - 24) / 2, width: 24, height: 24)
+        }
+
+        panel.setFrame(targetFrame, display: true, animate: animate)
     }
 
     private func makeLabel(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
@@ -446,7 +666,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
             stopButton?.contentTintColor = .systemGreen
             stopMenuItem?.title = "恢复启动收音 (▶ 启动)"
             vadDot?.layer?.backgroundColor = NSColor.systemGray.cgColor
-            statusLabel?.stringValue = "Skydive MVP · ⏹ 已停止"
+            statusLabel?.stringValue = "Vokie Dive · ⏹ 已停止"
             transcriptLabel?.stringValue = "⏹ 已停止收音与执行（点击右上角「▶ 启动」恢复）"
             transcriptLabel?.textColor = .systemOrange
             refreshStatusBarTitle()
@@ -495,6 +715,67 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         }
         if let url = URL(string: settingsURLString) {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func handleMenuRequestPermissions() {
+        onRequestPermissions?(false)
+    }
+
+    @objc private func handleMenuResetAndRequestPermissions() {
+        onRequestPermissions?(true)
+    }
+
+    private func openPrivacyPane(_ anchor: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func handleMenuOpenMicPrivacy() {
+        openPrivacyPane("Privacy_Microphone")
+    }
+
+    @objc private func handleMenuOpenScreenPrivacy() {
+        openPrivacyPane("Privacy_ScreenCapture")
+    }
+
+    @objc private func handleMenuOpenAXPrivacy() {
+        openPrivacyPane("Privacy_Accessibility")
+    }
+
+    @objc private func handleMenuOpenSpeechPrivacy() {
+        openPrivacyPane("Privacy_SpeechRecognition")
+    }
+
+    nonisolated func menuWillOpen(_ menu: NSMenu) {
+        Task { @MainActor in
+            self.refreshPermissionMenuItems()
+        }
+    }
+
+    private func refreshPermissionMenuItems(mic: Bool? = nil, screen: Bool? = nil, ax: Bool? = nil) {
+        let micOK = mic ?? (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+        let screenOK = screen ?? CGPreflightScreenCaptureAccess()
+        let axOK = ax ?? AXIsProcessTrusted()
+        let speechOK = (SFSpeechRecognizer.authorizationStatus() == .authorized)
+
+        func apply(_ item: NSMenuItem?, label: String, granted: Bool) {
+            guard let item else { return }
+            item.state = granted ? .on : .off
+            item.title = granted ? "\(label)：已授权" : "\(label)：未授权（点击设置）"
+        }
+
+        apply(micPermMenuItem, label: "麦克风权限", granted: micOK)
+        apply(screenPermMenuItem, label: "录屏权限", granted: screenOK)
+        apply(axPermMenuItem, label: "辅助功能权限", granted: axOK)
+        apply(speechPermMenuItem, label: "语音识别权限", granted: speechOK)
+
+        let missing = [micOK, screenOK, axOK, speechOK].filter { !$0 }.count
+        if missing == 0 {
+            permParentMenuItem?.title = "🔐 权限状态（全部已授权 ✓）"
+        } else {
+            permParentMenuItem?.title = "🔐 权限状态（缺失 \(missing) 项）"
         }
     }
 
@@ -662,6 +943,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         let a = ax ? "✓" : "✗"
         permLabel?.stringValue = "Mic:\(m) Screen:\(s) AX:\(a)"
         permLabel?.textColor = (mic && screen && ax) ? .systemGreen : .systemOrange
+        refreshPermissionMenuItems(mic: mic, screen: screen, ax: ax)
     }
 
     func updateConnectionStatus(_ text: String) {
@@ -669,32 +951,41 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     }
 
     func updateVAD(speechProb: Double, inSpeech: Bool) {
+        let color: NSColor
         if isStopped {
-            vadDot?.layer?.backgroundColor = NSColor.systemGray.cgColor
-            return
-        }
-        if inSpeech {
-            stopSpeakingImmediate()
-        }
-        if isMuted {
-            vadDot?.layer?.backgroundColor = NSColor.systemRed.cgColor
-        } else if inSpeech || speechProb >= 0.5 {
-            vadDot?.layer?.backgroundColor = NSColor.systemGreen.cgColor
+            color = .systemGray
         } else {
-            vadDot?.layer?.backgroundColor = NSColor.systemGray.cgColor
+            if inSpeech {
+                stopSpeakingImmediate()
+            }
+            if isMuted {
+                color = .systemRed
+            } else if inSpeech || speechProb >= 0.5 {
+                color = NSColor(calibratedRed: 0.25, green: 0.88, blue: 0.55, alpha: 1.0)
+            } else if isAIRunningTask {
+                color = NSColor(calibratedRed: 0.40, green: 0.65, blue: 1.0, alpha: 1.0)
+            } else {
+                color = NSColor.white.withAlphaComponent(0.35)
+            }
         }
+        vadDot?.layer?.backgroundColor = color.cgColor
+        vadDot?.layer?.shadowColor = color.cgColor
     }
 
     func updateTranscript(_ text: String) {
         if isStopped {
-            transcriptLabel?.stringValue = "⏹ 已停止收音与执行（点击右上角「▶ 启动」恢复）"
-            transcriptLabel?.textColor = .systemOrange
+            transcriptLabel?.stringValue = "已停止收音与执行"
+            transcriptLabel?.textColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.35, alpha: 1.0)
             return
         }
         if text.isEmpty {
-            transcriptLabel?.stringValue = isMuted ? "🔇 已静音" : "🎤 持续聆听中..."
+            transcriptLabel?.stringValue = isMuted ? "已静音" : "聆听中..."
+            transcriptLabel?.textColor = isMuted
+                ? NSColor(calibratedRed: 1.0, green: 0.48, blue: 0.48, alpha: 0.9)
+                : NSColor.white.withAlphaComponent(0.55)
         } else {
-            transcriptLabel?.stringValue = "🎤 \(text)"
+            transcriptLabel?.stringValue = text
+            transcriptLabel?.textColor = .white
         }
     }
 
@@ -738,18 +1029,18 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
             hideCursorPill()
         }
         if let warn = pendingConfirmation, !warn.isEmpty {
-            taskLabel?.stringValue = "⚠️ \(warn) — 请说「确认」或「取消」"
-            taskLabel?.textColor = .systemRed
+            taskLabel?.stringValue = "待确认: \(warn)"
+            taskLabel?.textColor = NSColor(calibratedRed: 1.0, green: 0.48, blue: 0.48, alpha: 1.0)
         } else if let r = running {
-            let s = stepText.map { " [\($0)]" } ?? ""
-            taskLabel?.stringValue = "▶ 执行中: \(r)\(s)"
-            taskLabel?.textColor = .systemYellow
+            let s = stepText.map { " · \($0)" } ?? ""
+            taskLabel?.stringValue = "\(r)\(s)"
+            taskLabel?.textColor = NSColor(calibratedRed: 0.52, green: 0.78, blue: 1.0, alpha: 1.0)
         } else {
-            taskLabel?.stringValue = "▶ 当前任务: 空闲"
-            taskLabel?.textColor = .white
+            taskLabel?.stringValue = "空闲"
+            taskLabel?.textColor = NSColor.white.withAlphaComponent(0.45)
         }
         let preview = queuedPreview.isEmpty ? "" : " (" + queuedPreview.prefix(2).joined(separator: " → ") + ")"
-        queueLabel?.stringValue = "⏳ 待执行队列: \(queuedCount)\(preview)   |   Option+Space 静音 · 动鼠标让权 · Esc×2 中断"
+        queueLabel?.stringValue = "队列 \(queuedCount)\(preview)  ·  Option+Space 静音  ·  动鼠标让权  ·  Esc×2 中断"
     }
 
     func dodgeIfOverlapping(at cgPoint: CGPoint, duration: Double = 0.90) {
@@ -924,25 +1215,39 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         if ProcessInfo.processInfo.environment["SKYDIVE_SOUND_FEEDBACK"] == "0" {
             return
         }
-        let name: NSSound.Name
+        let soundFile: String
         let vol: Float
         switch kind {
         case "enqueued":
-            name = "Tink"
+            soundFile = "Tink"
             vol = 0.30
         case "done", "enrolled":
-            name = "Glass"
+            soundFile = "Glass"
             vol = 0.35
         case "confirm":
-            name = "Basso"
+            soundFile = "Basso"
             vol = 0.45
         default:
-            name = "Pop"
+            soundFile = "Pop"
             vol = 0.35
         }
-        if let snd = NSSound(named: name) {
-            snd.volume = vol
-            snd.play()
+        let player: AVAudioPlayer?
+        if let cached = feedbackPlayers[soundFile] {
+            player = cached
+        } else {
+            let url = URL(fileURLWithPath: "/System/Library/Sounds/\(soundFile).aiff")
+            if let created = try? AVAudioPlayer(contentsOf: url) {
+                created.prepareToPlay()
+                feedbackPlayers[soundFile] = created
+                player = created
+            } else {
+                player = nil
+            }
+        }
+        if let player {
+            player.volume = vol
+            player.currentTime = 0
+            player.play()
         }
     }
 

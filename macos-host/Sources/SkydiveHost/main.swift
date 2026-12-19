@@ -40,7 +40,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 "pause_listening": paused
             ])
             if !paused {
-                OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 已中断全部任务")
+                OverlayHUD.shared.updateConnectionStatus("Vokie Dive · 已中断全部任务")
             }
         }
         OverlayHUD.shared.onSetStopped = { [weak self] stopped in
@@ -62,7 +62,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                     } catch {
                         await MainActor.run {
                             OverlayHUD.shared.applyStoppedUI(true)
-                            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 启动失败: \(error.localizedDescription)")
+                            OverlayHUD.shared.updateConnectionStatus("Vokie Dive · 启动失败: \(error.localizedDescription)")
                         }
                     }
                 }
@@ -72,7 +72,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
             self?.sendJSON(["type": "emergency_stop", "reason": "human_mouse_takeover"])
             OverlayHUD.shared.hideCursorPill()
-            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · ✋ 已手动接管鼠标")
+            OverlayHUD.shared.updateConnectionStatus("Vokie Dive · ✋ 已手动接管鼠标")
             OverlayHUD.shared.playFeedbackSound("stopped")
         }
         OverlayHUD.shared.onToggleMute = { [weak self] muted in
@@ -107,7 +107,64 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             self?.speechEngine.selectVoiceEngineMode(mode)
             self?.sendJSON(["type": "set_mode", "voice_engine": mode.rawValue])
         }
+        OverlayHUD.shared.onRequestPermissions = { [weak self] resetFirst in
+            guard let self else { return }
+            Task {
+                await self.reRequestAllPermissions(resetFirst: resetFirst)
+            }
+        }
         OverlayHUD.shared.updateVoiceEngineMode(speechEngine.currentVoiceEngineMode)
+    }
+
+    private func reRequestAllPermissions(resetFirst: Bool) async {
+        if resetFirst {
+            let bundleID = Bundle.main.bundleIdentifier ?? "com.vokie.skydive-host"
+            for service in ["Accessibility", "ScreenCapture"] {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                proc.arguments = ["reset", service, bundleID]
+                try? proc.run()
+                proc.waitUntilExit()
+            }
+        }
+
+        let micOK = await speechEngine.requestMicrophonePermission()
+        _ = await LocalFullDuplexAsrManager.requestSpeechAuthorization()
+
+        var screenOK = ScreenObserver.shared.hasScreenCapturePermission()
+        if !screenOK {
+            ScreenObserver.shared.requestScreenCapturePermission()
+            screenOK = ScreenObserver.shared.hasScreenCapturePermission()
+        }
+
+        var axOK = ActionExecutor.shared.hasAccessibilityPermission()
+        if !axOK {
+            ActionExecutor.shared.requestAccessibilityPermission()
+            axOK = ActionExecutor.shared.hasAccessibilityPermission()
+        }
+
+        let finalScreenOK = screenOK
+        let finalAxOK = axOK
+        await MainActor.run {
+            OverlayHUD.shared.updatePermissions(mic: micOK, screen: finalScreenOK, ax: finalAxOK)
+            if !finalAxOK {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+            } else if !finalScreenOK {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
+            } else if !micOK {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+
+        if finalScreenOK {
+            await ScreenObserver.shared.startLiveStream()
+        }
     }
 
     private func refreshPermissionsAndStartSpeech() async {
@@ -190,7 +247,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
 
         speechEngine.onStatusChange = { msg in
             Task { @MainActor in
-                OverlayHUD.shared.updateConnectionStatus("Skydive MVP · \(msg)")
+                OverlayHUD.shared.updateConnectionStatus("Vokie Dive · \(msg)")
             }
         }
 
@@ -237,7 +294,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         isConnected = true
 
         Task { @MainActor in
-            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 已连接")
+            OverlayHUD.shared.updateConnectionStatus("Vokie Dive · 已连接")
         }
         sendJSON([
             "type": "hello",
@@ -258,7 +315,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         reconnectScheduled = true
         isConnected = false
         Task { @MainActor in
-            OverlayHUD.shared.updateConnectionStatus("Skydive MVP · 重连中...")
+            OverlayHUD.shared.updateConnectionStatus("Vokie Dive · 重连中...")
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.connectWebSocket()

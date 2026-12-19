@@ -504,6 +504,42 @@ class VLMBrain:
                     if isinstance(m, dict) and m.get("id")
                 ]
                 selected = (model or "").strip() or (models[0] if models else "")
+                # If a specific model is specified (not empty / auto), probe chat/completions
+                # so channel/group 403 errors are caught immediately during connectivity test.
+                if selected and selected.lower() != "auto":
+                    probe_resp = await client.post(
+                        f"{raw_url}/chat/completions",
+                        headers=headers,
+                        json={
+                            "model": selected,
+                            "messages": [{"role": "user", "content": "ping"}],
+                            "max_tokens": 1,
+                        },
+                    )
+                    probe_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                    if probe_resp.status_code >= 400:
+                        err_detail = ""
+                        try:
+                            err_json = probe_resp.json()
+                            err_detail = (err_json.get("error") or {}).get("message") or probe_resp.text[:200]
+                        except Exception:
+                            err_detail = probe_resp.text[:200]
+                        return {
+                            "ok": False,
+                            "backend": norm_backend,
+                            "latency_ms": probe_ms,
+                            "models": models,
+                            "selected_model": selected,
+                            "message": f"模型列表已拉取（{len(models)} 个），但模型 {selected} 不可用（HTTP {probe_resp.status_code}）：{err_detail}",
+                        }
+                    return {
+                        "ok": True,
+                        "backend": norm_backend,
+                        "latency_ms": probe_ms,
+                        "models": models,
+                        "selected_model": selected,
+                        "message": f"连接与推理均正常（{probe_ms} ms），模型 {selected} 可用（共发现 {len(models)} 个模型）",
+                    }
                 return {
                     "ok": True,
                     "backend": norm_backend,
@@ -1676,12 +1712,14 @@ class VLMBrain:
             live_voice_state=live_voice_state,
         )
         self.last_usage = None
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
             "max_tokens": 260,
             "messages": messages,
         }
+        if os.environ.get("SKYDIVE_VLM_DISABLE_THINKING", "1") != "0":
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         resp = self._get_http_client().post(
             f"{base_url}/chat/completions",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -1714,7 +1752,7 @@ class VLMBrain:
             base_url = self._remote_base_url()
             api_key = self._remote_api_key()
             model = await self._resolve_remote_model_async()
-            payload = {
+            payload: dict[str, Any] = {
                 "model": model,
                 "temperature": 0.0,
                 "max_tokens": 1,
@@ -1723,6 +1761,8 @@ class VLMBrain:
                     {"role": "user", "content": [{"type": "text", "text": prefix}]},
                 ],
             }
+            if os.environ.get("SKYDIVE_VLM_DISABLE_THINKING", "1") != "0":
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
             await self._get_async_http_client().post(
                 f"{base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}"},
@@ -1770,6 +1810,8 @@ class VLMBrain:
             "stream_options": {"include_usage": True},
             "messages": messages,
         }
+        if os.environ.get("SKYDIVE_VLM_DISABLE_THINKING", "1") != "0":
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         extractor = IncrementalActionExtractor()
         yielded_any = False
