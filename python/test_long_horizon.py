@@ -36,6 +36,7 @@ from browser_bridge import (  # noqa: E402
     get_browser_dom_snapshot,
     is_supported_browser,
     is_youtube_watch_url,
+    parse_play_first_video_intent,
     parse_playback_intent,
     parse_video_seek_intent,
     reset_js_disabled_cache,
@@ -1182,6 +1183,100 @@ def test_p_async_browser_media_and_host_rpc_wiring() -> None:
     print("PASS: test_p_async_browser_media_and_host_rpc_wiring")
 
 
+def test_q_ax_dom_first_video_and_site_home_preflight() -> None:
+    # 1) parse_play_first_video_intent positive & compound negative cases
+    for pos in (
+        "播放第一条视频",
+        "打开第一条视频",
+        "点开第一条视频",
+        "看第一条视频",
+        "播放第一个视频",
+        "打开第一个视频",
+        "点第一个视频",
+        "点击第一条视频",
+        "点击第一个视频",
+        "播放首条视频",
+        "打开首条视频",
+        "请帮我播放第一条视频。",
+    ):
+        assert parse_play_first_video_intent(pos) is True, f"Expected True for {pos!r}"
+
+    for neg in (
+        "打开YouTube并播放第一条视频",
+        "打开B站搜索量子计算然后播放第一条视频",
+        "播放第一条视频并跳转到5分钟",
+        "播放第一条视频，暂停",
+        "搜索量子计算",
+        "跳转到 3:20",
+        "暂停",
+    ):
+        assert parse_play_first_video_intent(neg) is False, f"Expected False for {neg!r}"
+
+    # 2) execute_browser_media_action_async Tier 2 AX-DOM fallback
+    async def _run_ax_dom_case() -> None:
+        url_calls: list[tuple[str, str]] = []
+        finder_calls: list[str] = []
+
+        async def _js_disabled(app: str, js: str) -> dict[str, Any]:
+            return {"ok": False, "js_disabled": True, "error": "js_disabled_cached"}
+
+        async def _finder_ok(app: str) -> dict[str, Any]:
+            finder_calls.append(app)
+            return {
+                "ok": True,
+                "url": "https://www.youtube.com/watch?v=axdom123",
+                "title": "First Real Video",
+                "method": "browser_ax_dom",
+            }
+
+        async def _url_ok(app: str, url: str) -> dict[str, Any]:
+            url_calls.append((app, url))
+            return {"ok": True, "url": url, "method": "browser_url"}
+
+        res = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://www.youtube.com/results?search_query=test",
+            "play_first_video",
+            js_executor_async=_js_disabled,
+            url_setter_async=_url_ok,
+            first_video_finder_async=_finder_ok,
+        )
+        assert res["ok"] is True, res
+        assert res["method"] == "browser_ax_dom", res
+        assert res["url"] == "https://www.youtube.com/watch?v=axdom123", res
+        assert res["needs_reload_settle"] is True, res
+        assert finder_calls == ["Google Chrome"], finder_calls
+        assert url_calls == [("Google Chrome", "https://www.youtube.com/watch?v=axdom123")], url_calls
+
+        # Tier 3 VLM fallback when AX-DOM finder finds nothing
+        async def _finder_empty(app: str) -> dict[str, Any]:
+            return {"ok": False, "error": "no_video_link_found"}
+
+        res_vlm = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://www.youtube.com/results?search_query=test",
+            "play_first_video",
+            js_executor_async=_js_disabled,
+            url_setter_async=_url_ok,
+            first_video_finder_async=_finder_empty,
+        )
+        assert res_vlm["ok"] is False and res_vlm["fallback_vlm"] is True, res_vlm
+
+    asyncio.run(_run_ax_dom_case())
+
+    # 3) try_zero_observe_preflight standalone site_home_url & empty installed_apps guard
+    pf_yt = try_zero_observe_preflight("打开 YouTube", ["Google Chrome"])
+    assert pf_yt is not None and pf_yt[1] == "zero_obs_launch", pf_yt
+    assert pf_yt[0][0] == {"action": "open_url", "url": "https://www.youtube.com"}, pf_yt
+
+    pf_yt_empty = try_zero_observe_preflight("打开 YouTube", [])
+    assert pf_yt_empty is not None and pf_yt_empty[1] == "zero_obs_launch", pf_yt_empty
+    assert pf_yt_empty[0][0] == {"action": "open_url", "url": "https://www.youtube.com"}, pf_yt_empty
+
+    assert try_zero_observe_preflight("打开 Antigravity", []) is None
+    print("PASS: test_q_ax_dom_first_video_and_site_home_preflight")
+
+
 if __name__ == "__main__":
     test_a_voice_filter()
     test_b_steering()
@@ -1199,4 +1294,5 @@ if __name__ == "__main__":
     test_n_browser_media_tiers()
     test_o_step1_wait_and_vlm_browser_context()
     test_p_async_browser_media_and_host_rpc_wiring()
+    test_q_ax_dom_first_video_and_site_home_preflight()
     print("ALL LONG HORIZON TESTS PASSED")

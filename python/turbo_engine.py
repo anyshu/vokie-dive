@@ -588,15 +588,39 @@ def try_zero_observe_preflight(
                 "zero_obs_launch",
             )
 
-    # Single-step standalone app launch (no trailing sub-task)
-    if not installed_apps or "写" in inst:
+    # Single-step standalone site-home or app launch (no trailing sub-task)
+    if "写" in inst:
         return None
     cleaned_app_inst = inst.rstrip("。！! ")
     m_app = re.match(r"^(?:请|帮我)?(?:打开|启动|切到|切换到)\s*(.+)$", cleaned_app_inst)
     if m_app:
-        target_raw = strip_app_modifiers(m_app.group(1).strip())
+        raw_target = m_app.group(1).strip()
+        target_raw = strip_app_modifiers(raw_target)
         if not target_raw:
             return None
+        explicit_local = has_explicit_local_app_intent(inst)
+        explicit_web = any(w in raw_target.lower() for w in ("网页", "网站", "首页", "官网", "web"))
+        site_hit = site_home_url(target_raw) or site_home_url(raw_target)
+        if not installed_apps:
+            if site_hit is not None and not explicit_local:
+                site_url, site_name = site_hit
+                return (
+                    [
+                        {"action": "open_url", "url": site_url},
+                        {"action": "done", "summary": f"已打开{site_name}"},
+                    ],
+                    "zero_obs_launch",
+                )
+            return None
+        if explicit_web and site_hit is not None:
+            site_url, site_name = site_hit
+            return (
+                [
+                    {"action": "open_url", "url": site_url},
+                    {"action": "done", "summary": f"已打开{site_name}"},
+                ],
+                "zero_obs_launch",
+            )
         matched_app = _resolve_app_name(
             target_raw,
             [str(a) for a in installed_apps],
@@ -607,6 +631,15 @@ def try_zero_observe_preflight(
                 [
                     {"action": "open_app", "name": matched_app},
                     {"action": "done", "summary": f"已打开 {matched_app}"},
+                ],
+                "zero_obs_launch",
+            )
+        if site_hit is not None and not explicit_local:
+            site_url, site_name = site_hit
+            return (
+                [
+                    {"action": "open_url", "url": site_url},
+                    {"action": "done", "summary": f"已打开{site_name}"},
                 ],
                 "zero_obs_launch",
             )

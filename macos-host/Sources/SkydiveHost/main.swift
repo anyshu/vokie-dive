@@ -663,6 +663,11 @@ func runSelfTest() -> Never {
             && BrowserBridge.isSupportedBrowser("Google Chrome") == true
             && BrowserBridge.isSupportedBrowser("Safari") == true
             && BrowserBridge.isSupportedBrowser("Finder") == false
+            && BrowserBridge.isVideoWatchURL("https://www.youtube.com/watch?v=abc123") == true
+            && BrowserBridge.isVideoWatchURL("https://youtu.be/abc123") == true
+            && BrowserBridge.isVideoWatchURL("https://www.bilibili.com/video/BV1xx411c7mD") == true
+            && BrowserBridge.isVideoWatchURL("https://www.youtube.com/@DonaldJTrumpforPresident") == false
+            && BrowserBridge.isVideoWatchURL("https://www.youtube.com/results?search_query=test") == false
 
         let report: [String: Any] = [
             "permissions": [

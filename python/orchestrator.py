@@ -24,6 +24,8 @@ from browser_bridge import (
     get_active_browser_url,
     get_browser_dom_snapshot,
     is_supported_browser,
+    is_youtube_watch_url,
+    parse_play_first_video_intent,
     parse_playback_intent,
     parse_video_seek_intent,
     set_active_browser_url,
@@ -193,6 +195,7 @@ class OrchestratorState:
         self.live_speech_settled: bool = True
         self.live_update_event = asyncio.Event()
         self.owner_verified_until: float = 0.0
+        self.last_browser_context: dict[str, Any] = {}
 
 
 state = OrchestratorState()
@@ -302,11 +305,35 @@ def _infer_recent_browser_app(
     frontmost_app: str,
     recent_memory: list[dict[str, Any]],
     installed_apps: list[str],
+    last_browser_context: dict[str, Any] | None = None,
 ) -> str:
     """Infer active browser app from frontmost_app or fresh web-navigation history."""
     direct = canonical_browser_app(frontmost_app)
     if direct is not None:
         return direct
+    if (
+        not str(frontmost_app or "").strip()
+        and isinstance(last_browser_context, dict)
+        and last_browser_context
+    ):
+        ctx_app = canonical_browser_app(str(last_browser_context.get("app", "")))
+        ctx_ts = last_browser_context.get("ts")
+        ctx_fresh = (
+            ctx_app is not None
+            and ctx_ts is not None
+            and (time.monotonic() - float(ctx_ts)) <= 30.0
+        )
+        if ctx_fresh and recent_memory and isinstance(recent_memory[-1], dict):
+            last_entry = recent_memory[-1]
+            last_inst = str(last_entry.get("instruction", ""))
+            last_sum = str(last_entry.get("summary", ""))
+            if (
+                parse_playback_intent(last_inst) is not None
+                or parse_video_seek_intent(last_inst) is not None
+                or parse_play_first_video_intent(last_inst)
+                or any(tok in last_sum for tok in ("播放", "跳转", "已打开"))
+            ):
+                return ctx_app
     if not recent_memory:
         return ""
     last = recent_memory[-1]
@@ -1860,13 +1887,24 @@ async def task_runner_loop() -> None:
                 if len(state.session_memory) > 5:
                     del state.session_memory[:-5]
 
+            def _update_browser_context(app: str, url: str, pid: int = 0) -> None:
+                canon = canonical_browser_app(app)
+                clean_url = str(url or "").strip()
+                if canon and clean_url:
+                    state.last_browser_context = {
+                        "app": canon,
+                        "pid": int(pid or 0),
+                        "url": clean_url,
+                        "ts": time.monotonic(),
+                    }
+
             async def _bridge_get_url(browser_app: str, preferred_pid: int = 0) -> str:
                 if "browser_control" in state.host_capabilities:
                     try:
                         resp = await host_rpc(
                             "browser_control",
                             {"op": "get_url", "app": browser_app, "pid": preferred_pid},
-                            timeout=2.0,
+                            timeout=3.5,
                         )
                         return str((resp.get("result") or {}).get("url") or "")
                     except Exception:
@@ -1882,10 +1920,28 @@ async def task_runner_loop() -> None:
                             timeout=2.5,
                         )
                         res = resp.get("result", resp) if isinstance(resp, dict) else None
+                        out = res if isinstance(res, dict) else {"ok": False, "error": "invalid_response"}
+                    except Exception as exc:
+                        out = {"ok": False, "error": str(exc)}
+                else:
+                    out = await asyncio.to_thread(set_active_browser_url, browser_app, url)
+                if isinstance(out, dict) and out.get("ok"):
+                    _update_browser_context(browser_app, str(out.get("url") or url), preferred_pid)
+                return out
+
+            async def _bridge_find_first_video(browser_app: str, preferred_pid: int = 0) -> dict[str, Any]:
+                if "browser_control" in state.host_capabilities:
+                    try:
+                        resp = await host_rpc(
+                            "browser_control",
+                            {"op": "find_first_video", "app": browser_app, "pid": preferred_pid},
+                            timeout=2.5,
+                        )
+                        res = resp.get("result", resp) if isinstance(resp, dict) else None
                         return res if isinstance(res, dict) else {"ok": False, "error": "invalid_response"}
                     except Exception as exc:
                         return {"ok": False, "error": str(exc)}
-                return await asyncio.to_thread(set_active_browser_url, browser_app, url)
+                return {"ok": False, "error": "unsupported"}
 
             async def _bridge_exec_js(browser_app: str, js: str, preferred_pid: int = 0) -> dict[str, Any]:
                 if "browser_control" in state.host_capabilities:
@@ -1933,6 +1989,9 @@ async def task_runner_loop() -> None:
                 async def _url_set(app: str, target_url: str) -> dict[str, Any]:
                     return await _bridge_set_url(app, target_url, preferred_pid=preferred_pid)
 
+                async def _find_first_video(app: str) -> dict[str, Any]:
+                    return await _bridge_find_first_video(app, preferred_pid=preferred_pid)
+
                 res = await execute_browser_media_action_async(
                     browser_app,
                     active_url,
@@ -1941,9 +2000,12 @@ async def task_runner_loop() -> None:
                     delta=delta,
                     js_executor_async=_js_exec,
                     url_setter_async=_url_set,
+                    first_video_finder_async=_find_first_video,
                 )
                 if res.get("method") == "browser_url_seek" and res.get("needs_reload_settle"):
                     await asyncio.sleep(2.2)
+                elif res.get("method") == "browser_ax_dom" and res.get("needs_reload_settle"):
+                    await asyncio.sleep(2.0)
                 elif res.get("method") == "browser_hotkey_fallback" and res.get("hotkey"):
                     try:
                         if browser_app and canonical_browser_app(last_frontmost_app) != browser_app:
@@ -1958,6 +2020,7 @@ async def task_runner_loop() -> None:
                             timeout=action_timeout,
                         )
                         await asyncio.sleep(0.5)
+                        _update_browser_context(browser_app, str(res.get("url") or active_url), preferred_pid)
                         return {
                             "ok": True,
                             "method": "browser_hotkey_fallback",
@@ -1968,6 +2031,8 @@ async def task_runner_loop() -> None:
                         return {"ok": False, "error": str(exc)}
                 elif res.get("method") == "browser_dom_js" and op in ("pause", "play"):
                     await asyncio.sleep(0.35)
+                if res.get("ok"):
+                    _update_browser_context(browser_app, str(res.get("url") or active_url), preferred_pid)
                 return res
 
             async def _try_run_preflight(target_inst: str) -> bool:
@@ -2022,13 +2087,31 @@ async def task_runner_loop() -> None:
                     return True
 
                 effective_recent = (state.session_memory + session_subgoals)[-5:]
-                hint_browser = _infer_recent_browser_app(last_frontmost_app, effective_recent, state.installed_apps)
+                hint_browser = _infer_recent_browser_app(
+                    last_frontmost_app,
+                    effective_recent,
+                    state.installed_apps,
+                    last_browser_context=state.last_browser_context,
+                )
                 preflight_pid = last_frontmost_pid if (hint_browser and canonical_browser_app(last_frontmost_app) == hint_browser) else 0
+                ctx = state.last_browser_context if isinstance(state.last_browser_context, dict) else {}
+                ctx_ts = ctx.get("ts")
+                ctx_fresh = bool(
+                    hint_browser
+                    and ctx
+                    and ctx_ts is not None
+                    and (time.monotonic() - float(ctx_ts)) <= 30.0
+                    and canonical_browser_app(str(ctx.get("app", ""))) == hint_browser
+                )
+                if preflight_pid == 0 and ctx_fresh:
+                    preflight_pid = int(ctx.get("pid", 0) or 0)
                 active_url = (
                     await _bridge_get_url(hint_browser, preflight_pid)
                     if (hint_browser and not state.dry_run)
                     else ""
                 )
+                if not active_url and ctx_fresh:
+                    active_url = str(ctx.get("url") or "").strip()
 
                 seek_spec = parse_video_seek_intent(target_inst)
                 if seek_spec is not None and hint_browser and active_url:
@@ -2091,6 +2174,40 @@ async def task_runner_loop() -> None:
                             }
                         )
                         return await _complete_preflight_done(str(pb_res.get("summary", "已执行播放控制")), target_inst)
+
+                if parse_play_first_video_intent(target_inst) and hint_browser and active_url and not is_youtube_watch_url(active_url):
+                    pv_action = {"action": "browser_media", "op": "play_first_video"}
+                    task.current_step = step_idx
+                    if step_idx == 1:
+                        task.observe_ms = 0
+                    task.step_text = format_step_label(step_idx, pv_action)
+                    await broadcast_hud_state(force=True)
+                    if not ttfa_recorded:
+                        task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
+                        ttfa_recorded = True
+                    t_exec0 = time.monotonic()
+                    pv_res = await _run_browser_media_action(pv_action, hint_browser, active_url, preferred_pid=preflight_pid)
+                    if not pv_res.get("ok") and pv_res.get("fallback_vlm"):
+                        await asyncio.sleep(1.2)
+                        pv_res = await _run_browser_media_action(pv_action, hint_browser, active_url, preferred_pid=preflight_pid)
+                    task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+                    if pv_res.get("ok"):
+                        state.prefetched_obs = None
+                        last_frontmost_app = hint_browser
+                        task.fast_hits += 1
+                        for tag in ("zero_observe", "browser_native"):
+                            if tag not in task.accel_tags:
+                                task.accel_tags.append(tag)
+                        history.append(
+                            {
+                                "step": step_idx,
+                                "action": pv_action,
+                                "result": pv_res,
+                                "ui_elements": last_ui_elements,
+                            }
+                        )
+                        return await _complete_preflight_done(str(pv_res.get("summary", "已打开第一条视频")), target_inst)
+                    return False
 
                 matched_inst = target_inst
                 preflight = try_zero_observe_preflight(
@@ -2486,6 +2603,8 @@ async def task_runner_loop() -> None:
                 if is_supported_browser(last_frontmost_app) and not state.dry_run:
                     if not current_active_url:
                         current_active_url = await _bridge_get_url(last_frontmost_app, last_frontmost_pid)
+                    if current_active_url:
+                        _update_browser_context(last_frontmost_app, current_active_url, last_frontmost_pid)
                     browser_dom = await _bridge_get_dom(last_frontmost_app, last_frontmost_pid)
                 screen_info = {
                     "frontmost_app": last_frontmost_app,
@@ -3702,6 +3821,7 @@ async def host_ws(ws: WebSocket) -> None:
         if state.host_ws is ws:
             state.host_ws = None
             state.host_capabilities.clear()
+            state.last_browser_context.clear()
         for fut in list(state.pending_requests.values()):
             if not fut.done():
                 fut.set_exception(RuntimeError("Host disconnected"))

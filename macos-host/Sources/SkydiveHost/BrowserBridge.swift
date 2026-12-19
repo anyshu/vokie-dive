@@ -1,3 +1,4 @@
+import ApplicationServices
 import Cocoa
 import Foundation
 import ScriptingBridge
@@ -67,6 +68,48 @@ final class BrowserBridge: @unchecked Sendable {
 
     static func isRegularBrowserPolicy(_ policy: NSApplication.ActivationPolicy) -> Bool {
         return policy == .regular
+    }
+
+    static func isVideoWatchURL(_ url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+
+        func hostMatches(_ domain: String) -> Bool {
+            return host == domain || host.hasSuffix("." + domain)
+        }
+
+        if hostMatches("youtube.com") {
+            var path = components.path
+            while path.hasSuffix("/") {
+                path.removeLast()
+            }
+            guard path == "/watch" else {
+                return false
+            }
+            return components.queryItems?.contains(where: {
+                $0.name == "v" && !($0.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) == true
+        }
+        if hostMatches("youtu.be") {
+            let slug = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return !slug.isEmpty
+        }
+        if hostMatches("bilibili.com") {
+            let path = components.path
+            guard path.hasPrefix("/video/") else {
+                return false
+            }
+            let rest = String(path.dropFirst("/video/".count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return !rest.isEmpty
+        }
+        return false
     }
 
     private static func browserInfo(for app: NSRunningApplication) -> BrowserInfo? {
@@ -203,6 +246,14 @@ final class BrowserBridge: @unchecked Sendable {
         return queue.sync {
             autoreleasepool {
                 getDOMSnapshotLocked(appName: appName, preferredPID: preferredPID)
+            }
+        }
+    }
+
+    func findFirstVideoURLSync(appName: String?, preferredPID: pid_t?) -> [String: Any] {
+        return queue.sync {
+            autoreleasepool {
+                findFirstVideoURLLocked(appName: appName, preferredPID: preferredPID)
             }
         }
     }
@@ -367,6 +418,139 @@ final class BrowserBridge: @unchecked Sendable {
         ]
     }
 
+    private func axString(_ element: AXUIElement, _ attr: String) -> String {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
+              let str = ref as? String else {
+            return ""
+        }
+        return str.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func axURLString(_ element: AXUIElement) -> String {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXURL" as CFString, &ref) == .success,
+              let value = ref else {
+            return ""
+        }
+        if let url = value as? URL {
+            return url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let str = value as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    private func axSize(_ element: AXUIElement) -> CGSize? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &ref) == .success,
+              let value = ref,
+              CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        var size = CGSize.zero
+        return AXValueGetValue(value as! AXValue, .cgSize, &size) ? size : nil
+    }
+
+    private func axChildren(_ element: AXUIElement) -> [AXUIElement] {
+        var ref: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &ref) == .success,
+           let children = ref as? [AXUIElement],
+           !children.isEmpty {
+            return children
+        }
+        ref = nil
+        if AXUIElementCopyAttributeValue(element, kAXVisibleChildrenAttribute as CFString, &ref) == .success,
+           let visible = ref as? [AXUIElement],
+           !visible.isEmpty {
+            return visible
+        }
+        return []
+    }
+
+    private func findFirstWebArea(in root: AXUIElement, maxVisited: Int = 300, maxDepth: Int = 16) -> AXUIElement? {
+        var bfsQueue: [(AXUIElement, Int)] = [(root, 0)]
+        var head = 0
+        var visited = 0
+        while head < bfsQueue.count && visited < maxVisited {
+            let (el, depth) = bfsQueue[head]
+            head += 1
+            visited += 1
+            if axString(el, kAXRoleAttribute) == "AXWebArea" {
+                return el
+            }
+            if depth < maxDepth {
+                for child in axChildren(el) {
+                    bfsQueue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findFirstVideoURLLocked(appName: String?, preferredPID: pid_t?) -> [String: Any] {
+        guard let target = resolveBrowserPID(appName: appName, preferredPID: preferredPID) else {
+            return ["ok": false, "error": "browser_not_running"]
+        }
+        let appEl = AXUIElementCreateApplication(target.pid)
+        var winsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+              let windows = winsRef as? [AXUIElement],
+              let frontWindow = windows.first,
+              let webArea = findFirstWebArea(in: frontWindow) else {
+            return ["ok": false, "error": "no_video_link_found", "pid": Int(target.pid)]
+        }
+
+        let maxVisited = 3500
+        let maxDepth = 30
+        let timeBudget: CFAbsoluteTime = 0.35
+        let startTime = CFAbsoluteTimeGetCurrent()
+        var stack: [(AXUIElement, Int)] = [(webArea, 0)]
+        var visited = 0
+
+        while let (el, depth) = stack.popLast() {
+            if visited >= maxVisited || (CFAbsoluteTimeGetCurrent() - startTime) >= timeBudget {
+                break
+            }
+            visited += 1
+            if axString(el, kAXRoleAttribute) == "AXLink" {
+                let urlStr = axURLString(el)
+                if !urlStr.isEmpty {
+                    let isHidden: Bool
+                    if let size = axSize(el), (size.width <= 0 || size.height <= 0) {
+                        isHidden = true
+                    } else {
+                        isHidden = false
+                    }
+                    if !isHidden {
+                        let rawTitle = axString(el, kAXTitleAttribute)
+                        let rawDesc = axString(el, kAXDescriptionAttribute)
+                        let combinedLow = "\(rawTitle) \(rawDesc)".lowercased()
+                        if !combinedLow.contains("sponsored") && !combinedLow.contains("广告") {
+                            if Self.isVideoWatchURL(urlStr) {
+                                let title = rawTitle.isEmpty ? rawDesc : rawTitle
+                                return [
+                                    "ok": true,
+                                    "url": urlStr,
+                                    "title": title,
+                                    "pid": Int(target.pid),
+                                    "method": "browser_ax_dom",
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+            if depth < maxDepth {
+                for child in axChildren(el).reversed() {
+                    stack.append((child, depth + 1))
+                }
+            }
+        }
+        return ["ok": false, "error": "no_video_link_found", "pid": Int(target.pid)]
+    }
+
     func handleRPC(_ req: [String: Any]) async -> [String: Any] {
         let op = (req["op"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let appName = req["app"] as? String
@@ -397,6 +581,8 @@ final class BrowserBridge: @unchecked Sendable {
                         return self.executeJSLocked(appName: appName, preferredPID: preferredPID, js: js)
                     case "get_dom":
                         return self.getDOMSnapshotLocked(appName: appName, preferredPID: preferredPID)
+                    case "find_first_video":
+                        return self.findFirstVideoURLLocked(appName: appName, preferredPID: preferredPID)
                     default:
                         return ["ok": false, "error": "unsupported_op: \(op)"]
                     }

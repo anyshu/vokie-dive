@@ -522,6 +522,29 @@ def parse_playback_intent(instruction: str) -> str | None:
     return None
 
 
+_COMPOUND_FIRST_VIDEO_MARKERS = (
+    "然后", "接着", "再", "并", ",", "，", "；", ";",
+    "跳转", "跳到", "跳至", "暂停", "搜索", "打开youtube", "打开b站",
+)
+
+_PLAY_FIRST_VIDEO_RE = re.compile(
+    r"^(?:请|帮我)?\s*(?:播放|打开|点开|点击|点|看)\s*(?:第[一1][条个]|首[条个])\s*视频$"
+)
+
+
+def parse_play_first_video_intent(instruction: str) -> bool:
+    """Return True when instruction is a single-intent request to open/play the first video."""
+    raw = str(instruction or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if any(mk in low for mk in _COMPOUND_FIRST_VIDEO_MARKERS):
+        return False
+    cleaned = raw.rstrip("。？！?!. \t").strip()
+    cleaned = re.sub(r"^(?:请|帮我)+\s*", "", cleaned).strip()
+    return bool(cleaned and _PLAY_FIRST_VIDEO_RE.match(cleaned))
+
+
 def format_seconds_label(sec: int) -> str:
     """Format seconds as M:SS or H:MM:SS."""
     s_total = max(0, int(sec))
@@ -664,18 +687,38 @@ def _build_play_first_video_js() -> str:
     )
 
 
-def _map_play_first_video_result(js_res: dict[str, Any]) -> dict[str, Any]:
+def _play_first_video_dom_hit(js_res: dict[str, Any]) -> dict[str, Any] | None:
     raw_res = str(js_res.get("result") or "").strip()
     if js_res.get("ok") and raw_res.startswith("CLICKED:"):
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "method": "browser_dom_js",
             "summary": "已通过浏览器 DOM 打开第一条视频",
         }
+        clicked_url = raw_res[len("CLICKED:"):].strip()
+        if clicked_url:
+            out["url"] = clicked_url
+        return out
+    return None
+
+
+def _play_first_video_ax_hit(video_url: str, nav_res: dict[str, Any]) -> dict[str, Any] | None:
+    if isinstance(nav_res, dict) and nav_res.get("ok"):
+        return {
+            "ok": True,
+            "method": "browser_ax_dom",
+            "url": video_url,
+            "needs_reload_settle": True,
+            "summary": "已通过浏览器 AX-DOM 打开第一条视频",
+        }
+    return None
+
+
+def _play_first_video_vlm_fallback() -> dict[str, Any]:
     return {
         "ok": False,
         "fallback_vlm": True,
-        "note": "Browser DOM unavailable or no video item found; visually click the first actual video thumbnail/title (not a channel card).",
+        "note": "Browser DOM/AX-DOM unavailable or no video item found; visually click the first actual video thumbnail/title (not a channel card).",
     }
 
 
@@ -695,8 +738,9 @@ def execute_browser_media_action(
     delta: int | None = None,
     js_executor: Callable[[str, str], dict[str, Any]] | None = None,
     url_setter: Callable[[str, str], dict[str, Any]] | None = None,
+    first_video_finder: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Execute browser-native media control via DOM JS -> URL/hotkey fallback -> VLM fallback."""
+    """Execute browser-native media control via DOM JS -> URL/AX-DOM/hotkey fallback -> VLM fallback."""
     js_fn = js_executor or execute_browser_js
     url_fn = url_setter or set_active_browser_url
 
@@ -717,7 +761,17 @@ def execute_browser_media_action(
         return _map_playback_result(op, active_url, js_fn(app_name, _build_playback_js(op)))
 
     if op == "play_first_video":
-        return _map_play_first_video_result(js_fn(app_name, _build_play_first_video_js()))
+        dom_hit = _play_first_video_dom_hit(js_fn(app_name, _build_play_first_video_js()))
+        if dom_hit is not None:
+            return dom_hit
+        if first_video_finder is not None:
+            ax_res = first_video_finder(app_name)
+            video_url = str(ax_res.get("url") or "").strip() if isinstance(ax_res, dict) and ax_res.get("ok") else ""
+            if video_url:
+                ax_hit = _play_first_video_ax_hit(video_url, url_fn(app_name, video_url))
+                if ax_hit is not None:
+                    return ax_hit
+        return _play_first_video_vlm_fallback()
 
     return _unsupported_media_op_result(op)
 
@@ -731,6 +785,7 @@ async def execute_browser_media_action_async(
     delta: int | None = None,
     js_executor_async: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
     url_setter_async: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+    first_video_finder_async: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Async variant of execute_browser_media_action sharing Tier 1 -> Tier 2 -> Tier 3 logic."""
     async def _default_js_async(app: str, script: str) -> dict[str, Any]:
@@ -759,6 +814,16 @@ async def execute_browser_media_action_async(
         return _map_playback_result(op, active_url, await js_fn(app_name, _build_playback_js(op)))
 
     if op == "play_first_video":
-        return _map_play_first_video_result(await js_fn(app_name, _build_play_first_video_js()))
+        dom_hit = _play_first_video_dom_hit(await js_fn(app_name, _build_play_first_video_js()))
+        if dom_hit is not None:
+            return dom_hit
+        if first_video_finder_async is not None:
+            ax_res = await first_video_finder_async(app_name)
+            video_url = str(ax_res.get("url") or "").strip() if isinstance(ax_res, dict) and ax_res.get("ok") else ""
+            if video_url:
+                ax_hit = _play_first_video_ax_hit(video_url, await url_fn(app_name, video_url))
+                if ax_hit is not None:
+                    return ax_hit
+        return _play_first_video_vlm_fallback()
 
     return _unsupported_media_op_result(op)
