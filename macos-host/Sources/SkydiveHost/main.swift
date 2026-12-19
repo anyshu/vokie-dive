@@ -524,6 +524,28 @@ func runSelfTest() -> Never {
             && isoSeparated.ocrOnly[0].x == 800
         )
 
+        let wideContainerOCR = UIElement(id: 0, source: "ax", role: "cell", text: "", x: 180, y: 500, w: 220, h: 60)
+        let topLeftOCR = UIElement(id: 0, source: "ocr", role: "text", text: "Alice Hello", x: 130, y: 490, w: 80, h: 18)
+        let aggOCR = ScreenObserver.shared.mergeSeparatedElements(ax: [wideContainerOCR], ocr: [topLeftOCR])
+        let aggLegacyOCR = ScreenObserver.shared.mergeElements(ax: [wideContainerOCR], ocr: [topLeftOCR])
+        let wideContainerAX = UIElement(id: 0, source: "ax", role: "row", text: "", x: 180, y: 600, w: 220, h: 60)
+        let childAXText = UIElement(id: 0, source: "ax", role: "text", text: "Alice Hello", x: 130, y: 590, w: 80, h: 18)
+        let giantContainer = UIElement(id: 0, source: "ax", role: "cell", text: "", x: 500, y: 500, w: 800, h: 600)
+        let aggNonInteractiveAX = ScreenObserver.shared.mergeSeparatedElements(
+            ax: [wideContainerAX, childAXText, giantContainer],
+            ocr: [UIElement(id: 0, source: "ocr", role: "text", text: "Outside Giant", x: 350, y: 350, w: 90, h: 18)]
+        )
+        let containerLabelAggregationPassed = (
+            aggOCR.interactive.count == 1
+            && aggOCR.interactive[0].text.contains("Alice Hello")
+            && !aggOCR.ocrOnly.contains(where: { $0.text.contains("Alice Hello") })
+            && aggLegacyOCR.count == 1
+            && aggLegacyOCR[0].text.contains("Alice Hello")
+            && aggNonInteractiveAX.interactive.contains(where: { $0.role == "row" && $0.text.contains("Alice Hello") })
+            && aggNonInteractiveAX.interactive.contains(where: { $0.w == 800 && $0.text.isEmpty })
+            && aggNonInteractiveAX.ocrOnly.contains(where: { $0.text == "Outside Giant" })
+        )
+
         let catalogStrings = SpeechContextCatalog.contextualStrings()
         let speechContextCatalogPassed = !catalogStrings.isEmpty
             && catalogStrings.count <= 120
@@ -649,6 +671,7 @@ func runSelfTest() -> Never {
             "windowCoordMappingPassed": somTest.windowCoordPassed,
             "viewportQuotaPassed": viewportQuotaPassed,
             "ocr_isolation_passed": ocrIsolationPassed,
+            "containerLabelAggregationPassed": containerLabelAggregationPassed,
             "multiChannelDownmixPassed": multiChOK,
             "audioDeviceEnumerationPassed": audioDeviceEnumOK,
             "audioEngineBootPassed": audioBootOK,
@@ -678,6 +701,7 @@ func runSelfTest() -> Never {
             && somTest.windowCoordPassed
             && viewportQuotaPassed
             && ocrIsolationPassed
+            && containerLabelAggregationPassed
             && multiChOK
             && audioDeviceEnumOK
             && audioBootOK

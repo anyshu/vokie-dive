@@ -215,6 +215,25 @@ def snapshot_dict() -> dict[str, Any]:
     }
 
 
+def _should_abort_batch_after_click(
+    prev_act_name: str,
+    prev_target_id: int | None,
+    prev_role: str,
+    next_act: dict[str, Any],
+) -> bool:
+    """Abort micro-batch before cross-control typing or submitting after a non-input click."""
+    if prev_act_name not in ("click_id", "click", "click_text"):
+        return False
+    if not isinstance(next_act, dict) or next_act.get("action") != "type_text":
+        return False
+    next_id = next_act.get("id")
+    if next_id is not None and (prev_act_name != "click_id" or next_id != prev_target_id):
+        return True
+    if bool(next_act.get("submit")) and prev_role not in ("input", "search", ""):
+        return True
+    return False
+
+
 DRY_RUN_INTERCEPTED_ACTIONS = (
     "click_id", "click", "click_text", "right_click", "drag", "hover",
     "type_text", "hotkey", "open_app", "open_url", "system_volume", "scroll",
@@ -2219,6 +2238,8 @@ async def task_runner_loop() -> None:
                         executed_in_step = 0
                         prev_exec_result: dict[str, Any] | None = None
                         prev_executed_act_name: str = ""
+                        prev_executed_target_id: int | None = None
+                        prev_executed_role: str = ""
                         need_skill_fallback = False
                         need_stream_replan = False
 
@@ -2272,6 +2293,21 @@ async def task_runner_loop() -> None:
                                         flush=True,
                                     )
                                     break
+
+                            if executed_in_step >= 1 and _should_abort_batch_after_click(
+                                prev_executed_act_name,
+                                prev_executed_target_id,
+                                prev_executed_role,
+                                action_obj,
+                            ):
+                                if "visual_guard" not in task.accel_tags:
+                                    task.accel_tags.append("visual_guard")
+                                print(
+                                    f"[task {task.id}] Visual guard aborted cross-control batch before {act_name} "
+                                    f"(prev={prev_executed_act_name}, prev_id={prev_executed_target_id}, prev_role={prev_executed_role!r})",
+                                    flush=True,
+                                )
+                                break
 
                             if source_tag in ("vlm", "vlm_stream", "mlx_fallback"):
                                 if not vlm_counted_this_step:
@@ -2720,6 +2756,25 @@ async def task_runner_loop() -> None:
                             executed_in_step += 1
                             prev_exec_result = result_obj if isinstance(result_obj, dict) else None
                             prev_executed_act_name = str(act_name or "")
+                            if act_name == "click_id":
+                                raw_tid = action_obj.get("id")
+                                try:
+                                    prev_executed_target_id = int(raw_tid) if raw_tid is not None else None
+                                except (TypeError, ValueError):
+                                    prev_executed_target_id = None
+                                matched_el = (
+                                    next((e for e in ui_elements if e.get("id") == prev_executed_target_id), None)
+                                    if prev_executed_target_id is not None
+                                    else None
+                                )
+                                prev_executed_role = (
+                                    str(matched_el.get("role", "")).strip().lower()
+                                    if isinstance(matched_el, dict)
+                                    else ""
+                                )
+                            else:
+                                prev_executed_target_id = None
+                                prev_executed_role = ""
                             history.append(
                                 {
                                     "step": step_idx,

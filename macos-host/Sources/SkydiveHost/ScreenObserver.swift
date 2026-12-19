@@ -1248,14 +1248,117 @@ final class ScreenObserver: @unchecked Sendable {
         return (finalElements, finalRefs)
     }
 
+    private func aggregateContainerLabels(
+        into dedupAX: inout [(element: UIElement, ref: AXUIElement?)],
+        nonInteractiveAXTexts: [UIElement],
+        ocr: [UIElement]
+    ) -> Set<Int> {
+        var absorbedOCRIndices = Set<Int>()
+        guard !nonInteractiveAXTexts.isEmpty || !ocr.isEmpty else {
+            return absorbedOCRIndices
+        }
+
+        for idx in dedupAX.indices {
+            let el = dedupAX[idx].element
+            guard Self.isInteractiveAX(el), el.text.isEmpty, el.w <= 650, el.h <= 180 else {
+                continue
+            }
+
+            let minX = el.x - el.w / 2 - 4
+            let maxX = el.x + el.w / 2 + 4
+            let minY = el.y - el.h / 2 - 4
+            let maxY = el.y + el.h / 2 + 4
+
+            var candidates: [(element: UIElement, isAX: Bool)] = []
+            var axTrimmedTexts = Set<String>()
+            for axTextEl in nonInteractiveAXTexts {
+                let trimmed = axTextEl.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let tx = axTextEl.x
+                let ty = axTextEl.y
+                if tx >= minX && tx <= maxX && ty >= minY && ty <= maxY {
+                    candidates.append((element: axTextEl, isAX: true))
+                    axTrimmedTexts.insert(trimmed)
+                }
+            }
+
+            for (ocrIdx, ocrEl) in ocr.enumerated() {
+                let trimmed = ocrEl.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let tx = ocrEl.x
+                let ty = ocrEl.y
+                if tx >= minX && tx <= maxX && ty >= minY && ty <= maxY {
+                    absorbedOCRIndices.insert(ocrIdx)
+                    if !axTrimmedTexts.contains(trimmed) {
+                        candidates.append((element: ocrEl, isAX: false))
+                    }
+                }
+            }
+
+            guard !candidates.isEmpty else { continue }
+
+            candidates.sort { a, b in
+                let ay = a.element.y / 16
+                let by = b.element.y / 16
+                if ay != by {
+                    return ay < by
+                }
+                if a.element.x != b.element.x {
+                    return a.element.x < b.element.x
+                }
+                if a.isAX != b.isAX {
+                    return a.isAX && !b.isAX
+                }
+                return false
+            }
+
+            var seen = Set<String>()
+            var parts: [String] = []
+            parts.reserveCapacity(3)
+            for cand in candidates {
+                let trimmed = cand.element.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+                parts.append(trimmed)
+                if parts.count >= 3 { break }
+            }
+
+            let combined = String(parts.joined(separator: " ").prefix(40))
+            if !combined.isEmpty {
+                dedupAX[idx].element = UIElement(
+                    id: 0,
+                    source: el.source,
+                    role: el.role,
+                    text: combined,
+                    x: el.x,
+                    y: el.y,
+                    w: el.w,
+                    h: el.h
+                )
+            }
+        }
+
+        return absorbedOCRIndices
+    }
+
     private func mergeElementsCore(
         ax: [(element: UIElement, ref: AXUIElement?)],
         ocr: [UIElement]
     ) -> (elements: [UIElement], axRefs: [Int: AXUIElement]) {
+        let nonInteractiveAXTexts = ax
+            .map(\.element)
+            .filter { !Self.isInteractiveAX($0) && !$0.text.isEmpty }
         var dedupAX = deduplicateAX(ax)
+        let absorbedOCRIndices = aggregateContainerLabels(
+            into: &dedupAX,
+            nonInteractiveAXTexts: nonInteractiveAXTexts,
+            ocr: ocr
+        )
 
         var extraOCR: [(element: UIElement, ref: AXUIElement?)] = []
-        for ocrEl in ocr {
+        for (ocrIdx, ocrEl) in ocr.enumerated() {
+            if absorbedOCRIndices.contains(ocrIdx) {
+                continue
+            }
             if let idx = dedupAX.firstIndex(where: { abs($0.element.x - ocrEl.x) < 30 && abs($0.element.y - ocrEl.y) < 22 }) {
                 if dedupAX[idx].element.text.isEmpty && !ocrEl.text.isEmpty {
                     let old = dedupAX[idx].element
@@ -1282,10 +1385,21 @@ final class ScreenObserver: @unchecked Sendable {
         ax: [(element: UIElement, ref: AXUIElement?)],
         ocr: [UIElement]
     ) -> (interactive: [UIElement], ocrOnly: [UIElement], axRefs: [Int: AXUIElement]) {
+        let nonInteractiveAXTexts = ax
+            .map(\.element)
+            .filter { !Self.isInteractiveAX($0) && !$0.text.isEmpty }
         var dedupAX = deduplicateAX(ax.filter { Self.isInteractiveAX($0.element) })
+        let absorbedOCRIndices = aggregateContainerLabels(
+            into: &dedupAX,
+            nonInteractiveAXTexts: nonInteractiveAXTexts,
+            ocr: ocr
+        )
         var ocrCandidates: [(element: UIElement, ref: AXUIElement?)] = []
 
-        for ocrEl in ocr {
+        for (ocrIdx, ocrEl) in ocr.enumerated() {
+            if absorbedOCRIndices.contains(ocrIdx) {
+                continue
+            }
             if let idx = dedupAX.firstIndex(where: { abs($0.element.x - ocrEl.x) < 30 && abs($0.element.y - ocrEl.y) < 22 }) {
                 if dedupAX[idx].element.text.isEmpty && !ocrEl.text.isEmpty {
                     let old = dedupAX[idx].element

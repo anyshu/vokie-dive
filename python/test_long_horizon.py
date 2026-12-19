@@ -24,6 +24,7 @@ from continuous_stream import extract_closed_executable_prefix  # noqa: E402
 from orchestrator import (  # noqa: E402
     _is_same_ineffective_target,
     _recent_identical_actions,
+    _should_abort_batch_after_click,
     classify_utterance_regime,
     is_actionable_voice_command,
     is_midflight_steering_command,
@@ -40,7 +41,7 @@ from turbo_engine import (  # noqa: E402
     parse_site_search_intent,
     try_zero_observe_preflight,
 )
-from vlm_brain import VLMBrain  # noqa: E402
+from vlm_brain import SYSTEM_PROMPT, VLMBrain  # noqa: E402
 
 
 def test_a_voice_filter() -> None:
@@ -637,6 +638,34 @@ def test_k_freefall_streaming_and_app_promotion() -> None:
     print("PASS: test_k_freefall_streaming_and_app_promotion")
 
 
+def test_l_generic_prompt_and_batch_barrier() -> None:
+    for forbidden in ("$T1", "$T2", "黄诚", "打个大西瓜", "WeChat", "给 XXX 发消息"):
+        assert forbidden not in SYSTEM_PROMPT, f"Found {forbidden!r} in SYSTEM_PROMPT"
+
+    brain = VLMBrain()
+    hint_prompt = brain._build_user_prompt(
+        "打开 Multi",
+        1,
+        [],
+        {
+            "frontmost_app": "Finder",
+            "window_title": "Desktop",
+            "capture_mode": "display",
+            "installed_apps": ["Moti", "Finder"],
+            "ui_elements": [],
+            "ocr_elements": [],
+        },
+    )
+    assert "App Name Hint:" in hint_prompt and "WeChat" not in hint_prompt, hint_prompt
+
+    assert _should_abort_batch_after_click("click_id", 45, "button", {"action": "type_text", "id": 40, "submit": True}) is True
+    assert _should_abort_batch_after_click("click_id", 30, "row", {"action": "type_text", "text": "hi", "submit": True}) is True
+    assert _should_abort_batch_after_click("click_id", 12, "input", {"action": "type_text", "id": 12, "submit": True}) is False
+    assert _should_abort_batch_after_click("click", None, "", {"action": "type_text", "text": "hi", "submit": True}) is False
+    assert _should_abort_batch_after_click("click_id", 5, "button", {"action": "done", "summary": "ok"}) is False
+    print("PASS: test_l_generic_prompt_and_batch_barrier")
+
+
 if __name__ == "__main__":
     test_a_voice_filter()
     test_b_steering()
@@ -649,4 +678,5 @@ if __name__ == "__main__":
     test_i_site_search_and_app_alias()
     test_j_planner_slots_and_verbatim_guard()
     test_k_freefall_streaming_and_app_promotion()
+    test_l_generic_prompt_and_batch_barrier()
     print("ALL LONG HORIZON TESTS PASSED")

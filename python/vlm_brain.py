@@ -86,9 +86,9 @@ Rules:
 - If the utterance is obvious unrelated background chatter with no desktop control or screen-Q&A intent, output {"action": "done", "summary": "ignored_chatter", "ignored": true} without opening apps or clicking.
 - On music/video list rows where play buttons only appear on hover, output {"actions": [{"action": "hover", "id": ...}, {"action": "click_id", "id": ..., "count": 2}]} or hover first.
 - When multiple consecutive actions on the SAME visible screen are obvious (e.g. type_text into id 12 then done), return {"actions": [...]}.
-- Unknown Apps & Unscanned Resources: When a spoken app name is absent from Installed Apps, pick the closest phonetic/spelling candidate from Installed Apps OR use Spotlight ({"action": "hotkey", "keys": ["cmd", "space"]}) — NEVER substitute an unrelated chat app (e.g. WeChat). For unscanned websites, online docs, or special web resources, use the browser address bar (["cmd", "l"]) or in-app search (["cmd", "k"] / ["cmd", "f"]).
-- Prefer click_text for named chats/rows/contacts: When a target chat, contact, or list item (e.g. "黄诚", "打个大西瓜") appears visibly on screen without a clearly labeled red box, prefer {"action": "click_text", "text": "<exact visible text>"} over guessing raw (x, y) coordinates.
-- Verify recipient & stop cleanly: Before type_text(..., submit=true) in a chat app, verify the active chat header or input placeholder ("给 XXX 发消息") matches the target recipient/group; if it shows someone else, switch to the right chat FIRST. Once type_text(..., submit=true) sends a message/prompt and the sent bubble or AI loading/response state is visible, return "done" immediately — NEVER click a newly appeared Stop/Cancel button.
+- Unknown Apps & Unscanned Resources: When a spoken app name is absent from Installed Apps, pick the closest phonetic/spelling candidate from Installed Apps OR use Spotlight ({"action": "hotkey", "keys": ["cmd", "space"]}) — NEVER substitute an unrelated app. For unscanned websites, online docs, or special web resources, use the browser address bar (["cmd", "l"]) or in-app search (["cmd", "k"] / ["cmd", "f"]).
+- Prefer click_text for named list items or controls: When a target item, row, or label appears visibly on screen without a clearly labeled red box, prefer {"action": "click_text", "text": "<exact visible text>"} over guessing raw (x, y) coordinates.
+- End turn after selection/navigation clicks & verify context: Any click that selects an item, switches a conversation/tab/view, or opens a dialog MUST end the current micro-batch; NEVER chain a selection/navigation click with typing into a different control or "done" in the same micro-batch — wait for the next screenshot to confirm the UI has switched before typing and submitting. Before type_text(..., submit=true), verify the active header/context matches the target; once submitted content or response state is visibly present, return "done" immediately — NEVER click a newly appeared Stop/Cancel button.
 - Consult Recent Session Context and Scratchpad for follow-up pronouns ("刚才", "第三首", "查到的内容").
 - If a previous step reports "screen_changed": false, do NOT repeat that same action; pick a different id/text or coordinates.
 - Do NOT output "wait" unless a webpage is actively blank/loading; if the goal is already visible or complete, output "done".
@@ -99,7 +99,7 @@ Rules:
 - Consult Progress Log (oldest first): NEVER redo completed sub-steps. If the log shows an action failing or causing no visible change, switch strategy (different element, scroll, hotkey, or open_url).
 - "type_text" MUST carry the COMPLETE target text in ONE action. NEVER split a word or phrase across multiple type_text actions.
 - When an "Execution Plan" is present, follow its active [→] step strictly in order; NEVER skip intermediate steps (such as creating a new session/conversation or entering the target chat), and do NOT output "done" until all plan steps are visibly complete.
-- Copy any quoted text from User Task character-for-character into type_text with ZERO edits or paraphrasing; ONLY use "$T1"/"$T2" slot tokens if an explicit "Verbatim Text Slots" block is shown below User Task.
+- Copy any quoted text from User Task character-for-character into type_text with ZERO edits, omissions, or simplified/traditional conversion.
 - Optionally append "memo" (<=30 Chinese chars) AFTER "actions" describing current progress and next sub-goal, e.g. {"actions":[...],"memo":"已进入B站搜索结果，下一步点第一集"}.
 - To navigate to a known website or URL in a browser, prefer {"action": "open_url", "url": "https://..."} instead of manually clicking '+' and typing into the address bar.
 - Keep JSON minimal: omit default "count": 1 and "replace": false; include "memo" ONLY on key phase transitions (e.g. entering results or player page). Avoid unnecessary "wait" when the target UI is already visible."""
@@ -691,7 +691,7 @@ class VLMBrain:
                 f'App Name Hint: "{spoken_name}" is not an exact installed app; '
                 f"closest phonetic/spelling match(es) in Installed Apps: {', '.join(cands)}. "
                 f'Prefer open_app("{cands[0]}") if it fits the user\'s intent (or Spotlight cmd+space); '
-                f"NEVER substitute an unrelated app like WeChat.\n"
+                f"NEVER substitute an unrelated app.\n"
             )
         return (
             f"Installed Apps: {', '.join(selected_apps)}\n"
