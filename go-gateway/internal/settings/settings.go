@@ -206,9 +206,10 @@ const spaHTML = `<!doctype html>
             <div class="meta">Rewrite Selection · Long-Form Compose · Auto Backup</div>
           </div>
           <div class="brain">
-            <div class="role">Visual Actor · Grounding</div>
-            <div class="model" id="bVisual">holo4-27b-nvfp4</div>
-            <div class="meta">Clean Screen + AX Table · 2× Retina ROI Crop</div>
+            <div class="role">Visual Actor · Plug-in Slot</div>
+            <div class="model" id="bVisual">AX+OCR Semantic</div>
+            <div class="meta" id="bVisualStatus">AX+OCR Semantic Engine Active · Plug-in Slot Ready for 5090 Visual Module</div>
+            <div class="meta" style="color:var(--rose);margin-top:4px;" id="bVisualBlocked">Quarantined: qwen3-vl 已隔离禁用</div>
           </div>
         </div>
       </div>
@@ -230,7 +231,21 @@ const spaHTML = `<!doctype html>
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
           <div><label>Director Model</label><input id="cfgDirector" placeholder="qwen4-35b-a3b" /></div>
           <div><label>Composer Model</label><input id="cfgComposer" placeholder="Qwen3.8-27B" /></div>
-          <div><label>Visual Model</label><input id="cfgVisual" placeholder="holo4-27b-nvfp4" /></div>
+          <div><label>Visual Model (qwen3-vl blocked)</label><input id="cfgVisual" placeholder="holo4-27b-nvfp4" /></div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1.6fr;gap:8px;">
+          <div>
+            <label>Visual Module Mode</label>
+            <select id="cfgVisualEnabled">
+              <option value="auto">Standby (AX+OCR) / Auto</option>
+              <option value="enabled">External VLM Enabled</option>
+              <option value="disabled">Standby (AX+OCR) Forced</option>
+            </select>
+          </div>
+          <div>
+            <label>Visual Module URL (Plug-in Slot, optional)</label>
+            <input id="cfgVisualUrl" placeholder="Blank = AX+OCR Standby · or http://5090-host:8000/v1" />
+          </div>
         </div>
         <label>API Key (leave blank to keep existing; never displayed in plain text)</label>
         <input id="cfgKey" type="password" placeholder="••••••••" />
@@ -301,9 +316,18 @@ async function refresh(){
     document.getElementById('cfgDirector').value = cfg.director_model || 'qwen4-35b-a3b';
     document.getElementById('cfgComposer').value = cfg.composer_model || 'Qwen3.8-27B';
     document.getElementById('cfgVisual').value = cfg.visual_model || 'holo4-27b-nvfp4';
+    document.getElementById('cfgVisualEnabled').value = cfg.visual_enabled || 'auto';
+    document.getElementById('cfgVisualUrl').value = cfg.visual_explicit_url ? (cfg.visual_url || '') : '';
     document.getElementById('bDirector').textContent = cfg.director_model || 'qwen4-35b-a3b';
     document.getElementById('bComposer').textContent = cfg.composer_model || 'Qwen3.8-27B';
-    document.getElementById('bVisual').textContent = cfg.visual_model || 'holo4-27b-nvfp4';
+    const vReady = (cfg.visual_module_status === 'external_pixel_vlm_ready');
+    document.getElementById('bVisual').textContent = vReady ? (cfg.visual_model || 'holo4-27b-nvfp4') : 'AX+OCR Semantic (' + (cfg.director_model || 'qwen4-35b-a3b') + ')';
+    document.getElementById('bVisualStatus').textContent = vReady
+      ? 'External Pixel VLM Ready · Clean Screen + 2× Retina ROI Crop'
+      : 'AX+OCR Semantic Engine Active · Plug-in Slot Ready for 5090 Visual Module';
+    document.getElementById('bVisualStatus').style.color = vReady ? 'var(--mint)' : 'var(--cyan)';
+    const blocked = (cfg.blocked_models || ['qwen3-vl']).join(', ');
+    document.getElementById('bVisualBlocked').textContent = 'Isolated / Blocked: ' + blocked + ' 已隔离禁用';
     document.getElementById('modeBadge').textContent = 'Mode: ' + (st.session_mode || 'command');
     document.getElementById('mP50').textContent = (met.director_p50_ms || 0) + ' ms';
     document.getElementById('mP95').textContent = (met.director_p95_ms || 0) + ' ms';
@@ -361,6 +385,8 @@ async function saveConfig(){
     director_model: document.getElementById('cfgDirector').value.trim(),
     composer_model: document.getElementById('cfgComposer').value.trim(),
     visual_model: document.getElementById('cfgVisual').value.trim(),
+    visual_enabled: document.getElementById('cfgVisualEnabled').value,
+    visual_url: document.getElementById('cfgVisualUrl').value.trim(),
     api_key: document.getElementById('cfgKey').value.trim(),
   };
   const r = await fetch('/vlm-config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});

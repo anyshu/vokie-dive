@@ -1,12 +1,23 @@
 package duplex
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"vokie-dive/go-gateway/internal/fastpath"
 	"vokie-dive/go-gateway/internal/protocol"
+)
+
+const PartialS1TTLSeconds int64 = 12
+
+var (
+	reS0Hover          = regexp.MustCompile(`(?:点击|点一下|点开|移到)\s*(.{2,20})$`)
+	reS1PartialOpenApp = regexp.MustCompile(`^(?:请|帮我|麻烦)?(?:打开|启动)\s*([A-Za-z0-9\p{Han}]{2,20})$`)
+	partialHesitations = []string{"算了", "别开", "别点", "不要", "换成", "不对", "嗯", "呃", "还是", "等一下", "...", "…"}
 )
 
 // Speculative tiers matching 03-v3-architecture-and-protocol-spec.md
@@ -52,12 +63,25 @@ type Scheduler struct {
 	ttsText          string
 	ttsEndedAt       time.Time
 	nowFunc          func() time.Time
+	lastS0TargetKey  string
+	lastS0At         time.Time
+	activePartialS1  *SpeculativeJournalEntry
+	activePartialApp string
 }
 
 func NewScheduler() *Scheduler {
 	return &Scheduler{
 		nowFunc: time.Now,
 	}
+}
+
+func (s *Scheduler) SetNowFunc(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nowFunc = fn
 }
 
 // SoftHoldStage1 engages a non-destructive pause (does NOT bump epoch or cancel in-flight SSE).
@@ -196,7 +220,203 @@ func (s *Scheduler) PopLatestRollbackable() (SpeculativeJournalEntry, bool) {
 		return SpeculativeJournalEntry{}, false
 	}
 	s.journal = s.journal[:len(s.journal)-1]
+	if s.activePartialS1 != nil && s.activePartialS1.TxID == last.TxID {
+		s.activePartialS1 = nil
+		s.activePartialApp = ""
+	}
 	return last, true
+}
+
+// MatchS0HoverTarget detects a unique interactive UIElement for zero-side-effect S0 ghost hover during partial ASR.
+// Debounces identical element IDs within 400ms.
+func (s *Scheduler) MatchS0HoverTarget(partial, mode string, elements []protocol.UIElement) (protocol.UIElement, bool) {
+	if mode != protocol.ModeCommand || len(elements) == 0 {
+		return protocol.UIElement{}, false
+	}
+	t := strings.TrimSpace(strings.TrimRight(partial, "。！？，,.!? "))
+	if t == "" || containsAny(t, partialHesitations) {
+		return protocol.UIElement{}, false
+	}
+	m := reS0Hover.FindStringSubmatch(t)
+	if len(m) != 2 {
+		return protocol.UIElement{}, false
+	}
+	query := strings.TrimSpace(m[1])
+	if utf8.RuneCountInString(query) < 2 {
+		return protocol.UIElement{}, false
+	}
+	qLower := strings.ToLower(query)
+
+	var exactHits []protocol.UIElement
+	var subHits []protocol.UIElement
+	for _, el := range elements {
+		elText := strings.TrimSpace(el.Text)
+		if utf8.RuneCountInString(elText) < 2 || !isInteractiveElementRole(el.Role) {
+			continue
+		}
+		lowerText := strings.ToLower(elText)
+		if lowerText == qLower {
+			exactHits = append(exactHits, el)
+		} else if strings.Contains(lowerText, qLower) {
+			subHits = append(subHits, el)
+		}
+	}
+
+	var hit protocol.UIElement
+	switch {
+	case len(exactHits) == 1:
+		hit = exactHits[0]
+	case len(exactHits) == 0 && len(subHits) == 1:
+		hit = subHits[0]
+	default:
+		return protocol.UIElement{}, false
+	}
+
+	targetKey := fmt.Sprintf("id:%d", hit.ID)
+	if hit.ID <= 0 {
+		targetKey = fmt.Sprintf("ocr:%s@%d,%d", strings.ToLower(strings.TrimSpace(hit.Text)), hit.X, hit.Y)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowFunc()
+	if s.lastS0TargetKey == targetKey && !s.lastS0At.IsZero() && now.Sub(s.lastS0At) < 400*time.Millisecond {
+		return protocol.UIElement{}, false
+	}
+	s.lastS0TargetKey = targetKey
+	s.lastS0At = now
+	return hit, true
+}
+
+func isInteractiveElementRole(role string) bool {
+	r := strings.ToLower(strings.TrimSpace(role))
+	switch r {
+	case "axwindow", "axapplication", "axscrollarea", "axsplitter", "axtoolbar":
+		return false
+	default:
+		return true
+	}
+}
+
+// MatchS1PartialOpenApp resolves an unambiguous partial open-app utterance against known aliases or installed apps.
+func (s *Scheduler) MatchS1PartialOpenApp(partial, mode string, installedApps []string) (string, bool) {
+	if mode != protocol.ModeCommand {
+		return "", false
+	}
+	t := strings.TrimSpace(strings.TrimRight(partial, "。！？，,.!? "))
+	if t == "" || containsAny(t, partialHesitations) {
+		return "", false
+	}
+	m := reS1PartialOpenApp.FindStringSubmatch(t)
+	if len(m) != 2 {
+		return "", false
+	}
+	raw := strings.TrimSpace(m[1])
+	if utf8.RuneCountInString(raw) < 2 {
+		return "", false
+	}
+
+	candidate := ""
+	if alias, ok := fastpath.AppAliases[strings.ToLower(raw)]; ok {
+		candidate = alias
+	} else {
+		for _, app := range installedApps {
+			trimmed := strings.TrimSpace(strings.TrimSuffix(app, ".app"))
+			if trimmed != "" && strings.EqualFold(trimmed, raw) {
+				candidate = trimmed
+				break
+			}
+		}
+	}
+	if candidate == "" {
+		return "", false
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nowUnix := s.nowFunc().Unix()
+	if s.activePartialS1 != nil {
+		if nowUnix-s.activePartialS1.CreatedAt <= PartialS1TTLSeconds {
+			return "", false
+		}
+		s.activePartialS1 = nil
+		s.activePartialApp = ""
+	}
+	return candidate, true
+}
+
+func (s *Scheduler) SetActivePartialS1(entry SpeculativeJournalEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := entry
+	if cp.CreatedAt == 0 {
+		cp.CreatedAt = s.nowFunc().Unix()
+	}
+	s.activePartialS1 = &cp
+	s.activePartialApp = cp.TargetApp
+}
+
+func (s *Scheduler) ConsumeMatchingPartialS1(targetApp string) (SpeculativeJournalEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activePartialS1 == nil {
+		return SpeculativeJournalEntry{}, false
+	}
+	if s.nowFunc().Unix()-s.activePartialS1.CreatedAt > PartialS1TTLSeconds {
+		s.activePartialS1 = nil
+		s.activePartialApp = ""
+		return SpeculativeJournalEntry{}, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(s.activePartialApp), strings.TrimSpace(targetApp)) {
+		return SpeculativeJournalEntry{}, false
+	}
+	entry := *s.activePartialS1
+	s.activePartialS1 = nil
+	s.activePartialApp = ""
+	return entry, true
+}
+
+func (s *Scheduler) ClearActivePartialS1() (SpeculativeJournalEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activePartialS1 == nil {
+		return SpeculativeJournalEntry{}, false
+	}
+	entry := *s.activePartialS1
+	s.activePartialS1 = nil
+	s.activePartialApp = ""
+	// Remove from journal so triggerS1Rollback won't emit a duplicate rollback_speculative for this TxID
+	filtered := s.journal[:0]
+	for _, j := range s.journal {
+		if j.TxID != entry.TxID {
+			filtered = append(filtered, j)
+		}
+	}
+	s.journal = filtered
+	return entry, true
+}
+
+func (s *Scheduler) ActivePartialApp() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activePartialS1 == nil {
+		return "", false
+	}
+	if s.nowFunc().Unix()-s.activePartialS1.CreatedAt > PartialS1TTLSeconds {
+		s.activePartialS1 = nil
+		s.activePartialApp = ""
+		return "", false
+	}
+	return s.activePartialApp, true
+}
+
+func containsAny(s string, kws []string) bool {
+	for _, kw := range kws {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // ShouldProcessUtterance implements mode-aware endpointing:
