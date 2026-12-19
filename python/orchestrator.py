@@ -19,7 +19,8 @@ from pydantic import BaseModel
 from browser_bridge import (
     canonical_browser_app,
     detect_site_from_url,
-    execute_browser_media_action,
+    execute_browser_js,
+    execute_browser_media_action_async,
     get_active_browser_url,
     get_browser_dom_snapshot,
     is_supported_browser,
@@ -125,6 +126,7 @@ class OrchestratorState:
         self.jev_ws: Any = None
         self.host_ws: WebSocket | None = None
         self.installed_apps: list[str] = []
+        self.host_capabilities: set[str] = set()
 
         self.speech_prob: float = 0.0
         self.in_speech: bool = False
@@ -1781,6 +1783,7 @@ async def task_runner_loop() -> None:
             total_wait_sec = 0.0
             prev_raw_frame: np.ndarray | None = None
             last_frontmost_app = ""
+            last_frontmost_pid: int = 0
             last_ui_elements: list[dict[str, Any]] = []
             finished = False
             ttfa_recorded = False
@@ -1857,21 +1860,87 @@ async def task_runner_loop() -> None:
                 if len(state.session_memory) > 5:
                     del state.session_memory[:-5]
 
+            async def _bridge_get_url(browser_app: str, preferred_pid: int = 0) -> str:
+                if "browser_control" in state.host_capabilities:
+                    try:
+                        resp = await host_rpc(
+                            "browser_control",
+                            {"op": "get_url", "app": browser_app, "pid": preferred_pid},
+                            timeout=2.0,
+                        )
+                        return str((resp.get("result") or {}).get("url") or "")
+                    except Exception:
+                        return ""
+                return await asyncio.to_thread(get_active_browser_url, browser_app)
+
+            async def _bridge_set_url(browser_app: str, url: str, preferred_pid: int = 0) -> dict[str, Any]:
+                if "browser_control" in state.host_capabilities:
+                    try:
+                        resp = await host_rpc(
+                            "browser_control",
+                            {"op": "set_url", "app": browser_app, "pid": preferred_pid, "url": url},
+                            timeout=2.5,
+                        )
+                        res = resp.get("result", resp) if isinstance(resp, dict) else None
+                        return res if isinstance(res, dict) else {"ok": False, "error": "invalid_response"}
+                    except Exception as exc:
+                        return {"ok": False, "error": str(exc)}
+                return await asyncio.to_thread(set_active_browser_url, browser_app, url)
+
+            async def _bridge_exec_js(browser_app: str, js: str, preferred_pid: int = 0) -> dict[str, Any]:
+                if "browser_control" in state.host_capabilities:
+                    try:
+                        resp = await host_rpc(
+                            "browser_control",
+                            {"op": "exec_js", "app": browser_app, "pid": preferred_pid, "js": js},
+                            timeout=2.5,
+                        )
+                        res = resp.get("result", resp) if isinstance(resp, dict) else None
+                        return res if isinstance(res, dict) else {"ok": False, "error": "invalid_response"}
+                    except Exception as exc:
+                        return {"ok": False, "error": str(exc)}
+                return await asyncio.to_thread(execute_browser_js, browser_app, js)
+
+            async def _bridge_get_dom(browser_app: str, preferred_pid: int = 0) -> dict[str, Any] | None:
+                if "browser_control" in state.host_capabilities:
+                    try:
+                        resp = await host_rpc(
+                            "browser_control",
+                            {"op": "get_dom", "app": browser_app, "pid": preferred_pid},
+                            timeout=1.5,
+                        )
+                        res = (resp.get("result") or {}) if isinstance(resp, dict) else {}
+                        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("dom"), dict):
+                            return res.get("dom")
+                        return None
+                    except Exception:
+                        return None
+                return await asyncio.to_thread(get_browser_dom_snapshot, browser_app)
+
             async def _run_browser_media_action(
                 action_obj: dict[str, Any],
                 browser_app: str,
                 active_url: str,
+                preferred_pid: int = 0,
             ) -> dict[str, Any]:
                 op = str(action_obj.get("op", ""))
                 seconds = action_obj.get("seconds")
                 delta = action_obj.get("delta")
-                res = await asyncio.to_thread(
-                    execute_browser_media_action,
+
+                async def _js_exec(app: str, script: str) -> dict[str, Any]:
+                    return await _bridge_exec_js(app, script, preferred_pid=preferred_pid)
+
+                async def _url_set(app: str, target_url: str) -> dict[str, Any]:
+                    return await _bridge_set_url(app, target_url, preferred_pid=preferred_pid)
+
+                res = await execute_browser_media_action_async(
                     browser_app,
                     active_url,
                     op,
                     seconds=seconds,
                     delta=delta,
+                    js_executor_async=_js_exec,
+                    url_setter_async=_url_set,
                 )
                 if res.get("method") == "browser_url_seek" and res.get("needs_reload_settle"):
                     await asyncio.sleep(2.2)
@@ -1954,8 +2023,9 @@ async def task_runner_loop() -> None:
 
                 effective_recent = (state.session_memory + session_subgoals)[-5:]
                 hint_browser = _infer_recent_browser_app(last_frontmost_app, effective_recent, state.installed_apps)
+                preflight_pid = last_frontmost_pid if (hint_browser and canonical_browser_app(last_frontmost_app) == hint_browser) else 0
                 active_url = (
-                    await asyncio.to_thread(get_active_browser_url, hint_browser)
+                    await _bridge_get_url(hint_browser, preflight_pid)
                     if (hint_browser and not state.dry_run)
                     else ""
                 )
@@ -1972,7 +2042,7 @@ async def task_runner_loop() -> None:
                         task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
                         ttfa_recorded = True
                     t_exec0 = time.monotonic()
-                    seek_res = await _run_browser_media_action(seek_action, hint_browser, active_url)
+                    seek_res = await _run_browser_media_action(seek_action, hint_browser, active_url, preferred_pid=preflight_pid)
                     task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
                     if seek_res.get("ok"):
                         state.prefetched_obs = None
@@ -1997,7 +2067,7 @@ async def task_runner_loop() -> None:
                 if pb_op is not None and hint_browser and active_url:
                     pb_action = {"action": "browser_media", "op": pb_op}
                     t_exec0 = time.monotonic()
-                    pb_res = await _run_browser_media_action(pb_action, hint_browser, active_url)
+                    pb_res = await _run_browser_media_action(pb_action, hint_browser, active_url, preferred_pid=preflight_pid)
                     task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
                     if pb_res.get("ok"):
                         state.prefetched_obs = None
@@ -2116,10 +2186,10 @@ async def task_runner_loop() -> None:
                             )
                         )
                         if can_reuse_tab:
-                            nav_res = await asyncio.to_thread(
-                                set_active_browser_url,
+                            nav_res = await _bridge_set_url(
                                 hint_browser,
                                 target_url,
+                                preferred_pid=preflight_pid,
                             )
                             if nav_res.get("ok"):
                                 last_frontmost_app = hint_browser
@@ -2311,6 +2381,7 @@ async def task_runner_loop() -> None:
                     state.installed_apps = [str(a) for a in obs["installed_apps"]]
 
                 last_frontmost_app = str(obs.get("frontmost_app", "Unknown"))
+                last_frontmost_pid = int(obs.get("frontmost_pid", 0) or 0)
                 if (
                     step_idx == 1
                     and not planner_attempted
@@ -2410,11 +2481,12 @@ async def task_runner_loop() -> None:
                 ui_elements = obs.get("ui_elements") or []
                 ocr_elements = obs.get("ocr_elements") or []
                 last_ui_elements = ui_elements
-                current_active_url = ""
+                current_active_url = str(obs.get("active_url") or "").strip()
                 browser_dom: dict[str, Any] | None = None
                 if is_supported_browser(last_frontmost_app) and not state.dry_run:
-                    current_active_url = await asyncio.to_thread(get_active_browser_url, last_frontmost_app)
-                    browser_dom = await asyncio.to_thread(get_browser_dom_snapshot, last_frontmost_app)
+                    if not current_active_url:
+                        current_active_url = await _bridge_get_url(last_frontmost_app, last_frontmost_pid)
+                    browser_dom = await _bridge_get_dom(last_frontmost_app, last_frontmost_pid)
                 screen_info = {
                     "frontmost_app": last_frontmost_app,
                     "window_title": obs.get("window_title", ""),
@@ -2920,6 +2992,7 @@ async def task_runner_loop() -> None:
                                                 action_obj,
                                                 last_frontmost_app,
                                                 current_active_url,
+                                                preferred_pid=last_frontmost_pid,
                                             )
                                         finally:
                                             task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
@@ -3508,6 +3581,7 @@ async def host_ws(ws: WebSocket) -> None:
                     apps = data.get("installed_apps")
                     if isinstance(apps, list):
                         state.installed_apps = [str(a) for a in apps]
+                    state.host_capabilities = {str(c) for c in (data.get("capabilities") or [])}
                     await broadcast_hud_state(force=True)
                 elif mtype == "asr":
                     if state.listening_paused:
@@ -3617,7 +3691,7 @@ async def host_ws(ws: WebSocket) -> None:
                     if data.get("continuous_execution") is not None:
                         state.continuous_execution = bool(data["continuous_execution"])
                     await broadcast_hud_state(force=True)
-                elif mtype in ("observe_response", "execute_result"):
+                elif mtype in ("observe_response", "execute_result", "browser_control_result"):
                     req_id = str(data.get("request_id", ""))
                     fut = state.pending_requests.get(req_id)
                     if fut is not None and not fut.done():
@@ -3627,6 +3701,7 @@ async def host_ws(ws: WebSocket) -> None:
     finally:
         if state.host_ws is ws:
             state.host_ws = None
+            state.host_capabilities.clear()
         for fut in list(state.pending_requests.values()):
             if not fut.done():
                 fut.set_exception(RuntimeError("Host disconnected"))

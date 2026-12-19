@@ -1,9 +1,10 @@
+import asyncio
 import json
 import os
 import re
 import subprocess
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 SUPPORTED_CHROMIUM_BROWSERS: dict[str, str] = {
@@ -540,147 +541,224 @@ def _select_video_js_prefix() -> str:
     )
 
 
+def _build_seek_js(seconds: int | None, delta: int | None) -> tuple[str, int | None]:
+    if delta is not None:
+        d_val = int(delta)
+        js = (
+            "(() => {"
+            + _select_video_js_prefix()
+            + "const dur = (Number.isFinite(v.duration) && v.duration > 0) ? v.duration : 1e9;"
+            + f"const tgt = Math.max(0, Math.min(dur, (v.currentTime || 0) + ({d_val})));"
+            + "v.currentTime = tgt;"
+            + "return 'OK:' + Math.round(tgt);"
+            + "})()"
+        )
+        return js, None
+    sec = max(0, int(seconds or 0))
+    js = (
+        "(() => {"
+        + _select_video_js_prefix()
+        + "const dur = (Number.isFinite(v.duration) && v.duration > 0) ? v.duration : 1e9;"
+        + f"const tgt = Math.max(0, Math.min(dur, {sec}));"
+        + "v.currentTime = tgt;"
+        + "return 'OK:' + Math.round(tgt);"
+        + "})()"
+    )
+    return js, sec
+
+
+def _map_seek_js_result(js_res: dict[str, Any], fallback_sec: int | None) -> dict[str, Any] | None:
+    raw_res = str(js_res.get("result") or "").strip()
+    if js_res.get("ok") and raw_res.startswith("OK:"):
+        try:
+            target_s = int(float(raw_res[3:].strip()))
+        except ValueError:
+            target_s = fallback_sec if fallback_sec is not None else 0
+        return {
+            "ok": True,
+            "method": "browser_dom_js",
+            "summary": f"已跳转至 {format_seconds_label(target_s)}",
+        }
+    return None
+
+
+def _map_seek_url_result(seek_url: str, nav_res: dict[str, Any], seconds: int) -> dict[str, Any] | None:
+    if nav_res.get("ok"):
+        return {
+            "ok": True,
+            "method": "browser_url_seek",
+            "url": seek_url,
+            "needs_reload_settle": True,
+            "summary": f"已跳转至 {format_seconds_label(seconds)}",
+        }
+    return None
+
+
+def _seek_vlm_fallback() -> dict[str, Any]:
+    return {
+        "ok": False,
+        "fallback_vlm": True,
+        "note": "Browser DOM/URL seek unavailable on current page; use visual progress bar or keyboard seek instead.",
+    }
+
+
+def _build_playback_js(op: str) -> str:
+    if op == "pause":
+        body = "v.pause(); return v.paused ? 'PAUSED' : 'PLAYING';"
+    elif op == "play":
+        body = "try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {} return 'PLAYING';"
+    else:
+        body = (
+            "if (v.paused) {"
+            " try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}"
+            " return 'PLAYING';"
+            "} else { v.pause(); return 'PAUSED'; }"
+        )
+    return "(() => {" + _select_video_js_prefix() + body + "})()"
+
+
+def _map_playback_result(op: str, active_url: str, js_res: dict[str, Any]) -> dict[str, Any]:
+    raw_res = str(js_res.get("result") or "").strip()
+    if js_res.get("ok") and raw_res in ("PAUSED", "PLAYING"):
+        return {
+            "ok": True,
+            "method": "browser_dom_js",
+            "state": raw_res.lower(),
+            "summary": ("已暂停播放" if raw_res == "PAUSED" else "已继续播放"),
+        }
+    if is_youtube_watch_url(active_url):
+        return {
+            "ok": True,
+            "method": "browser_hotkey_fallback",
+            "hotkey": ["k"],
+            "summary": (
+                "已暂停播放"
+                if op == "pause"
+                else ("已继续播放" if op == "play" else "已切换播放状态")
+            ),
+        }
+    return {
+        "ok": False,
+        "fallback_vlm": True,
+        "hotkey": ["space"],
+        "note": "DOM playback control unavailable; use hotkey space or visual player controls.",
+    }
+
+
+def _build_play_first_video_js() -> str:
+    return (
+        "(() => {"
+        " const host = (location.hostname || '').toLowerCase();"
+        " let el = null;"
+        " if (host.includes('youtube.com')) {"
+        "  const cand = Array.from(document.querySelectorAll('ytd-video-renderer a#video-title, ytd-rich-item-renderer a#video-title-link'));"
+        "  el = cand.find(a => a && a.href && a.href.includes('/watch') && !a.closest('ytd-ad-slot-renderer, ytd-promoted-sparkles-web-renderer'));"
+        " } else if (host.includes('bilibili.com')) {"
+        "  const cand = Array.from(document.querySelectorAll(\".bili-video-card a[href*='/video/']\"));"
+        "  el = cand.find(a => a && a.href && !a.closest('.bili-video-card__is-ad'));"
+        " }"
+        " if (!el) return 'NO_ITEM';"
+        " el.click();"
+        " return 'CLICKED:' + (el.href || '');"
+        "})()"
+    )
+
+
+def _map_play_first_video_result(js_res: dict[str, Any]) -> dict[str, Any]:
+    raw_res = str(js_res.get("result") or "").strip()
+    if js_res.get("ok") and raw_res.startswith("CLICKED:"):
+        return {
+            "ok": True,
+            "method": "browser_dom_js",
+            "summary": "已通过浏览器 DOM 打开第一条视频",
+        }
+    return {
+        "ok": False,
+        "fallback_vlm": True,
+        "note": "Browser DOM unavailable or no video item found; visually click the first actual video thumbnail/title (not a channel card).",
+    }
+
+
+def _unsupported_media_op_result(op: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "fallback_vlm": True,
+        "note": f"Unsupported browser_media op: {op}",
+    }
+
+
 def execute_browser_media_action(
     app_name: str,
     active_url: str,
     op: str,
     seconds: int | None = None,
     delta: int | None = None,
+    js_executor: Callable[[str, str], dict[str, Any]] | None = None,
+    url_setter: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute browser-native media control via DOM JS -> URL/hotkey fallback -> VLM fallback."""
+    js_fn = js_executor or execute_browser_js
+    url_fn = url_setter or set_active_browser_url
+
     if op == "seek":
-        if delta is not None:
-            d_val = int(delta)
-            js = (
-                "(() => {"
-                + _select_video_js_prefix()
-                + f"const dur = (Number.isFinite(v.duration) && v.duration > 0) ? v.duration : 1e9;"
-                + f"const tgt = Math.max(0, Math.min(dur, (v.currentTime || 0) + ({d_val})));"
-                + "v.currentTime = tgt;"
-                + "return 'OK:' + Math.round(tgt);"
-                + "})()"
-            )
-            fallback_sec: int | None = None
-        else:
-            sec = max(0, int(seconds or 0))
-            js = (
-                "(() => {"
-                + _select_video_js_prefix()
-                + f"const dur = (Number.isFinite(v.duration) && v.duration > 0) ? v.duration : 1e9;"
-                + f"const tgt = Math.max(0, Math.min(dur, {sec}));"
-                + "v.currentTime = tgt;"
-                + "return 'OK:' + Math.round(tgt);"
-                + "})()"
-            )
-            fallback_sec = sec
-
-        js_res = execute_browser_js(app_name, js)
-        raw_res = str(js_res.get("result") or "").strip()
-        if js_res.get("ok") and raw_res.startswith("OK:"):
-            try:
-                target_s = int(float(raw_res[3:].strip()))
-            except ValueError:
-                target_s = fallback_sec if fallback_sec is not None else 0
-            return {
-                "ok": True,
-                "method": "browser_dom_js",
-                "summary": f"已跳转至 {format_seconds_label(target_s)}",
-            }
-
+        js, fallback_sec = _build_seek_js(seconds, delta)
+        mapped = _map_seek_js_result(js_fn(app_name, js), fallback_sec)
+        if mapped is not None:
+            return mapped
         if seconds is not None:
             seek_url = build_seek_url(active_url, seconds)
             if seek_url:
-                nav_res = set_active_browser_url(app_name, seek_url)
-                if nav_res.get("ok"):
-                    return {
-                        "ok": True,
-                        "method": "browser_url_seek",
-                        "url": seek_url,
-                        "needs_reload_settle": True,
-                        "summary": f"已跳转至 {format_seconds_label(seconds)}",
-                    }
-
-        return {
-            "ok": False,
-            "fallback_vlm": True,
-            "note": "Browser DOM/URL seek unavailable on current page; use visual progress bar or keyboard seek instead.",
-        }
+                nav_mapped = _map_seek_url_result(seek_url, url_fn(app_name, seek_url), seconds)
+                if nav_mapped is not None:
+                    return nav_mapped
+        return _seek_vlm_fallback()
 
     if op in ("pause", "play", "toggle"):
-        if op == "pause":
-            body = "v.pause(); return v.paused ? 'PAUSED' : 'PLAYING';"
-        elif op == "play":
-            body = "try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {} return 'PLAYING';"
-        else:
-            body = (
-                "if (v.paused) {"
-                " try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}"
-                " return 'PLAYING';"
-                "} else { v.pause(); return 'PAUSED'; }"
-            )
-        js = "(() => {" + _select_video_js_prefix() + body + "})()"
-        js_res = execute_browser_js(app_name, js)
-        raw_res = str(js_res.get("result") or "").strip()
-        if js_res.get("ok") and raw_res in ("PAUSED", "PLAYING"):
-            return {
-                "ok": True,
-                "method": "browser_dom_js",
-                "state": raw_res.lower(),
-                "summary": ("已暂停播放" if raw_res == "PAUSED" else "已继续播放"),
-            }
-
-        if is_youtube_watch_url(active_url):
-            return {
-                "ok": True,
-                "method": "browser_hotkey_fallback",
-                "hotkey": ["k"],
-                "summary": (
-                    "已暂停播放"
-                    if op == "pause"
-                    else ("已继续播放" if op == "play" else "已切换播放状态")
-                ),
-            }
-
-        return {
-            "ok": False,
-            "fallback_vlm": True,
-            "hotkey": ["space"],
-            "note": "DOM playback control unavailable; use hotkey space or visual player controls.",
-        }
+        return _map_playback_result(op, active_url, js_fn(app_name, _build_playback_js(op)))
 
     if op == "play_first_video":
-        js = (
-            "(() => {"
-            " const host = (location.hostname || '').toLowerCase();"
-            " let el = null;"
-            " if (host.includes('youtube.com')) {"
-            "  const cand = Array.from(document.querySelectorAll('ytd-video-renderer a#video-title, ytd-rich-item-renderer a#video-title-link'));"
-            "  el = cand.find(a => a && a.href && a.href.includes('/watch') && !a.closest('ytd-ad-slot-renderer, ytd-promoted-sparkles-web-renderer'));"
-            " } else if (host.includes('bilibili.com')) {"
-            "  const cand = Array.from(document.querySelectorAll(\".bili-video-card a[href*='/video/']\"));"
-            "  el = cand.find(a => a && a.href && !a.closest('.bili-video-card__is-ad'));"
-            " }"
-            " if (!el) return 'NO_ITEM';"
-            " el.click();"
-            " return 'CLICKED:' + (el.href || '');"
-            "})()"
-        )
-        js_res = execute_browser_js(app_name, js)
-        raw_res = str(js_res.get("result") or "").strip()
-        if js_res.get("ok") and raw_res.startswith("CLICKED:"):
-            return {
-                "ok": True,
-                "method": "browser_dom_js",
-                "summary": "已通过浏览器 DOM 打开第一条视频",
-            }
-        return {
-            "ok": False,
-            "fallback_vlm": True,
-            "note": "Browser DOM unavailable or no video item found; visually click the first actual video thumbnail/title (not a channel card).",
-        }
+        return _map_play_first_video_result(js_fn(app_name, _build_play_first_video_js()))
 
-    return {
-        "ok": False,
-        "fallback_vlm": True,
-        "note": f"Unsupported browser_media op: {op}",
-    }
+    return _unsupported_media_op_result(op)
+
+
+async def execute_browser_media_action_async(
+    app_name: str,
+    active_url: str,
+    op: str,
+    *,
+    seconds: int | None = None,
+    delta: int | None = None,
+    js_executor_async: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+    url_setter_async: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Async variant of execute_browser_media_action sharing Tier 1 -> Tier 2 -> Tier 3 logic."""
+    async def _default_js_async(app: str, script: str) -> dict[str, Any]:
+        return await asyncio.to_thread(execute_browser_js, app, script)
+
+    async def _default_url_async(app: str, target_url: str) -> dict[str, Any]:
+        return await asyncio.to_thread(set_active_browser_url, app, target_url)
+
+    js_fn = js_executor_async or _default_js_async
+    url_fn = url_setter_async or _default_url_async
+
+    if op == "seek":
+        js, fallback_sec = _build_seek_js(seconds, delta)
+        mapped = _map_seek_js_result(await js_fn(app_name, js), fallback_sec)
+        if mapped is not None:
+            return mapped
+        if seconds is not None:
+            seek_url = build_seek_url(active_url, seconds)
+            if seek_url:
+                nav_mapped = _map_seek_url_result(seek_url, await url_fn(app_name, seek_url), seconds)
+                if nav_mapped is not None:
+                    return nav_mapped
+        return _seek_vlm_fallback()
+
+    if op in ("pause", "play", "toggle"):
+        return _map_playback_result(op, active_url, await js_fn(app_name, _build_playback_js(op)))
+
+    if op == "play_first_video":
+        return _map_play_first_video_result(await js_fn(app_name, _build_play_first_video_js()))
+
+    return _unsupported_media_op_result(op)

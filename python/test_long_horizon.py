@@ -21,6 +21,7 @@ PY_DIR = ROOT_DIR / "python"
 if str(PY_DIR) not in sys.path:
     sys.path.insert(0, str(PY_DIR))
 
+from fastapi.testclient import TestClient  # noqa: E402
 from browser_bridge import (  # noqa: E402
     _is_js_disabled_error,
     build_seek_url,
@@ -28,6 +29,7 @@ from browser_bridge import (  # noqa: E402
     detect_site_from_url,
     execute_browser_js,
     execute_browser_media_action,
+    execute_browser_media_action_async,
     format_dom_snapshot_line,
     format_seconds_label,
     get_active_browser_url,
@@ -46,10 +48,12 @@ from orchestrator import (  # noqa: E402
     _is_same_ineffective_target,
     _recent_identical_actions,
     _should_abort_batch_after_click,
+    app as orch_app,
     classify_utterance_regime,
     format_step_label,
     is_actionable_voice_command,
     is_midflight_steering_command,
+    state as orch_state,
 )
 from planner import (  # noqa: E402
     PlanStep,
@@ -1034,6 +1038,150 @@ def test_o_step1_wait_and_vlm_browser_context() -> None:
     print("PASS: test_o_step1_wait_and_vlm_browser_context")
 
 
+def test_p_async_browser_media_and_host_rpc_wiring() -> None:
+    # 1) Async browser media action across Tier 1 -> Tier 2 -> Tier 3
+    async def _run_async_media_cases() -> None:
+        js_calls: list[tuple[str, str]] = []
+        url_calls: list[tuple[str, str]] = []
+
+        # Tier 1: DOM JS seek, pause, play
+        async def _js_tier1(app: str, js: str) -> dict[str, Any]:
+            js_calls.append((app, js))
+            if "v.currentTime = tgt" in js:
+                return {"ok": True, "result": "OK:300"}
+            if "v.pause()" in js and "if (v.paused)" not in js:
+                return {"ok": True, "result": "PAUSED"}
+            if "v.play()" in js:
+                return {"ok": True, "result": "PLAYING"}
+            return {"ok": False, "error": "unexpected"}
+
+        async def _url_unused(app: str, url: str) -> dict[str, Any]:
+            url_calls.append((app, url))
+            return {"ok": True, "url": url, "method": "browser_url"}
+
+        r_seek = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://www.youtube.com/watch?v=abc",
+            "seek",
+            seconds=300,
+            js_executor_async=_js_tier1,
+            url_setter_async=_url_unused,
+        )
+        assert r_seek["ok"] is True and r_seek["method"] == "browser_dom_js" and "5:00" in r_seek["summary"], r_seek
+
+        r_pause = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://www.youtube.com/watch?v=abc",
+            "pause",
+            js_executor_async=_js_tier1,
+            url_setter_async=_url_unused,
+        )
+        assert r_pause["ok"] is True and r_pause["method"] == "browser_dom_js" and r_pause["state"] == "paused", r_pause
+
+        r_play = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://www.youtube.com/watch?v=abc",
+            "play",
+            js_executor_async=_js_tier1,
+            url_setter_async=_url_unused,
+        )
+        assert r_play["ok"] is True and r_play["method"] == "browser_dom_js" and r_play["state"] == "playing", r_play
+        assert len(js_calls) == 3 and len(url_calls) == 0
+
+        # Tier 2: JS disabled -> YouTube URL seek & YouTube 'k' hotkey
+        async def _js_disabled(app: str, js: str) -> dict[str, Any]:
+            return {"ok": False, "js_disabled": True, "error": "js_disabled_cached"}
+
+        async def _url_ok(app: str, url: str) -> dict[str, Any]:
+            url_calls.append((app, url))
+            return {"ok": True, "url": url, "method": "browser_url"}
+
+        r_t2_seek = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://www.youtube.com/watch?v=abc",
+            "seek",
+            seconds=300,
+            js_executor_async=_js_disabled,
+            url_setter_async=_url_ok,
+        )
+        assert r_t2_seek["ok"] is True and r_t2_seek["method"] == "browser_url_seek", r_t2_seek
+        assert r_t2_seek["url"] == "https://www.youtube.com/watch?v=abc&t=300s", r_t2_seek
+        assert r_t2_seek["needs_reload_settle"] is True
+        assert url_calls == [("Google Chrome", "https://www.youtube.com/watch?v=abc&t=300s")]
+
+        r_t2_pause = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://www.youtube.com/watch?v=abc",
+            "pause",
+            js_executor_async=_js_disabled,
+            url_setter_async=_url_ok,
+        )
+        assert r_t2_pause["ok"] is True and r_t2_pause["method"] == "browser_hotkey_fallback", r_t2_pause
+        assert r_t2_pause["hotkey"] == ["k"], r_t2_pause
+
+        # Tier 3: non-watch / unsupported URL falls back to VLM
+        r_t3_seek = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://www.youtube.com/results?search_query=test",
+            "seek",
+            seconds=300,
+            js_executor_async=_js_disabled,
+            url_setter_async=_url_ok,
+        )
+        assert r_t3_seek["ok"] is False and r_t3_seek["fallback_vlm"] is True, r_t3_seek
+
+        r_t3_pause = await execute_browser_media_action_async(
+            "Google Chrome",
+            "https://example.com/player",
+            "pause",
+            js_executor_async=_js_disabled,
+            url_setter_async=_url_ok,
+        )
+        assert r_t3_pause["ok"] is False and r_t3_pause["fallback_vlm"] is True and r_t3_pause["hotkey"] == ["space"], r_t3_pause
+
+    asyncio.run(_run_async_media_cases())
+
+    # 2) Orchestrator WebSocket capabilities from "hello", "browser_control_result", and disconnect cleanup
+    orch_state.host_capabilities.clear()
+    orch_state.pending_requests.clear()
+    client = TestClient(orch_app)
+    with client.websocket_connect("/host") as ws:
+        init_msg = ws.receive_json()
+        assert init_msg["type"] == "hud_state", init_msg
+
+        ws.send_json({
+            "type": "hello",
+            "installed_apps": ["Google Chrome", "Safari"],
+            "capabilities": ["browser_control"],
+        })
+        hello_hud = ws.receive_json()
+        assert hello_hud["type"] == "hud_state", hello_hud
+        assert "browser_control" in orch_state.host_capabilities, orch_state.host_capabilities
+
+        loop = ws.portal.call(asyncio.get_running_loop)
+        fut = loop.create_future()
+        req_id = "test-bc-rpc-1"
+        orch_state.pending_requests[req_id] = fut
+        try:
+            ws.send_json({
+                "type": "browser_control_result",
+                "request_id": req_id,
+                "result": {"ok": True, "url": "https://www.youtube.com/watch?v=abc", "pid": 1234},
+            })
+            # Synchronize via a follow-up set_mode round-trip before inspecting fut
+            ws.send_json({"type": "set_mode"})
+            sync_hud = ws.receive_json()
+            assert sync_hud["type"] == "hud_state", sync_hud
+            assert fut.done(), "Expected browser_control_result to resolve pending_requests future"
+            resolved = fut.result()
+            assert resolved["result"]["ok"] is True and resolved["result"]["url"] == "https://www.youtube.com/watch?v=abc"
+        finally:
+            orch_state.pending_requests.pop(req_id, None)
+
+    assert len(orch_state.host_capabilities) == 0, f"Expected host_capabilities cleared on disconnect, got {orch_state.host_capabilities}"
+    print("PASS: test_p_async_browser_media_and_host_rpc_wiring")
+
+
 if __name__ == "__main__":
     test_a_voice_filter()
     test_b_steering()
@@ -1050,4 +1198,5 @@ if __name__ == "__main__":
     test_m_browser_bridge_and_site_search()
     test_n_browser_media_tiers()
     test_o_step1_wait_and_vlm_browser_context()
+    test_p_async_browser_media_and_host_rpc_wiring()
     print("ALL LONG HORIZON TESTS PASSED")

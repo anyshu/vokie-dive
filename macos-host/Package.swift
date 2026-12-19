@@ -23,6 +23,7 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),
+                .linkedFramework("ScriptingBridge"),
             ]
         )
     ]

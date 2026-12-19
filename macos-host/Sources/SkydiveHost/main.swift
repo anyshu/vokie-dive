@@ -197,7 +197,8 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         }
         sendJSON([
             "type": "hello",
-            "installed_apps": ScreenObserver.shared.installedApps
+            "installed_apps": ScreenObserver.shared.installedApps,
+            "capabilities": ["browser_control"]
         ])
         Task { @MainActor [weak self] in
             if OverlayHUD.shared.isStopped {
@@ -404,6 +405,17 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 }
                 self.sendJSON([
                     "type": "execute_result",
+                    "request_id": reqId,
+                    "result": res
+                ])
+            }
+
+        case "browser_control":
+            let reqId = json["request_id"] as? String ?? ""
+            Task {
+                let res = await BrowserBridge.shared.handleRPC(json)
+                self.sendJSON([
+                    "type": "browser_control_result",
                     "request_id": reqId,
                     "result": res
                 ])
@@ -645,6 +657,13 @@ func runSelfTest() -> Never {
             && (normalZOrder?.title == "Win A")
             && (singleUntitled?.rect.width == 1050)
 
+        let browserBridgeFilteringPassed = BrowserBridge.isRegularBrowserPolicy(.regular) == true
+            && BrowserBridge.isRegularBrowserPolicy(.prohibited) == false
+            && BrowserBridge.isRegularBrowserPolicy(.accessory) == false
+            && BrowserBridge.isSupportedBrowser("Google Chrome") == true
+            && BrowserBridge.isSupportedBrowser("Safari") == true
+            && BrowserBridge.isSupportedBrowser("Finder") == false
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -682,6 +701,7 @@ func runSelfTest() -> Never {
             "secureFieldRedactionPassed": secureFieldRedactionPassed,
             "staleObservationGuardPassed": staleObservationGuardPassed,
             "popupWindowRejectionPassed": popupWindowRejectionPassed,
+            "browserBridgeFilteringPassed": browserBridgeFilteringPassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -712,6 +732,7 @@ func runSelfTest() -> Never {
             && secureFieldRedactionPassed
             && staleObservationGuardPassed
             && popupWindowRejectionPassed
+            && browserBridgeFilteringPassed
         ) ? 0 : 1
         sem.signal()
     }
@@ -723,6 +744,7 @@ func runSelfTest() -> Never {
 private struct DumpObsReport: Encodable {
     let frontmost_app: String
     let window_title: String
+    let active_url: String
     let capture_mode: String
     let observe_ms: Int
     let ax_visited: Int
@@ -750,6 +772,7 @@ func runDumpObs() -> Never {
             let report = DumpObsReport(
                 frontmost_app: obs.frontmost_app,
                 window_title: obs.window_title,
+                active_url: obs.active_url,
                 capture_mode: obs.capture_mode,
                 observe_ms: observeMs,
                 ax_visited: axDiag.visited,

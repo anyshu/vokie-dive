@@ -37,6 +37,7 @@ struct ObservationResult: Codable {
     let ocr_elements: [UIElement]
     let observation_epoch: UInt64
     let frontmost_pid: Int32
+    let active_url: String
 }
 
 enum SpeechContextCatalog {
@@ -1917,6 +1918,13 @@ final class ScreenObserver: @unchecked Sendable {
             return (_isStreaming ? _latestActiveTiles : 0, _latestObservationEpoch)
         }
         let curTiles = snapState.tiles
+        let activeURL: String
+        if BrowserBridge.isSupportedBrowser(frontName) {
+            let urlRes = BrowserBridge.shared.getActiveURLSync(appName: frontName, preferredPID: frontPID)
+            activeURL = (urlRes["url"] as? String) ?? ""
+        } else {
+            activeURL = ""
+        }
 
         let result = ObservationResult(
             screenshot_path: somPath,
@@ -1941,7 +1949,8 @@ final class ScreenObserver: @unchecked Sendable {
             ui_elements: merged,
             ocr_elements: ocrOnly,
             observation_epoch: snapState.epoch,
-            frontmost_pid: frontPID
+            frontmost_pid: frontPID,
+            active_url: activeURL
         )
         if roiFocus == nil {
             withLock {
