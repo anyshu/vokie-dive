@@ -10,6 +10,8 @@ from urllib.parse import quote
 
 import httpx
 
+from browser_bridge import detect_site_from_text, detect_site_from_url
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 _LEADING_SPOKEN_FILLER_RE = re.compile(
@@ -322,7 +324,7 @@ SITE_SEARCH_URLS: dict[str, tuple[str, str]] = {
 }
 
 _SITE_SEARCH_RE = re.compile(
-    r"^(?:请|帮我)?(?:(?:打开|启动|切到|切换到)?\s*(?:google\s*chrome|chrome|safari|浏览器|网页)?\s*(?:并|然后|再)?\s*(?:新建(?:一个)?标签页|新开(?:一个)?标签页|新建tab|新开tab)?\s*)?(?:打开|访问|去|到|进入|在)?\s*(github|youtube|油管|知乎|淘宝|京东|小红书|抖音)(?:网站|网页|首页|官网|上|里)?\s*(?:并|然后|再|去|里|上)?\s*(?:搜索|搜一下|搜一搜|搜|查找|查一下|查)\s*(.+)$",
+    r"^(?:请|帮我)?(?:(?:打开|启动|切到|切换到)?\s*(?:google\s*chrome|chrome|safari|浏览器|网页)?\s*(?:并|然后|再)?\s*(?:新建(?:一个)?标签页|新开(?:一个)?标签页|新建tab|新开tab)?\s*)?(?:打开|访问|去|到|进入|在)?\s*(github|youtube|油管|知乎|淘宝|京东|小红书|抖音)(?:网站|网页|首页|官网|上|里)?[,，、\s]*(?:并|然后|再|去|里|上)?[,，\s]*(?:搜索|搜一下|搜一搜|搜|查找|查一下|查)\s*(.+)$",
     re.IGNORECASE,
 )
 
@@ -438,6 +440,7 @@ def try_zero_observe_preflight(
     installed_apps: list[str],
     recent_memory: list[dict[str, Any]] | None = None,
     recent_scroll: dict[str, Any] | None = None,
+    active_url: str = "",
 ) -> tuple[list[dict[str, Any]], str] | None:
     """Zero-observe preflight for screen-independent shortcuts, web/Bilibili searches, and single app launches."""
     inst = strip_leading_spoken_filler(instruction)
@@ -536,6 +539,17 @@ def try_zero_observe_preflight(
                     "zero_obs_launch",
                 )
             explicit_web = any(w in inst.lower() for w in _EXPLICIT_WEB_SEARCH_MARKERS)
+            if not explicit_web and active_url:
+                site_from_url = detect_site_from_url(active_url)
+                if site_from_url is not None:
+                    _, site_name, url_tpl = site_from_url
+                    return (
+                        [
+                            {"action": "open_url", "url": url_tpl.format(q=quote(clean_q))},
+                            {"action": "done", "summary": f"已在 {site_name} 打开搜索: {clean_q}"},
+                        ],
+                        "context_site_search",
+                    )
             if not explicit_web and recent_memory:
                 last = recent_memory[-1]
                 ts = last.get("ts")
@@ -546,11 +560,13 @@ def try_zero_observe_preflight(
                         f"{last.get('summary', '')} "
                         f"{last.get('frontmost_app', '')}"
                     ).lower()
-                    if any(k in ctx_blob for k in ("哔哩", "b站", "b 站", "bilibili")):
+                    site_from_ctx = detect_site_from_text(ctx_blob)
+                    if site_from_ctx is not None:
+                        _, site_name, url_tpl = site_from_ctx
                         return (
                             [
-                                {"action": "open_url", "url": f"https://search.bilibili.com/all?keyword={quote(clean_q)}"},
-                                {"action": "done", "summary": f"已在 B 站打开搜索: {clean_q}"},
+                                {"action": "open_url", "url": url_tpl.format(q=quote(clean_q))},
+                                {"action": "done", "summary": f"已在 {site_name} 打开搜索: {clean_q}"},
                             ],
                             "context_site_search",
                         )

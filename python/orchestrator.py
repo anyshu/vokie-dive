@@ -16,6 +16,17 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel
 
+from browser_bridge import (
+    canonical_browser_app,
+    detect_site_from_url,
+    execute_browser_media_action,
+    get_active_browser_url,
+    get_browser_dom_snapshot,
+    is_supported_browser,
+    parse_playback_intent,
+    parse_video_seek_intent,
+    set_active_browser_url,
+)
 from continuous_stream import (
     classify_action_stream_safety,
     compute_unexecuted_delta,
@@ -236,9 +247,82 @@ def _should_abort_batch_after_click(
 
 DRY_RUN_INTERCEPTED_ACTIONS = (
     "click_id", "click", "click_text", "right_click", "drag", "hover",
-    "type_text", "hotkey", "open_app", "open_url", "system_volume", "scroll",
-    "window_tile",
+    "type_text", "hotkey", "open_app", "open_url", "browser_media",
+    "system_volume", "scroll", "window_tile",
 )
+
+
+_BROWSER_PRIORITY_ORDER = (
+    "Google Chrome",
+    "Safari",
+    "Arc",
+    "Microsoft Edge",
+    "Brave Browser",
+    "Chromium",
+)
+
+_RECENT_WEB_MARKERS = (
+    "open_url",
+    "已打开网页",
+    "已打开youtube",
+    "已打开哔哩哔哩",
+    "已打开 b 站",
+    "已打开b站",
+    "已打开github",
+    "已打开知乎",
+    "已打开淘宝",
+    "已打开京东",
+    "已打开小红书",
+    "已打开抖音",
+    "打开搜索",
+    "youtube",
+    "油管",
+    "哔哩",
+    "b站",
+    "bilibili",
+    "github",
+    "zhihu",
+    "知乎",
+    "taobao",
+    "淘宝",
+    "jd.com",
+    "京东",
+    "xiaohongshu",
+    "小红书",
+    "douyin",
+    "抖音",
+    "http://",
+    "https://",
+)
+
+
+def _infer_recent_browser_app(
+    frontmost_app: str,
+    recent_memory: list[dict[str, Any]],
+    installed_apps: list[str],
+) -> str:
+    """Infer active browser app from frontmost_app or fresh web-navigation history."""
+    direct = canonical_browser_app(frontmost_app)
+    if direct is not None:
+        return direct
+    if not recent_memory:
+        return ""
+    last = recent_memory[-1]
+    if not isinstance(last, dict):
+        return ""
+    ts = last.get("ts")
+    if ts is not None and (time.monotonic() - float(ts)) > 180.0:
+        return ""
+    last_front = canonical_browser_app(str(last.get("frontmost_app", "")))
+    if last_front is not None:
+        return last_front
+    last_blob = f"{last.get('instruction', '')} {last.get('summary', '')}".lower()
+    if any(mk in last_blob for mk in _RECENT_WEB_MARKERS):
+        installed_map = {str(a).strip().lower(): str(a).strip() for a in installed_apps}
+        for cand in _BROWSER_PRIORITY_ORDER:
+            if cand.lower() in installed_map:
+                return cand
+    return ""
 
 
 def _resolve_dry_run_preview_element(
@@ -1011,6 +1095,17 @@ def format_step_label(step_idx: int, action_obj: dict[str, Any]) -> str:
         return f"Step {step_idx}: 打开 {action_obj.get('name', '')}"
     if act == "open_url":
         return f"Step {step_idx}: 打开网页"
+    if act == "browser_media":
+        op = action_obj.get("op", "")
+        if op == "seek":
+            return f"Step {step_idx}: 浏览器视频跳转"
+        if op == "pause":
+            return f"Step {step_idx}: 浏览器暂停播放"
+        if op == "play":
+            return f"Step {step_idx}: 浏览器继续播放"
+        if op == "play_first_video":
+            return f"Step {step_idx}: 浏览器打开第一条视频"
+        return f"Step {step_idx}: 浏览器媒体控制 ({op})"
     if act == "click_id":
         return f"Step {step_idx}: 点击 #{action_obj.get('id', '?')}"
     if act == "hover":
@@ -1762,18 +1857,178 @@ async def task_runner_loop() -> None:
                 if len(state.session_memory) > 5:
                     del state.session_memory[:-5]
 
+            async def _run_browser_media_action(
+                action_obj: dict[str, Any],
+                browser_app: str,
+                active_url: str,
+            ) -> dict[str, Any]:
+                op = str(action_obj.get("op", ""))
+                seconds = action_obj.get("seconds")
+                delta = action_obj.get("delta")
+                res = await asyncio.to_thread(
+                    execute_browser_media_action,
+                    browser_app,
+                    active_url,
+                    op,
+                    seconds=seconds,
+                    delta=delta,
+                )
+                if res.get("method") == "browser_url_seek" and res.get("needs_reload_settle"):
+                    await asyncio.sleep(2.2)
+                elif res.get("method") == "browser_hotkey_fallback" and res.get("hotkey"):
+                    try:
+                        if browser_app and canonical_browser_app(last_frontmost_app) != browser_app:
+                            await host_rpc(
+                                "execute_action",
+                                {"action": {"action": "open_app", "name": browser_app, "wait_settle": True}},
+                                timeout=action_timeout,
+                            )
+                        await host_rpc(
+                            "execute_action",
+                            {"action": {"action": "hotkey", "keys": res["hotkey"], "wait_settle": True}},
+                            timeout=action_timeout,
+                        )
+                        await asyncio.sleep(0.5)
+                        return {
+                            "ok": True,
+                            "method": "browser_hotkey_fallback",
+                            "keys": res["hotkey"],
+                            "summary": res.get("summary", "已执行播放控制"),
+                        }
+                    except Exception as exc:
+                        return {"ok": False, "error": str(exc)}
+                elif res.get("method") == "browser_dom_js" and op in ("pause", "play"):
+                    await asyncio.sleep(0.35)
+                return res
+
             async def _try_run_preflight(target_inst: str) -> bool:
                 """Run zero-observe preflight for initial or chained continuous sub-goal. Returns True if handled."""
-                nonlocal finished, ttfa_recorded, step_idx, executed_prefix, subgoal_completed, delta_instruction, working_instruction
+                nonlocal finished, ttfa_recorded, step_idx, executed_prefix, subgoal_completed, delta_instruction, working_instruction, last_frontmost_app
                 if not target_inst or state.dry_run or is_deixis_followup:
                     return False
+
+                async def _complete_preflight_done(summary_str: str, matched_inst: str) -> bool:
+                    nonlocal finished, step_idx, executed_prefix, subgoal_completed
+                    if matched_inst == target_inst:
+                        executed_prefix = working_instruction
+                    else:
+                        executed_prefix = (
+                            f"{executed_prefix}，{matched_inst}".strip("，")
+                            if executed_prefix
+                            else matched_inst
+                        )
+                    state.live_session_executed_prefix = executed_prefix
+                    subgoal_completed = True
+                    session_subgoals.append(
+                        {
+                            "instruction": matched_inst,
+                            "frontmost_app": last_frontmost_app,
+                            "summary": summary_str,
+                            "ts": time.monotonic(),
+                        }
+                    )
+                    if matched_inst != target_inst:
+                        step_idx += 1
+                        return True
+                    if task.is_continuous_session and (
+                        state.in_speech
+                        or not state.live_speech_settled
+                        or state.live_goal_version > processed_goal_version
+                    ):
+                        should_cont = await wait_for_live_continuation(processed_goal_version)
+                        if should_cont:
+                            step_idx += 1
+                            return True
+                    if state.cancel_current_event.is_set():
+                        task.status = "cancelled"
+                        finished = True
+                        return True
+                    task.status = "completed"
+                    task.summary = summary_str
+                    task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
+                    task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×{task.vlm_calls})"
+                    _record_session_memory(task.summary)
+                    await send_host_json({"type": "feedback_sound", "kind": "done"})
+                    finished = True
+                    return True
+
                 effective_recent = (state.session_memory + session_subgoals)[-5:]
+                hint_browser = _infer_recent_browser_app(last_frontmost_app, effective_recent, state.installed_apps)
+                active_url = (
+                    await asyncio.to_thread(get_active_browser_url, hint_browser)
+                    if (hint_browser and not state.dry_run)
+                    else ""
+                )
+
+                seek_spec = parse_video_seek_intent(target_inst)
+                if seek_spec is not None and hint_browser and active_url:
+                    seek_action = {"action": "browser_media", "op": "seek", **seek_spec}
+                    task.current_step = step_idx
+                    if step_idx == 1:
+                        task.observe_ms = 0
+                    task.step_text = format_step_label(step_idx, seek_action)
+                    await broadcast_hud_state(force=True)
+                    if not ttfa_recorded:
+                        task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
+                        ttfa_recorded = True
+                    t_exec0 = time.monotonic()
+                    seek_res = await _run_browser_media_action(seek_action, hint_browser, active_url)
+                    task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+                    if seek_res.get("ok"):
+                        state.prefetched_obs = None
+                        last_frontmost_app = hint_browser
+                        task.fast_hits += 1
+                        for tag in ("zero_observe", "browser_native"):
+                            if tag not in task.accel_tags:
+                                task.accel_tags.append(tag)
+                        history.append(
+                            {
+                                "step": step_idx,
+                                "action": seek_action,
+                                "result": seek_res,
+                                "ui_elements": last_ui_elements,
+                            }
+                        )
+                        return await _complete_preflight_done(str(seek_res.get("summary", "已跳转")), target_inst)
+                    if seek_res.get("fallback_vlm"):
+                        return False
+
+                pb_op = parse_playback_intent(target_inst)
+                if pb_op is not None and hint_browser and active_url:
+                    pb_action = {"action": "browser_media", "op": pb_op}
+                    t_exec0 = time.monotonic()
+                    pb_res = await _run_browser_media_action(pb_action, hint_browser, active_url)
+                    task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+                    if pb_res.get("ok"):
+                        state.prefetched_obs = None
+                        last_frontmost_app = hint_browser
+                        task.current_step = step_idx
+                        if step_idx == 1:
+                            task.observe_ms = 0
+                        task.fast_hits += 1
+                        if not ttfa_recorded:
+                            task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
+                            ttfa_recorded = True
+                        for tag in ("zero_observe", "browser_native"):
+                            if tag not in task.accel_tags:
+                                task.accel_tags.append(tag)
+                        history.append(
+                            {
+                                "step": step_idx,
+                                "action": pb_action,
+                                "result": pb_res,
+                                "ui_elements": last_ui_elements,
+                            }
+                        )
+                        return await _complete_preflight_done(str(pb_res.get("summary", "已执行播放控制")), target_inst)
+
                 matched_inst = target_inst
                 preflight = try_zero_observe_preflight(
                     target_inst,
                     state.installed_apps,
                     recent_memory=effective_recent,
                     recent_scroll=state.last_scroll_state,
+                    active_url=active_url,
                 )
                 if preflight is None and task.is_continuous_session:
                     sub_clauses = [c for c in split_spoken_clauses(target_inst) if c]
@@ -1783,6 +2038,7 @@ async def task_runner_loop() -> None:
                             state.installed_apps,
                             recent_memory=effective_recent,
                             recent_scroll=state.last_scroll_state,
+                            active_url=active_url,
                         )
                         if first_pf is not None:
                             preflight = first_pf
@@ -1807,48 +2063,7 @@ async def task_runner_loop() -> None:
                     act_name = action_obj.get("action")
                     if act_name == "done":
                         summary_str = str(action_obj.get("summary", "done"))
-                        if matched_inst == target_inst:
-                            executed_prefix = working_instruction
-                        else:
-                            executed_prefix = (
-                                f"{executed_prefix}，{matched_inst}".strip("，")
-                                if executed_prefix
-                                else matched_inst
-                            )
-                        state.live_session_executed_prefix = executed_prefix
-                        subgoal_completed = True
-                        session_subgoals.append(
-                            {
-                                "instruction": matched_inst,
-                                "frontmost_app": last_frontmost_app,
-                                "summary": summary_str,
-                                "ts": time.monotonic(),
-                            }
-                        )
-                        if matched_inst != target_inst:
-                            step_idx += 1
-                            return True
-                        if task.is_continuous_session and (
-                            state.in_speech
-                            or not state.live_speech_settled
-                            or state.live_goal_version > processed_goal_version
-                        ):
-                            should_cont = await wait_for_live_continuation(processed_goal_version)
-                            if should_cont:
-                                step_idx += 1
-                                return True
-                        if state.cancel_current_event.is_set():
-                            task.status = "cancelled"
-                            finished = True
-                            return True
-                        task.status = "completed"
-                        task.summary = summary_str
-                        task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
-                        task.step_text = f"完成 ({task.elapsed_ms}ms · VLM×{task.vlm_calls})"
-                        _record_session_memory(task.summary)
-                        await send_host_json({"type": "feedback_sound", "kind": "done"})
-                        finished = True
-                        return True
+                        return await _complete_preflight_done(summary_str, matched_inst)
 
                     if task.is_continuous_session and (state.in_speech or not state.live_speech_settled):
                         safety_grade = classify_action_stream_safety(
@@ -1883,8 +2098,39 @@ async def task_runner_loop() -> None:
                     exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
                     t_exec0 = time.monotonic()
                     try:
-                        exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=action_timeout)
-                        result_obj = exec_resp.get("result", exec_resp)
+                        target_url = str(action_obj.get("url", ""))
+                        active_site = detect_site_from_url(active_url) if active_url else None
+                        target_site = detect_site_from_url(target_url) if target_url else None
+                        can_reuse_tab = bool(
+                            preflight_tag == "context_site_search"
+                            and act_name == "open_url"
+                            and hint_browser
+                            and active_url
+                            and (
+                                canonical_browser_app(last_frontmost_app) == hint_browser
+                                or (
+                                    active_site is not None
+                                    and target_site is not None
+                                    and active_site[0] == target_site[0]
+                                )
+                            )
+                        )
+                        if can_reuse_tab:
+                            nav_res = await asyncio.to_thread(
+                                set_active_browser_url,
+                                hint_browser,
+                                target_url,
+                            )
+                            if nav_res.get("ok"):
+                                last_frontmost_app = hint_browser
+                                await asyncio.sleep(0.8)
+                                result_obj = nav_res
+                            else:
+                                exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=action_timeout)
+                                result_obj = exec_resp.get("result", exec_resp)
+                        else:
+                            exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=action_timeout)
+                            result_obj = exec_resp.get("result", exec_resp)
                     except Exception as exc:
                         result_obj = {"ok": False, "error": str(exc)}
                     finally:
@@ -2164,6 +2410,11 @@ async def task_runner_loop() -> None:
                 ui_elements = obs.get("ui_elements") or []
                 ocr_elements = obs.get("ocr_elements") or []
                 last_ui_elements = ui_elements
+                current_active_url = ""
+                browser_dom: dict[str, Any] | None = None
+                if is_supported_browser(last_frontmost_app) and not state.dry_run:
+                    current_active_url = await asyncio.to_thread(get_active_browser_url, last_frontmost_app)
+                    browser_dom = await asyncio.to_thread(get_browser_dom_snapshot, last_frontmost_app)
                 screen_info = {
                     "frontmost_app": last_frontmost_app,
                     "window_title": obs.get("window_title", ""),
@@ -2174,6 +2425,10 @@ async def task_runner_loop() -> None:
                     "screenshot_b64": screenshot_b64,
                     "roi_b64": roi_b64,
                 }
+                if current_active_url:
+                    screen_info["active_url"] = current_active_url
+                if browser_dom is not None:
+                    screen_info["browser_dom"] = browser_dom
                 session_context = {
                     "recent_tasks": (state.session_memory + session_subgoals)[-3:],
                     "scratchpad": state.scratchpad,
@@ -2449,8 +2704,10 @@ async def task_runner_loop() -> None:
                                 break
 
                             if act_name == "wait":
+                                clamped_wait = min(1.5, max(0.3, float(action_obj.get("seconds", 1.0) or 1.0)))
+                                action_obj["seconds"] = clamped_wait
                                 consecutive_waits += 1
-                                total_wait_sec += float(action_obj.get("seconds", 1.0) or 1.0)
+                                total_wait_sec += clamped_wait
                                 first_noop = step_idx == 1 and executed_in_step == 0 and not history
                                 if first_noop and task.is_continuous_session:
                                     should_cont = await wait_for_live_continuation(processed_goal_version)
@@ -2459,13 +2716,7 @@ async def task_runner_loop() -> None:
                                         if "partial_prefix_replan" not in task.accel_tags:
                                             task.accel_tags.append("partial_prefix_replan")
                                         break
-                                if first_noop:
-                                    task.status = "completed"
-                                    task.summary = "无需额外操作"
-                                    task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
-                                    finished = True
-                                    break
-                                if consecutive_waits >= 4 or total_wait_sec >= 8.0:
+                                if consecutive_waits >= 3 or total_wait_sec >= 16.0:
                                     task.status = "failed"
                                     task.summary = "页面长时间无变化，已停止"
                                     task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
@@ -2662,42 +2913,58 @@ async def task_runner_loop() -> None:
                                         await send_host_json({"type": "preview_box", "element": preview_el, "color": "cyan", "duration": 0.9})
                                     result_obj = {"ok": True, "dry_run": True, "settled": True, "detail": f"dry_run skipped {act_name}"}
                                 else:
-                                    if act_name == "type_text":
-                                        raw_type_txt = str(action_obj.get("text", ""))
-                                        resolved_txt, guard_reason = resolve_and_guard_type_text(
-                                            raw_type_txt,
-                                            task_plan,
-                                            working_instruction,
-                                        )
-                                        if guard_reason:
-                                            print(
-                                                f"[task {task.id}] ({guard_reason}) type_text: {raw_type_txt!r} -> {resolved_txt!r}",
-                                                flush=True,
+                                    if act_name == "browser_media":
+                                        t_exec0 = time.monotonic()
+                                        try:
+                                            result_obj = await _run_browser_media_action(
+                                                action_obj,
+                                                last_frontmost_app,
+                                                current_active_url,
                                             )
-                                            action_obj["text"] = resolved_txt
-                                            if guard_reason not in task.accel_tags:
-                                                task.accel_tags.append(guard_reason)
-                                    exec_payload = dict(action_obj)
-                                    exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
-                                    if state.cursorless and act_name in ("click_id", "type_text"):
-                                        exec_payload["cursorless"] = True
-                                    if act_name == "type_text" and "live_steer" in task.accel_tags and "replace" not in exec_payload:
-                                        exec_payload["replace"] = True
-                                    t_exec0 = time.monotonic()
-                                    try:
-                                        exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=action_timeout)
-                                    finally:
-                                        task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
-                                    result_obj = exec_resp.get("result", exec_resp)
-                                    if (
-                                        act_name == "type_text"
-                                        and task_plan is not None
-                                        and not (isinstance(result_obj, dict) and result_obj.get("ok") is False)
-                                    ):
-                                        typed_final = str(action_obj.get("text", ""))
-                                        for slot_key, slot_val in task_plan.slots.items():
-                                            if slot_val == typed_final:
-                                                completed_text_slots.add(slot_key)
+                                        finally:
+                                            task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+                                        if isinstance(result_obj, dict):
+                                            if result_obj.get("url"):
+                                                current_active_url = str(result_obj["url"])
+                                            if result_obj.get("ok") and "browser_native" not in task.accel_tags:
+                                                task.accel_tags.append("browser_native")
+                                    else:
+                                        if act_name == "type_text":
+                                            raw_type_txt = str(action_obj.get("text", ""))
+                                            resolved_txt, guard_reason = resolve_and_guard_type_text(
+                                                raw_type_txt,
+                                                task_plan,
+                                                working_instruction,
+                                            )
+                                            if guard_reason:
+                                                print(
+                                                    f"[task {task.id}] ({guard_reason}) type_text: {raw_type_txt!r} -> {resolved_txt!r}",
+                                                    flush=True,
+                                                )
+                                                action_obj["text"] = resolved_txt
+                                                if guard_reason not in task.accel_tags:
+                                                    task.accel_tags.append(guard_reason)
+                                        exec_payload = dict(action_obj)
+                                        exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
+                                        if state.cursorless and act_name in ("click_id", "type_text"):
+                                            exec_payload["cursorless"] = True
+                                        if act_name == "type_text" and "live_steer" in task.accel_tags and "replace" not in exec_payload:
+                                            exec_payload["replace"] = True
+                                        t_exec0 = time.monotonic()
+                                        try:
+                                            exec_resp = await host_rpc("execute_action", {"action": exec_payload}, timeout=action_timeout)
+                                        finally:
+                                            task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
+                                        result_obj = exec_resp.get("result", exec_resp)
+                                        if (
+                                            act_name == "type_text"
+                                            and task_plan is not None
+                                            and not (isinstance(result_obj, dict) and result_obj.get("ok") is False)
+                                        ):
+                                            typed_final = str(action_obj.get("text", ""))
+                                            for slot_key, slot_val in task_plan.slots.items():
+                                                if slot_val == typed_final:
+                                                    completed_text_slots.add(slot_key)
                             except Exception as exc:
                                 if _is_commit_or_send_action(action_obj, ui_elements):
                                     task_write_uncertain = True

@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 from PIL import Image
@@ -20,12 +21,33 @@ PY_DIR = ROOT_DIR / "python"
 if str(PY_DIR) not in sys.path:
     sys.path.insert(0, str(PY_DIR))
 
+from browser_bridge import (  # noqa: E402
+    _is_js_disabled_error,
+    build_seek_url,
+    canonical_browser_app,
+    detect_site_from_url,
+    execute_browser_js,
+    execute_browser_media_action,
+    format_dom_snapshot_line,
+    format_seconds_label,
+    get_active_browser_url,
+    get_browser_dom_snapshot,
+    is_supported_browser,
+    is_youtube_watch_url,
+    parse_playback_intent,
+    parse_video_seek_intent,
+    reset_js_disabled_cache,
+    set_active_browser_url,
+)
 from continuous_stream import extract_closed_executable_prefix  # noqa: E402
 from orchestrator import (  # noqa: E402
+    DRY_RUN_INTERCEPTED_ACTIONS,
+    _infer_recent_browser_app,
     _is_same_ineffective_target,
     _recent_identical_actions,
     _should_abort_batch_after_click,
     classify_utterance_regime,
+    format_step_label,
     is_actionable_voice_command,
     is_midflight_steering_command,
 )
@@ -666,6 +688,352 @@ def test_l_generic_prompt_and_batch_barrier() -> None:
     print("PASS: test_l_generic_prompt_and_batch_barrier")
 
 
+def test_m_browser_bridge_and_site_search() -> None:
+    from urllib.parse import quote
+
+    # 1) Comma-separated 6-step YouTube prompt in parse_site_search_intent
+    six_step = "打开 YouTube，搜索“特朗普”，播放第一条视频，跳转至第 5 分钟，暂停，继续播放"
+    parsed_six = parse_site_search_intent(six_step)
+    assert parsed_six == (
+        "YouTube",
+        f"https://www.youtube.com/results?search_query={quote('特朗普')}",
+        "特朗普",
+        True,
+    ), parsed_six
+
+    # 2) Site-aware bare search via active_url (YouTube, Bilibili, GitHub) & recent_memory
+    apps = ["Google Chrome", "Safari"]
+    pf_yt_url = try_zero_observe_preflight("搜索“特朗普”", apps, active_url="https://www.youtube.com/watch?v=abc123")
+    assert pf_yt_url is not None and pf_yt_url[1] == "context_site_search", pf_yt_url
+    assert pf_yt_url[0][0] == {"action": "open_url", "url": f"https://www.youtube.com/results?search_query={quote('特朗普')}"}
+
+    pf_bili_url = try_zero_observe_preflight("搜索凡人修仙传", apps, active_url="https://www.bilibili.com/video/BV1xx411c7mD")
+    assert pf_bili_url is not None and pf_bili_url[1] == "context_site_search", pf_bili_url
+    assert pf_bili_url[0][0] == {"action": "open_url", "url": f"https://search.bilibili.com/all?keyword={quote('凡人修仙传')}"}
+
+    pf_gh_url = try_zero_observe_preflight("搜索 playwright", apps, active_url="https://github.com/trending")
+    assert pf_gh_url is not None and pf_gh_url[1] == "context_site_search", pf_gh_url
+    assert pf_gh_url[0][0] == {"action": "open_url", "url": "https://github.com/search?q=playwright"}
+
+    yt_mem = [{"instruction": "打开 YouTube", "frontmost_app": "", "summary": "已打开YouTube", "ts": time.monotonic()}]
+    pf_yt_mem = try_zero_observe_preflight("搜索“特朗普”", apps, recent_memory=yt_mem)
+    assert pf_yt_mem is not None and pf_yt_mem[1] == "context_site_search", pf_yt_mem
+    assert pf_yt_mem[0][0] == {"action": "open_url", "url": f"https://www.youtube.com/results?search_query={quote('特朗普')}"}
+
+    # Cold bare search still routes to Bing zero_obs_launch
+    pf_cold = try_zero_observe_preflight("搜索量子计算", apps, recent_memory=[], active_url="")
+    assert pf_cold is not None and pf_cold[1] == "zero_obs_launch", pf_cold
+    assert "bing.com/search" in pf_cold[0][0]["url"], pf_cold
+
+    # _infer_recent_browser_app must return "" on unrelated window_tile history (11A-2 guard)
+    assert _infer_recent_browser_app("", [{"instruction": "窗口放左边", "frontmost_app": "", "summary": "已将窗口贴靠左半屏", "ts": time.monotonic()}], apps) == ""
+    assert _infer_recent_browser_app("", yt_mem, apps) == "Google Chrome"
+    assert canonical_browser_app("arc") == "Arc"
+    assert is_supported_browser("Safari") is True
+    assert is_supported_browser("Finder") is False
+
+    # 3) parse_video_seek_intent & parse_playback_intent
+    assert parse_video_seek_intent("跳转至第 5 分钟") == {"mode": "abs", "seconds": 300}
+    assert parse_video_seek_intent("跳到第5分钟") == {"mode": "abs", "seconds": 300}
+    assert parse_video_seek_intent("跳到五分钟") == {"mode": "abs", "seconds": 300}
+    assert parse_video_seek_intent("跳到十五分三十秒") == {"mode": "abs", "seconds": 930}
+    assert parse_video_seek_intent("跳到5分30秒") == {"mode": "abs", "seconds": 330}
+    assert parse_video_seek_intent("跳转到 05:00") == {"mode": "abs", "seconds": 300}
+    assert parse_video_seek_intent("跳至 1:02:03") == {"mode": "abs", "seconds": 3723}
+    assert parse_video_seek_intent("进度条拖到30秒") == {"mode": "abs", "seconds": 30}
+    assert parse_video_seek_intent("快进30秒") == {"mode": "rel", "delta": 30}
+    assert parse_video_seek_intent("前进1分钟") == {"mode": "rel", "delta": 60}
+    assert parse_video_seek_intent("后退15秒") == {"mode": "rel", "delta": -15}
+    assert parse_video_seek_intent("快退两分钟") == {"mode": "rel", "delta": -120}
+    assert parse_video_seek_intent(six_step) is None
+    assert parse_video_seek_intent("跳到第5分钟然后暂停") is None
+
+    assert parse_playback_intent("请帮我暂停播放。") == "pause"
+    assert parse_playback_intent("停一下") == "pause"
+    assert parse_playback_intent("继续播放") == "play"
+    assert parse_playback_intent("播放暂停") == "toggle"
+    assert parse_playback_intent("暂停然后打开YouTube") is None
+
+    # 4) build_seek_url & is_youtube_watch_url & format_seconds_label
+    assert format_seconds_label(300) == "5:00"
+    assert format_seconds_label(3661) == "1:01:01"
+    assert is_youtube_watch_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") is True
+    assert is_youtube_watch_url("https://youtu.be/dQw4w9WgXcQ") is True
+    assert is_youtube_watch_url("https://www.youtube.com/results?search_query=test") is False
+    assert is_youtube_watch_url("https://www.youtube.com/@channel") is False
+    assert build_seek_url("https://www.youtube.com/watch?v=abc123", 300) == "https://www.youtube.com/watch?v=abc123&t=300s"
+    assert build_seek_url("https://www.youtube.com/watch?v=abc123&t=45s", 300) == "https://www.youtube.com/watch?v=abc123&t=300s"
+    assert build_seek_url("https://youtu.be/abc123", 90) == "https://youtu.be/abc123?t=90s"
+    assert build_seek_url("https://www.bilibili.com/video/BV1xx411c7mD?p=1", 120) == "https://www.bilibili.com/video/BV1xx411c7mD?p=1&t=120"
+    assert build_seek_url("https://www.youtube.com/results?search_query=trump", 300) is None
+    assert build_seek_url("https://www.youtube.com/@channel", 300) is None
+    assert detect_site_from_url("https://m.youtube.com/watch?v=1")[0] == "youtube"  # type: ignore[index]
+    print("PASS: test_m_browser_bridge_and_site_search")
+
+
+def test_n_browser_media_tiers() -> None:
+    assert _is_js_disabled_error("line 12 syntax error") is False
+    assert _is_js_disabled_error("... (12)") is True
+    assert _is_js_disabled_error("Apple Events JavaScript disabled") is True
+    reset_js_disabled_cache()
+
+    class _Proc:
+        def __init__(self, rc: int = 0, stdout: str = "", stderr: str = "") -> None:
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = stderr
+
+    # Tier 1: DOM JS success for seek, pause, play, play_first_video & DOM snapshot
+    with patch("browser_bridge.subprocess.run") as mock_run:
+        mock_run.return_value = _Proc(0, stdout="OK:300")
+        res_seek = execute_browser_media_action("Google Chrome", "https://www.youtube.com/watch?v=abc", "seek", seconds=300)
+        assert res_seek["ok"] is True and res_seek["method"] == "browser_dom_js" and "5:00" in res_seek["summary"], res_seek
+
+        mock_run.return_value = _Proc(0, stdout="PAUSED")
+        res_pause = execute_browser_media_action("Google Chrome", "https://www.youtube.com/watch?v=abc", "pause")
+        assert res_pause["ok"] is True and res_pause["method"] == "browser_dom_js" and res_pause["state"] == "paused", res_pause
+
+        mock_run.return_value = _Proc(0, stdout="CLICKED:https://www.youtube.com/watch?v=xyz")
+        res_first = execute_browser_media_action("Google Chrome", "https://www.youtube.com/results?search_query=test", "play_first_video")
+        assert res_first["ok"] is True and res_first["method"] == "browser_dom_js", res_first
+
+        mock_run.return_value = _Proc(
+            0,
+            stdout=json.dumps({"url": "https://www.youtube.com/watch?v=abc", "title": "Test", "videos": [{"paused": False, "currentTime": 12, "duration": 887}]}),
+        )
+        snap = get_browser_dom_snapshot("Google Chrome")
+        assert snap is not None and format_dom_snapshot_line(snap) == "video[0]: paused=false time=12s/887s", snap
+
+    # Tier 2: JS disabled cached -> skips osascript on subsequent JS calls, falls back to URL seek & YouTube 'k' hotkey
+    reset_js_disabled_cache()
+    with patch("browser_bridge.subprocess.run") as mock_run:
+        def _side_effect(cmd: list[str], **kwargs: Any) -> _Proc:
+            script = cmd[2]
+            if "execute active tab" in script:
+                return _Proc(1, stderr="execution error: Google Chrome got an error: Executing JavaScript through AppleScript is turned off. (12)")
+            if "set URL" in script:
+                return _Proc(0, stdout="")
+            return _Proc(0, stdout="https://www.youtube.com/watch?v=abc")
+
+        mock_run.side_effect = _side_effect
+        res_t2_seek = execute_browser_media_action("Google Chrome", "https://www.youtube.com/watch?v=abc", "seek", seconds=300)
+        assert res_t2_seek["ok"] is True and res_t2_seek["method"] == "browser_url_seek", res_t2_seek
+        assert res_t2_seek["url"] == "https://www.youtube.com/watch?v=abc&t=300s", res_t2_seek
+        assert res_t2_seek["needs_reload_settle"] is True
+
+        # Subsequent call hits 60s disabled cache (zero subprocess calls for JS)
+        calls_before = mock_run.call_count
+        assert get_browser_dom_snapshot("Google Chrome") is None
+        assert mock_run.call_count == calls_before
+        cached_js = execute_browser_js("Google Chrome", "1+1")
+        assert cached_js["ok"] is False and cached_js["js_disabled"] is True and cached_js["error"] == "js_disabled_cached"
+        assert mock_run.call_count == calls_before
+
+        # YouTube watch pause falls back to hotkey ['k']
+        res_t2_pause = execute_browser_media_action("Google Chrome", "https://www.youtube.com/watch?v=abc", "pause")
+        assert res_t2_pause["ok"] is True and res_t2_pause["method"] == "browser_hotkey_fallback" and res_t2_pause["hotkey"] == ["k"], res_t2_pause
+
+        # Tier 3: non-watch / unsupported URL falls back to VLM
+        res_t3_seek = execute_browser_media_action("Google Chrome", "https://www.youtube.com/results?search_query=test", "seek", seconds=300)
+        assert res_t3_seek["ok"] is False and res_t3_seek["fallback_vlm"] is True, res_t3_seek
+
+        res_t3_pause = execute_browser_media_action("Google Chrome", "https://example.com/player", "pause")
+        assert res_t3_pause["ok"] is False and res_t3_pause["fallback_vlm"] is True and res_t3_pause["hotkey"] == ["space"], res_t3_pause
+
+    # Env toggle SKYDIVE_BROWSER_BRIDGE=0 disables AppleScript calls
+    reset_js_disabled_cache()
+    with patch.dict(os.environ, {"SKYDIVE_BROWSER_BRIDGE": "0"}):
+        with patch("browser_bridge.subprocess.run") as mock_run:
+            assert get_active_browser_url("Google Chrome") == ""
+            assert set_active_browser_url("Google Chrome", "https://example.com")["ok"] is False
+            assert get_browser_dom_snapshot("Google Chrome") is None
+            assert mock_run.call_count == 0
+    reset_js_disabled_cache()
+    print("PASS: test_n_browser_media_tiers")
+
+
+def test_o_step1_wait_and_vlm_browser_context() -> None:
+    # 1) Static + VLM prompt verification
+    orch_src = (PY_DIR / "orchestrator.py").read_text(encoding="utf-8")
+    assert "无需额外操作" not in orch_src, "Premature Step 1 wait termination must be removed from orchestrator.py"
+    assert "browser_media" in DRY_RUN_INTERCEPTED_ACTIONS
+    assert "浏览器视频跳转" in format_step_label(1, {"action": "browser_media", "op": "seek", "seconds": 300})
+    assert "browser_media" in SYSTEM_PROMPT
+
+    brain = VLMBrain()
+    screen_yt = {
+        "frontmost_app": "Google Chrome",
+        "window_title": "YouTube",
+        "active_url": "https://www.youtube.com/watch?v=abc123",
+        "browser_dom": {"url": "https://www.youtube.com/watch?v=abc123", "title": "Test", "videos": [{"paused": False, "currentTime": 12, "duration": 887}]},
+        "capture_mode": "window",
+        "installed_apps": ["Google Chrome"],
+        "ui_elements": [],
+        "ocr_elements": [],
+    }
+    full_prompt = brain._build_user_prompt("暂停播放", 1, [], screen_yt)
+    assert "Active URL: https://www.youtube.com/watch?v=abc123" in full_prompt, full_prompt
+    assert "Browser DOM: video[0]: paused=false time=12s/887s" in full_prompt, full_prompt
+    inc_prompt = brain._build_incremental_step_prompt(2, [], screen_yt)
+    assert "Active URL: https://www.youtube.com/watch?v=abc123" in inc_prompt, inc_prompt
+    assert "Browser DOM: video[0]: paused=false time=12s/887s" in inc_prompt, inc_prompt
+
+    # _try_fast_route uses active_url first, then generalized win_title sites
+    fr_yt = brain._try_fast_route("搜索特朗普", 1, [], {"installed_apps": ["Google Chrome"], "frontmost_app": "Google Chrome", "window_title": "Google Chrome", "active_url": "https://www.youtube.com/"})
+    assert fr_yt is not None and "youtube.com/results" in fr_yt["url"], fr_yt
+    fr_gh = brain._try_fast_route("搜索 fastapi", 1, [], {"installed_apps": ["Google Chrome"], "frontmost_app": "Google Chrome", "window_title": "GitHub - Trending", "active_url": ""})
+    assert fr_gh is not None and fr_gh["url"] == "https://github.com/search?q=fastapi", fr_gh
+
+    # 2) Live orchestrator verification: Step 1 `wait` must NOT terminate as "无需额外操作"; must continue to Step 2
+    img = Image.new("RGB", (640, 360), color=(40, 40, 40))
+    img_path = "/tmp/test_step1_wait_frame.jpg"
+    img.save(img_path, format="JPEG", quality=75)
+
+    class MockStep1WaitVLLMHandler(BaseHTTPRequestHandler):
+        call_num = 0
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path.endswith("/models"):
+                body = json.dumps({"data": [{"id": "holo4-27b"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            MockStep1WaitVLLMHandler.call_num += 1
+            if MockStep1WaitVLLMHandler.call_num == 1:
+                content = json.dumps({"action": "wait", "seconds": 5.0}, ensure_ascii=False)
+            else:
+                content = json.dumps({"action": "done", "summary": "页面加载并完成"}, ensure_ascii=False)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            chunk1 = f"data: {json.dumps({'choices': [{'delta': {'content': content}}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(chunk1)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockStep1WaitVLLMHandler)
+    mock_port = mock_srv.server_address[1]
+    threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PY_DIR)
+    env["SKYDIVE_VLM_BACKEND"] = "vllm"
+    env["SKYDIVE_VLM_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+    env["SKYDIVE_VLM_MODEL"] = "holo4-27b"
+    env["SKYDIVE_FAST_GROUND"] = "0"
+    env["SKYDIVE_SKILL_CACHE"] = "0"
+    env["SKYDIVE_HEADLESS_WEB"] = "0"
+
+    proc = subprocess.Popen(
+        [sys.executable, str(PY_DIR / "orchestrator.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                if httpx.get("http://127.0.0.1:18762/status", timeout=1.5).status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("orchestrator failed to start for test_o_step1_wait_and_vlm_browser_context")
+
+        async def _run_wait_test() -> None:
+            host_ready = asyncio.Event()
+            executed_acts: list[dict[str, Any]] = []
+
+            async def mock_host() -> None:
+                async with websockets.connect("ws://127.0.0.1:18762/host") as ws:
+                    await ws.send(json.dumps({"type": "hello", "installed_apps": ["TestApp"]}))
+                    host_ready.set()
+                    while True:
+                        msg = json.loads(await ws.recv())
+                        mtype = msg.get("type")
+                        if mtype == "observe_request":
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "observe_response",
+                                        "request_id": msg["request_id"],
+                                        "screenshot_path": img_path,
+                                        "raw_screenshot_path": img_path,
+                                        "screenshot_b64": "",
+                                        "stream_active": True,
+                                        "frontmost_app": "TestApp",
+                                        "window_title": "TestWin",
+                                        "installed_apps": ["TestApp"],
+                                        "ui_elements": [],
+                                        "ocr_elements": [],
+                                    }
+                                )
+                            )
+                        elif mtype == "execute_action":
+                            executed_acts.append(msg.get("action") or {})
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "execute_result",
+                                        "request_id": msg["request_id"],
+                                        "result": {"ok": True, "settled": True},
+                                    }
+                                )
+                            )
+
+            host_task = asyncio.create_task(mock_host())
+            try:
+                await asyncio.wait_for(host_ready.wait(), timeout=5.0)
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    await client.post("http://127.0.0.1:18762/enqueue", json={"instruction": "等待测试页面加载完成后结束"})
+                    st_done: dict[str, Any] = {}
+                    for _ in range(120):
+                        st_done = (await client.get("http://127.0.0.1:18762/status")).json()
+                        if st_done.get("completed_history"):
+                            break
+                        await asyncio.sleep(0.05)
+                    hist = st_done.get("completed_history") or []
+                    assert hist, f"Task did not finish: {st_done}"
+                    t_res = hist[0]
+                    assert t_res["status"] == "completed", t_res
+                    assert t_res["summary"] == "页面加载并完成", t_res
+                    assert t_res["current_step"] >= 2, t_res
+                    assert executed_acts and executed_acts[0]["action"] == "wait", executed_acts
+                    assert executed_acts[0]["seconds"] == 1.5, f"Expected clamped wait=1.5s, got {executed_acts[0]}"
+            finally:
+                host_task.cancel()
+                try:
+                    await host_task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(_run_wait_test())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+    print("PASS: test_o_step1_wait_and_vlm_browser_context")
+
+
 if __name__ == "__main__":
     test_a_voice_filter()
     test_b_steering()
@@ -679,4 +1047,7 @@ if __name__ == "__main__":
     test_j_planner_slots_and_verbatim_guard()
     test_k_freefall_streaming_and_app_promotion()
     test_l_generic_prompt_and_batch_barrier()
+    test_m_browser_bridge_and_site_search()
+    test_n_browser_media_tiers()
+    test_o_step1_wait_and_vlm_browser_context()
     print("ALL LONG HORIZON TESTS PASSED")

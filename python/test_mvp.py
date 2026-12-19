@@ -4396,6 +4396,7 @@ def test_16_continuous_streaming_execution() -> None:
     env["SKYDIVE_SKILL_CACHE"] = "0"
     env["SKYDIVE_SKILL_CACHE_PATH"] = str(skill_path)
     env["SKYDIVE_CONTINUOUS_EXECUTION"] = "1"
+    env["SKYDIVE_BROWSER_BRIDGE"] = "0"
 
     proc = subprocess.Popen(
         [sys.executable, str(PY_DIR / "orchestrator.py")],

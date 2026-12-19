@@ -13,6 +13,11 @@ from urllib.parse import quote
 
 import httpx
 
+from browser_bridge import (
+    detect_site_from_text,
+    detect_site_from_url,
+    format_dom_snapshot_line,
+)
 from turbo_engine import (
     _EXPLICIT_WEB_SEARCH_MARKERS,
     _resolve_app_name,
@@ -57,6 +62,7 @@ You may output ONE action object, OR a micro-batch {"actions": [action1, action2
 Allowed actions:
 - {"action": "open_app", "name": "Antigravity"}
 - {"action": "open_url", "url": "https://..."}
+- {"action": "browser_media", "op": "seek", "seconds": 300} (or "op": "pause" / "play" / "play_first_video"; browser-native DOM/URL video control)
 - {"action": "click_id", "id": 12, "count": 1}
 - {"action": "hover", "id": 12}                                      (or {"action": "hover", "x": 400, "y": 300}; reveals hover-only buttons like play icons on song rows)
 - {"action": "right_click", "id": 12}                                (or {"action": "right_click", "x": 400, "y": 300})
@@ -81,6 +87,8 @@ Rules:
 - In click_id or type_text, "id" MUST strictly come from the UI Elements list (1..80). NEVER mistake episode numbers or webpage text numbers (e.g. "204", "72") for a SoM element id.
 - When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.
 - On a video watch page (e.g. YouTube/Bilibili) where the player is black/paused with a centered play icon ▶, click the exact center of the ▶ button OR press {"action": "hotkey", "keys": ["space"]} / ["k"] instead of clicking blank dark areas. Never repeat tiny +/-25px coordinate nudges on an unresponsive region.
+- On video search results, click an actual video thumbnail/title (rectangular preview with duration timestamp like 12:34), NOT a channel avatar/profile card or Subscribe button.
+- On browser video watch pages, prefer browser_media for timestamp seeking (seconds) or pausing/resuming playback; if it returns fallback_vlm: true, fall back to visual player controls or keyboard shortcuts.
 - When user asks to show/guide/point out where something is ("在哪", "指给我看", "教我怎么", "先别点"), output {"actions": [{"action": "annotate", "id": <id>, "label": "..."}, {"action": "done", "summary": "已标出位置"}]}.
 - When user asks a question about what is currently on screen without requesting any click/input (e.g. "现在是在暂停吗", "这是哪一集"), answer directly without clicking: {"action": "done", "summary": "<简洁中文回答>", "speak": true}.
 - If the utterance is obvious unrelated background chatter with no desktop control or screen-Q&A intent, output {"action": "done", "summary": "ignored_chatter", "ignored": true} without opening apps or clicking.
@@ -540,6 +548,13 @@ class VLMBrain:
                 act_desc = f"open_app {act.get('name', '')}"
             elif act_name == "open_url":
                 act_desc = f"open_url {str(act.get('url', ''))[:60]}"
+            elif act_name == "browser_media":
+                op = act.get("op", "")
+                if op == "seek":
+                    val = f"seconds={act.get('seconds')}" if act.get("seconds") is not None else f"delta={act.get('delta')}"
+                    act_desc = f"browser_media seek {val}"
+                else:
+                    act_desc = f"browser_media {op}"
             elif act_name == "hotkey":
                 keys = "+".join(str(k) for k in (act.get("keys") or []))
                 act_desc = f"hotkey {keys}"
@@ -565,6 +580,8 @@ class VLMBrain:
                 res_desc = "BLOCKED duplicate"
             elif res.get("uncertain_write") is True:
                 res_desc = f"uncertain_write (FAILED: {str(res.get('error', 'error'))[:50]})"
+            elif res.get("fallback_vlm") is True:
+                res_desc = "fallback_vlm"
             elif res.get("ok") is False:
                 res_desc = f"FAILED: {str(res.get('error', 'error'))[:60]}"
             elif res.get("screen_changed") is False:
@@ -693,6 +710,10 @@ class VLMBrain:
                 f'Prefer open_app("{cands[0]}") if it fits the user\'s intent (or Spotlight cmd+space); '
                 f"NEVER substitute an unrelated app.\n"
             )
+        active_url = str(screen_info.get("active_url", "") or "").strip()
+        active_url_line = f"Active URL: {active_url}\n" if active_url else ""
+        dom_line = format_dom_snapshot_line(screen_info.get("browser_dom"))
+        browser_dom_line = f"Browser DOM: {dom_line}\n" if dom_line else ""
         return (
             f"Installed Apps: {', '.join(selected_apps)}\n"
             f"User Task: {instruction}\n"
@@ -702,6 +723,8 @@ class VLMBrain:
             f"{ctx_block}"
             f"Current Step: {step_idx} | Capture Mode: {capture_mode}\n"
             f"Frontmost App: {frontmost} | Window Title: {win_title}\n"
+            f"{active_url_line}"
+            f"{browser_dom_line}"
             f"Progress Log (oldest first):\n{progress_log}\n\n"
             f"UI Elements (SoM IDs & 0..1000 coordinates relative to image):\n{ui_text}"
             f"{ocr_section}\n\n"
@@ -819,14 +842,21 @@ class VLMBrain:
                             return {"action": "done", "summary": f"已打开{site_name}"}
                     return None
                 win_title = str(screen_info.get("window_title", "")).lower()
+                active_url = str(screen_info.get("active_url", "") or "").strip()
                 explicit_web = any(w in inst.lower() for w in _EXPLICIT_WEB_SEARCH_MARKERS)
-                in_bili_win = ("bilibili" in win_title or "哔哩" in win_title) and not explicit_web
-                target_url = (
-                    f"https://search.bilibili.com/all?keyword={quote(query)}"
-                    if in_bili_win
-                    else f"https://www.bing.com/search?q={quote(query)}"
-                )
-                done_summary = f"已在 B 站打开搜索: {query}" if in_bili_win else f"已打开网页搜索: {query}"
+                site_match = None
+                if not explicit_web:
+                    if active_url:
+                        site_match = detect_site_from_url(active_url)
+                    if site_match is None and win_title:
+                        site_match = detect_site_from_text(win_title)
+                if site_match is not None:
+                    _, site_name, url_tpl = site_match
+                    target_url = url_tpl.format(q=quote(query))
+                    done_summary = f"已在 {site_name} 打开搜索: {query}"
+                else:
+                    target_url = f"https://www.bing.com/search?q={quote(query)}"
+                    done_summary = f"已打开网页搜索: {query}"
                 if step_idx == 1:
                     return {"action": "open_url", "url": target_url}
                 if step_idx == 2 and history and history[-1]["action"].get("action") == "open_url":
@@ -1223,11 +1253,17 @@ class VLMBrain:
             else ""
         )
         live_block = self._format_live_voice_block(live_voice_state)
+        active_url = str(screen_info.get("active_url", "") or "").strip()
+        active_url_line = f"Active URL: {active_url}\n" if active_url else ""
+        dom_line = format_dom_snapshot_line(screen_info.get("browser_dom"))
+        browser_dom_line = f"Browser DOM: {dom_line}\n" if dom_line else ""
         return (
             f"{steer_line}"
             f"{live_block}"
             f"Current Step: {step_idx} | Capture Mode: {capture_mode}\n"
             f"Frontmost App: {frontmost} | Window Title: {win_title}\n"
+            f"{active_url_line}"
+            f"{browser_dom_line}"
             f"Latest Action Result:\n{hist_str}\n\n"
             f"Updated UI Elements:\n{ui_text}"
             f"{ocr_section}\n\n"
