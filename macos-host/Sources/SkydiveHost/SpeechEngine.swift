@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import AudioToolbox
 import CoreAudio
@@ -33,30 +34,55 @@ struct VokieSpeechAvailabilityInfo: Sendable {
 
 final class SpeechEngine: @unchecked Sendable {
     private static let selectedMicDefaultsKey = "skydive.selectedMicUID"
+    static let voiceEngineDefaultsKey = "skydive.voiceEngineMode"
     private static weak var activeInstance: SpeechEngine?
 
     var onTranscript: ((String, Bool) -> Void)? {
         didSet {
             vokieAsr.onTranscript = onTranscript
+            localDuplexAsr.onTranscript = onTranscript
         }
     }
     var onAudioPacket160ms: ((Data) -> Void)?
     var onStatusChange: ((String) -> Void)? {
         didSet {
             vokieAsr.onStatusChange = onStatusChange
+            localDuplexAsr.onStatusChange = onStatusChange
         }
     }
+    var onLocalVAD: ((Double, Bool) -> Void)? {
+        didSet {
+            localDuplexAsr.onVADLevel = onLocalVAD
+        }
+    }
+    var onInstantCommandExecuted: ((String, String, Int) -> Void)? {
+        didSet {
+            localDuplexAsr.onInstantCommand = onInstantCommandExecuted
+        }
+    }
+    var suppressLocalInstantCommands: () -> Bool = { false } {
+        didSet {
+            localDuplexAsr.suppressInstantCommands = suppressLocalInstantCommands
+        }
+    }
+    var onVoiceEngineModeChanged: ((VoiceEngineMode) -> Void)?
     var onDevicesChanged: (([AudioInputDeviceInfo], String) -> Void)?
     var onOutputDevicesChanged: (([AudioOutputDeviceInfo]) -> Void)?
 
     private let connectRemoteAsr: Bool
     private let vokieAsr = VokieContinuousAsrManager()
+    private let localDuplexAsr = LocalFullDuplexAsrManager()
 
     private let audioEngineLock = NSRecursiveLock()
     private var engine: AVAudioEngine? = nil
     private var hasActiveInputTap: Bool = false
     private var pcmConverter: AVAudioConverter?
     private var monoFloatFormat: AVAudioFormat?
+    private var activeInputFormat: AVAudioFormat?
+    private var activeSampleRate: Double?
+    private var activeChannelCount: AVAudioChannelCount?
+    private var audioRunningSinceUptime: TimeInterval?
+    private var audioRestartCount: Int = 0
     private var reconfigureTask: Task<Void, Never>?
     private let targetPCMFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
@@ -70,9 +96,23 @@ final class SpeechEngine: @unchecked Sendable {
     private var isMuted = false
     private var isRunning = false
     private var manuallyStopped = false
+    private var pausedBySystemSleepOrLock = false
     private(set) var isAECEnabled = false
     private var selectedDeviceUID: String = UserDefaults.standard.string(forKey: SpeechEngine.selectedMicDefaultsKey) ?? ""
+    private var voiceEngineMode: VoiceEngineMode = {
+        if let saved = VoiceEngineMode.parse(UserDefaults.standard.string(forKey: SpeechEngine.voiceEngineDefaultsKey)) {
+            return saved
+        }
+        if let env = VoiceEngineMode.parse(ProcessInfo.processInfo.environment["SKYDIVE_VOICE_ENGINE"]) {
+            return env
+        }
+        return .vokie
+    }()
     private var configObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var screenLockObserver: NSObjectProtocol?
+    private var screenUnlockObserver: NSObjectProtocol?
     private var configRestartWorkItem: DispatchWorkItem?
     private let hwListenerQueue = DispatchQueue(label: "skydive.audio.hwlistener", qos: .userInitiated)
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
@@ -98,7 +138,175 @@ final class SpeechEngine: @unchecked Sendable {
 
     deinit {
         vokieAsr.stop()
+        localDuplexAsr.stop()
         uninstallAudioHardwareListeners()
+        uninstallSystemSleepAndLockObservers()
+    }
+
+    var currentVoiceEngineMode: VoiceEngineMode {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return voiceEngineMode
+    }
+
+    func selectVoiceEngineMode(_ mode: VoiceEngineMode) {
+        let (changed, wasRunning): (Bool, Bool) = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            if voiceEngineMode == mode {
+                return (false, isRunning)
+            }
+            voiceEngineMode = mode
+            UserDefaults.standard.set(mode.rawValue, forKey: Self.voiceEngineDefaultsKey)
+            return (true, isRunning)
+        }()
+        guard changed else { return }
+        onVoiceEngineModeChanged?(mode)
+        guard wasRunning else {
+            onStatusChange?("语音引擎已切换为 \(mode.shortLabel)")
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            self.vokieAsr.stop()
+            self.localDuplexAsr.stop()
+            if mode == .localDuplex {
+                let speechOK = await LocalFullDuplexAsrManager.requestSpeechAuthorization()
+                if !speechOK {
+                    self.onStatusChange?("未授予系统语音识别权限（请在系统设置→隐私与安全性→语音识别中开启）")
+                }
+            }
+            self.cleanupCurrentAudioEngine()
+            do {
+                let activeDeviceName = try self.mountAndStartAudioHardware(reason: "voice_mode_switch")
+                self.setEngineRunning(true)
+                self.startActiveAsrBackend(deviceName: activeDeviceName)
+            } catch {
+                fputs("[SpeechEngine] Voice mode switch failed: \(error)\n", stderr)
+                self.onStatusChange?("切换语音引擎失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func startActiveAsrBackend(deviceName: String) {
+        let mode = currentVoiceEngineMode
+        if mode == .localDuplex {
+            vokieAsr.stop()
+            let fmt: AVAudioFormat? = audioEngineLock.withLock { activeInputFormat }
+            if let fmt {
+                localDuplexAsr.start(inputFormat: fmt, deviceName: deviceName)
+            } else {
+                onStatusChange?("本机全双工语音初始化失败：缺少音频格式")
+            }
+        } else {
+            localDuplexAsr.stop()
+            if connectRemoteAsr {
+                onStatusChange?("正在连接 Vokie ASR (\(deviceName))...")
+                vokieAsr.start(deviceName: deviceName)
+            }
+        }
+    }
+
+    static let maxAudioRestarts = 6
+    static let audioRestartResetStableSeconds: TimeInterval = 3.0
+
+    static func shouldIgnoreBenignAudioConfigChange(
+        engineRunning: Bool,
+        currentSampleRate: Double,
+        currentChannelCount: AVAudioChannelCount,
+        activeSampleRate: Double?,
+        activeChannelCount: AVAudioChannelCount?
+    ) -> Bool {
+        guard engineRunning,
+              currentSampleRate > 0,
+              currentChannelCount > 0,
+              let activeSampleRate,
+              let activeChannelCount,
+              activeSampleRate > 0,
+              activeChannelCount > 0 else {
+            return false
+        }
+        return currentSampleRate == activeSampleRate && currentChannelCount == activeChannelCount
+    }
+
+    private func installSystemSleepAndLockObservers() {
+        guard sleepObserver == nil else { return }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        sleepObserver = wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemSuspend(reason: "sleep")
+        }
+        wakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemResume(reason: "wake")
+        }
+        let distCenter = DistributedNotificationCenter.default()
+        screenLockObserver = distCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemSuspend(reason: "screen_lock")
+        }
+        screenUnlockObserver = distCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemResume(reason: "screen_unlock")
+        }
+    }
+
+    private func uninstallSystemSleepAndLockObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let obs = sleepObserver { wsCenter.removeObserver(obs); sleepObserver = nil }
+        if let obs = wakeObserver { wsCenter.removeObserver(obs); wakeObserver = nil }
+        let distCenter = DistributedNotificationCenter.default()
+        if let obs = screenLockObserver { distCenter.removeObserver(obs); screenLockObserver = nil }
+        if let obs = screenUnlockObserver { distCenter.removeObserver(obs); screenUnlockObserver = nil }
+    }
+
+    private func handleSystemSuspend(reason: String) {
+        let shouldPause: Bool = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard isRunning && !manuallyStopped else { return false }
+            pausedBySystemSleepOrLock = true
+            return true
+        }()
+        guard shouldPause else { return }
+        fputs("[SpeechEngine] Suspending mic capture on \(reason)\n", stderr)
+        vokieAsr.stop()
+        localDuplexAsr.stop()
+        cleanupCurrentAudioEngine()
+    }
+
+    private func handleSystemResume(reason: String) {
+        let shouldResume: Bool = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard pausedBySystemSleepOrLock && !manuallyStopped else { return false }
+            pausedBySystemSleepOrLock = false
+            return isRunning
+        }()
+        guard shouldResume else { return }
+        fputs("[SpeechEngine] Resuming mic capture on \(reason)\n", stderr)
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, self.isEngineRunning, !self.isManuallyStopped else { return }
+            do {
+                let devName = try self.mountAndStartAudioHardware(reason: reason)
+                self.startActiveAsrBackend(deviceName: devName)
+            } catch {
+                fputs("[SpeechEngine] Resume after \(reason) failed: \(error)\n", stderr)
+            }
+        }
     }
 
     var isManuallyStopped: Bool {
@@ -522,9 +730,17 @@ final class SpeechEngine: @unchecked Sendable {
         guard let activeEngine = engine else {
             hasActiveInputTap = false
             isAECEnabled = false
+            activeInputFormat = nil
+            activeSampleRate = nil
+            activeChannelCount = nil
+            audioRunningSinceUptime = nil
             return
         }
         engine = nil
+        activeInputFormat = nil
+        activeSampleRate = nil
+        activeChannelCount = nil
+        audioRunningSinceUptime = nil
         if hasActiveInputTap {
             Self.safeRemoveInputTap(on: activeEngine)
             hasActiveInputTap = false
@@ -557,6 +773,9 @@ final class SpeechEngine: @unchecked Sendable {
             throw NSError(domain: "SpeechEngine", code: 4, userInfo: [NSLocalizedDescriptionKey: "Cannot create PCM converter"])
         }
         updateAudioConverters(monoFormat: monoFmt, pcmConverter: pcmConv)
+        activeInputFormat = hwFormat
+        activeSampleRate = hwFormat.sampleRate
+        activeChannelCount = hwFormat.channelCount
 
         Self.safeRemoveInputTap(on: targetEngine)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
@@ -569,6 +788,9 @@ final class SpeechEngine: @unchecked Sendable {
         audioEngineLock.lock()
         self.engine = newEng
         self.hasActiveInputTap = true
+        self.audioRunningSinceUptime = ProcessInfo.processInfo.systemUptime
+        let mountedRate = self.activeSampleRate
+        let mountedChannels = self.activeChannelCount
         audioEngineLock.unlock()
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -588,6 +810,16 @@ final class SpeechEngine: @unchecked Sendable {
 
             guard running else { return }
             if (mounting || now < suppressUntil) && newEng.isRunning {
+                return
+            }
+            let currentFmt = newEng.inputNode.outputFormat(forBus: 0)
+            if newSig == prevSig && Self.shouldIgnoreBenignAudioConfigChange(
+                engineRunning: newEng.isRunning,
+                currentSampleRate: currentFmt.sampleRate,
+                currentChannelCount: currentFmt.channelCount,
+                activeSampleRate: mountedRate,
+                activeChannelCount: mountedChannels
+            ) {
                 return
             }
             if !newEng.isRunning || newSig != prevSig {
@@ -630,7 +862,9 @@ final class SpeechEngine: @unchecked Sendable {
         let resolvedID: AudioDeviceID = matched?.id ?? defaultID
         let resolvedName = matched?.name ?? "系统默认"
 
-        if selUID.isEmpty {
+        // Local Full-Duplex mode disables VPIO voice processing (pure AUHAL) to prevent macOS audio reconnect loops.
+        let useVPIO = selUID.isEmpty && currentVoiceEngineMode == .vokie
+        if useVPIO {
             // Mode A: System default — try VPIO without overriding CurrentDevice
             let vpioEng = AVAudioEngine()
             configureVoiceProcessingIfSupported(on: vpioEng.inputNode)
@@ -784,12 +1018,20 @@ final class SpeechEngine: @unchecked Sendable {
     }
 
     func commitUtterance() {
-        vokieAsr.commitUtterance()
+        if currentVoiceEngineMode == .localDuplex {
+            localDuplexAsr.commitUtterance()
+        } else {
+            vokieAsr.commitUtterance()
+        }
     }
 
     func prepareFinalize(quietMarginSec: Double = 0.16) {
-        _ = quietMarginSec
-        vokieAsr.prepareFinalize()
+        if currentVoiceEngineMode == .localDuplex {
+            localDuplexAsr.prepareFinalize(quietDuration: quietMarginSec)
+        } else {
+            _ = quietMarginSec
+            vokieAsr.prepareFinalize()
+        }
     }
 
     private func configureVoiceProcessingIfSupported(on inputNode: AVAudioInputNode) {
@@ -1170,21 +1412,28 @@ final class SpeechEngine: @unchecked Sendable {
         let alreadyRunning = beginStartStateUpdate()
         guard !alreadyRunning else { return }
 
+        if currentVoiceEngineMode == .localDuplex {
+            _ = await LocalFullDuplexAsrManager.requestSpeechAuthorization()
+        }
+        audioRestartCount = 0
         let activeDeviceName = try mountAndStartAudioHardware(reason: "start")
         installAudioHardwareListeners()
+        installSystemSleepAndLockObservers()
         setEngineRunning(true)
 
-        if connectRemoteAsr {
-            onStatusChange?("正在连接 Vokie ASR (\(activeDeviceName))...")
-            vokieAsr.start(deviceName: activeDeviceName)
-        }
+        startActiveAsrBackend(deviceName: activeDeviceName)
         onDevicesChanged?(Self.listInputDevices(), currentSelectedDeviceUID)
         onOutputDevicesChanged?(Self.listOutputDevices())
+        onVoiceEngineModeChanged?(currentVoiceEngineMode)
     }
 
     private func scheduleAudioReconfigure() {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
         let running = isRunning
+        if let since = audioRunningSinceUptime, (nowUptime - since) >= Self.audioRestartResetStableSeconds {
+            audioRestartCount = 0
+        }
         configRestartWorkItem?.cancel()
         configRestartWorkItem = nil
         reconfigureTask?.cancel()
@@ -1193,8 +1442,17 @@ final class SpeechEngine: @unchecked Sendable {
             stateLock.unlock()
             return
         }
+        audioRestartCount += 1
+        let restarts = audioRestartCount
+        if restarts > Self.maxAudioRestarts {
+            reconfigureTask = nil
+            stateLock.unlock()
+            fputs("[SpeechEngine] Audio restart cap reached (\(Self.maxAudioRestarts)); pausing auto-reconfigure\n", stderr)
+            onStatusChange?("音频设备频繁变动，已暂停自动重连（可点击重新开始）")
+            return
+        }
         let task = Task<Void, Never> { [weak self] in
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled else { return }
             await self?.reconfigureAudioInputAsync()
         }
@@ -1209,7 +1467,9 @@ final class SpeechEngine: @unchecked Sendable {
         do {
             let activeDeviceName = try mountAndStartAudioHardware(reason: "reconfigure")
             setEngineRunning(true)
-            if connectRemoteAsr {
+            if currentVoiceEngineMode == .localDuplex {
+                startActiveAsrBackend(deviceName: activeDeviceName)
+            } else if connectRemoteAsr {
                 vokieAsr.updateDeviceName(activeDeviceName)
             } else {
                 onStatusChange?("音频设备已切换至 \(activeDeviceName)")
@@ -1224,8 +1484,13 @@ final class SpeechEngine: @unchecked Sendable {
 
     func stop(manual: Bool = true) {
         let wasRunning = beginStopStateUpdate(manual: manual)
+        stateLock.lock()
+        pausedBySystemSleepOrLock = false
+        stateLock.unlock()
         uninstallAudioHardwareListeners()
+        uninstallSystemSleepAndLockObservers()
         vokieAsr.stop()
+        localDuplexAsr.stop()
         guard wasRunning else { return }
         cleanupCurrentAudioEngine()
     }
@@ -1342,6 +1607,11 @@ final class SpeechEngine: @unchecked Sendable {
     private func processAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         let snap = snapshotAudioProcessingState()
         if snap.muted || snap.manuallyStopped {
+            return
+        }
+
+        if currentVoiceEngineMode == .localDuplex {
+            localDuplexAsr.appendAudioBuffer(buffer)
             return
         }
 

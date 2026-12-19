@@ -10,6 +10,8 @@ final class HostAppController: NSObject, NSApplicationDelegate {
     private let urlSession = URLSession(configuration: .default)
     private var isConnected = false
     private var reconnectScheduled = false
+    private let aiRunningLock = NSLock()
+    private var aiRunningSnapshot = false
 
     init(wsURL: URL) {
         self.wsURL = wsURL
@@ -101,6 +103,11 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         OverlayHUD.shared.onSelectOutputSpeaker = { uid in
             _ = SpeechEngine.setSystemOutputDevice(uid: uid)
         }
+        OverlayHUD.shared.onSelectVoiceEngine = { [weak self] mode in
+            self?.speechEngine.selectVoiceEngineMode(mode)
+            self?.sendJSON(["type": "set_mode", "voice_engine": mode.rawValue])
+        }
+        OverlayHUD.shared.updateVoiceEngineMode(speechEngine.currentVoiceEngineMode)
     }
 
     private func refreshPermissionsAndStartSpeech() async {
@@ -129,15 +136,52 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             }
         }
 
-        speechEngine.onTranscript = { text, isFinal in
+        speechEngine.onTranscript = { [weak self] text, isFinal in
+            guard let self else { return }
+            let mode = self.speechEngine.currentVoiceEngineMode
             Task { @MainActor in
                 OverlayHUD.shared.updateTranscript(text)
             }
             self.sendJSON([
                 "type": "asr",
                 "text": text,
-                "is_final": isFinal
+                "is_final": isFinal,
+                "engine": mode.rawValue,
+                "endpoint_final": isFinal && mode == .localDuplex
             ])
+        }
+
+        speechEngine.onLocalVAD = { prob, inSpeech in
+            Task { @MainActor in
+                OverlayHUD.shared.updateVAD(speechProb: prob, inSpeech: inSpeech)
+            }
+        }
+
+        speechEngine.onInstantCommandExecuted = { [weak self] text, label, elapsedMs in
+            Task { @MainActor in
+                OverlayHUD.shared.updateTranscript("⚡️ \(label) (\(elapsedMs)ms)")
+                OverlayHUD.shared.playFeedbackSound("done")
+            }
+            self?.sendJSON([
+                "type": "instant_executed",
+                "text": text,
+                "label": label,
+                "elapsed_ms": elapsedMs
+            ])
+        }
+
+        speechEngine.suppressLocalInstantCommands = { [weak self] in
+            guard let self else { return false }
+            self.aiRunningLock.lock()
+            defer { self.aiRunningLock.unlock() }
+            return self.aiRunningSnapshot
+        }
+
+        speechEngine.onVoiceEngineModeChanged = { [weak self] mode in
+            Task { @MainActor in
+                OverlayHUD.shared.updateVoiceEngineMode(mode)
+            }
+            self?.sendJSON(["type": "set_mode", "voice_engine": mode.rawValue])
         }
 
         speechEngine.onAudioPacket160ms = { [weak self] chunk in
@@ -198,7 +242,8 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         sendJSON([
             "type": "hello",
             "installed_apps": ScreenObserver.shared.installedApps,
-            "capabilities": ["browser_control"]
+            "capabilities": ["browser_control", "scroll_until", "voice_engine_switch"],
+            "voice_engine": speechEngine.currentVoiceEngineMode.rawValue
         ])
         Task { @MainActor [weak self] in
             if OverlayHUD.shared.isStopped {
@@ -278,10 +323,22 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 }
             }
 
+        case "set_voice_engine":
+            if let raw = json["voice_engine"] as? String,
+               let mode = VoiceEngineMode.parse(raw) {
+                speechEngine.selectVoiceEngineMode(mode)
+                Task { @MainActor in
+                    OverlayHUD.shared.updateVoiceEngineMode(mode)
+                }
+            }
+
         case "hud_state":
             let speechProb = json["speech_prob"] as? Double ?? 0.0
             let inSpeech = json["in_speech"] as? Bool ?? false
             let running = json["running_task"] as? String
+            aiRunningLock.lock()
+            aiRunningSnapshot = (running != nil && !running!.isEmpty)
+            aiRunningLock.unlock()
             let stepText = json["step_text"] as? String
             let queuedCount = json["queued_count"] as? Int ?? 0
             let queuedPreview = json["queued_preview"] as? [String] ?? []
@@ -291,14 +348,21 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             let cursorless = json["cursorless"] as? Bool ?? false
             let dryRun = json["dry_run"] as? Bool ?? false
             let continuousExecution = json["continuous_execution"] as? Bool ?? true
+            let voiceEngineRaw = json["voice_engine"] as? String
             let micOK = speechEngine.hasMicrophonePermission()
             let screenOK = ScreenObserver.shared.hasScreenCapturePermission()
             let axOK = ActionExecutor.shared.hasAccessibilityPermission()
+            let isLocalVoice = speechEngine.currentVoiceEngineMode == .localDuplex
 
             Task { @MainActor in
                 OverlayHUD.shared.updatePermissions(mic: micOK, screen: screenOK, ax: axOK)
-                OverlayHUD.shared.updateVAD(speechProb: speechProb, inSpeech: inSpeech)
+                if !isLocalVoice {
+                    OverlayHUD.shared.updateVAD(speechProb: speechProb, inSpeech: inSpeech)
+                }
                 OverlayHUD.shared.updateVoiceprint(enrolled: vpEnrolled, armed: vpArmed)
+                if let raw = voiceEngineRaw, let mode = VoiceEngineMode.parse(raw) {
+                    OverlayHUD.shared.updateVoiceEngineMode(mode)
+                }
                 OverlayHUD.shared.updateModes(
                     cursorless: cursorless,
                     dryRun: dryRun,
@@ -458,6 +522,23 @@ func runSelfTest() -> Never {
         let switchOK = await SpeechEngine.verifyMicSwitchPipelineRebuild()
         let trueStopOK = await SpeechEngine.verifyTrueStopAndResume()
         let vokieAsrOK = SpeechEngine.verifyVokieAsrStack()
+        let localDuplexOK = LocalFullDuplexAsrManager.verifyLocalDuplexStack()
+        let benignAudioGuardOK = (
+            SpeechEngine.shouldIgnoreBenignAudioConfigChange(
+                engineRunning: true,
+                currentSampleRate: 48000,
+                currentChannelCount: 1,
+                activeSampleRate: 48000,
+                activeChannelCount: 1
+            )
+            && !SpeechEngine.shouldIgnoreBenignAudioConfigChange(
+                engineRunning: true,
+                currentSampleRate: 44100,
+                currentChannelCount: 1,
+                activeSampleRate: 48000,
+                activeChannelCount: 1
+            )
+        )
         let bounds = CGDisplayBounds(CGMainDisplayID())
         let somTest = ScreenObserver.shared.testSyntheticSoM()
 
@@ -709,6 +790,8 @@ func runSelfTest() -> Never {
             "staleObservationGuardPassed": staleObservationGuardPassed,
             "popupWindowRejectionPassed": popupWindowRejectionPassed,
             "browserBridgeFilteringPassed": browserBridgeFilteringPassed,
+            "localDuplexStackPassed": localDuplexOK,
+            "benignAudioGuardPassed": benignAudioGuardOK,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -740,6 +823,8 @@ func runSelfTest() -> Never {
             && staleObservationGuardPassed
             && popupWindowRejectionPassed
             && browserBridgeFilteringPassed
+            && localDuplexOK
+            && benignAudioGuardOK
         ) ? 0 : 1
         sem.signal()
     }

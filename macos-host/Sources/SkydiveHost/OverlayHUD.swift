@@ -25,6 +25,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     var onToggleContinuousExecution: ((Bool) -> Void)?
     var onSelectMicrophone: ((String) -> Void)?
     var onSelectOutputSpeaker: ((String) -> Void)?
+    var onSelectVoiceEngine: ((VoiceEngineMode) -> Void)?
 
     private var panel: NSPanel!
     private var vadDot: NSView!
@@ -41,13 +42,15 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     private var isMuted = false
     private(set) var isStopped = false
-    private var isAIRunningTask = false
+    private(set) var isAIRunningTask = false
     private var isCursorless = false
     private var isDryRun = false
     private var isContinuousExecution = true
+    private var currentVoiceEngineMode: VoiceEngineMode = .vokie
     private var statusItem: NSStatusItem?
     private var micSubmenu: NSMenu?
     private var speakerSubmenu: NSMenu?
+    private var voiceEngineSubmenu: NSMenu?
     private var cursorlessMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
     private var continuousMenuItem: NSMenuItem?
@@ -143,6 +146,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         speakerMenuItem.submenu = spkSub
         menu.addItem(speakerMenuItem)
         speakerSubmenu = spkSub
+
+        let voiceEngineMenuItem = NSMenuItem(title: "语音引擎 (ASR)", action: nil, keyEquivalent: "")
+        let veSub = NSMenu(title: "语音引擎 (ASR)")
+        voiceEngineMenuItem.submenu = veSub
+        menu.addItem(voiceEngineMenuItem)
+        voiceEngineSubmenu = veSub
+        rebuildVoiceEngineSubmenu()
 
         menu.addItem(NSMenuItem.separator())
 
@@ -496,6 +506,38 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
     @objc private func handleSpeakerMenuItemSelected(_ sender: NSMenuItem) {
         let uid = (sender.representedObject as? String) ?? ""
         onSelectOutputSpeaker?(uid)
+    }
+
+    @objc private func handleVoiceEngineMenuItemSelected(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = VoiceEngineMode.parse(raw) else { return }
+        updateVoiceEngineMode(mode)
+        onSelectVoiceEngine?(mode)
+    }
+
+    private func rebuildVoiceEngineSubmenu() {
+        guard let sub = voiceEngineSubmenu else { return }
+        sub.removeAllItems()
+        let entries: [(VoiceEngineMode, String)] = [
+            (.vokie, "☁️ Vokie 云端语音 (QUIC + JEV)"),
+            (.localDuplex, "⚡️ 本机全双工语音 (macOS 端侧)")
+        ]
+        for (mode, title) in entries {
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(handleVoiceEngineMenuItemSelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (mode == currentVoiceEngineMode) ? .on : .off
+            sub.addItem(item)
+        }
+    }
+
+    func updateVoiceEngineMode(_ mode: VoiceEngineMode) {
+        currentVoiceEngineMode = mode
+        rebuildVoiceEngineSubmenu()
     }
 
     func updateOutputSpeakers(_ devices: [AudioOutputDeviceInfo]) {

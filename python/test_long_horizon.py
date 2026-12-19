@@ -1237,6 +1237,63 @@ def test_q_generic_link_href_and_site_home_preflight() -> None:
     print("PASS: test_q_generic_link_href_and_site_home_preflight")
 
 
+def test_r_voice_engine_switch_scroll_until_and_traces() -> None:
+    import orchestrator
+    from fastapi.testclient import TestClient
+
+    # 1) normalize_voice_engine
+    assert orchestrator.normalize_voice_engine("vokie") == "vokie"
+    assert orchestrator.normalize_voice_engine("local") == "local_duplex"
+    assert orchestrator.normalize_voice_engine("local_duplex") == "local_duplex"
+    assert orchestrator.normalize_voice_engine("apple") == "local_duplex"
+    assert orchestrator.normalize_voice_engine(None) == "vokie"
+
+    # 2) scroll_until formatting & stale observation collapsing in VLMBrain._format_progress_log
+    hist = [
+        {
+            "step": 1,
+            "action": {"action": "click_id", "id": 10},
+            "ui_elements": [{"id": 10, "text": "旧步骤按钮"}],
+            "result": {"ok": True},
+        },
+        {
+            "step": 2,
+            "action": {"action": "scroll_until", "query": "第10集", "direction": "down"},
+            "ui_elements": [],
+            "result": {"ok": True, "detail": "scroll_until found '第10集' as #22 after 2 scroll(s)"},
+        },
+        {
+            "step": 3,
+            "action": {"action": "click_id", "id": 22},
+            "ui_elements": [{"id": 22, "text": "第10集"}],
+            "result": {"ok": True},
+        },
+    ]
+    log = VLMBrain._format_progress_log(hist)
+    assert 'scroll_until "第10集" (down)' in log, log
+    assert '"第10集"' in log, log
+    # Step 1 (>2 turns behind last) is collapsed without looking up verbose ui_elements
+    assert "旧步骤按钮" not in log, log
+
+    # 3) /mode switches voice_engine, /status & /traces reflect it
+    prev_engine = orchestrator.state.voice_engine
+    try:
+        client = TestClient(orchestrator.app)
+        resp = client.post("/mode", json={"voice_engine": "local_duplex"})
+        assert resp.status_code == 200 and resp.json()["voice_engine"] == "local_duplex", resp.text
+        st = client.get("/status").json()
+        assert st["voice_engine"] == "local_duplex", st
+        tr = client.get("/traces?limit=10").json()
+        assert tr["voice_engine"] == "local_duplex"
+        assert any(e.get("stage") == "voice_engine_switch" for e in tr["events"]), tr
+        resp2 = client.post("/mode", json={"voice_engine": "vokie"})
+        assert resp2.status_code == 200 and resp2.json()["voice_engine"] == "vokie"
+    finally:
+        orchestrator.state.voice_engine = prev_engine
+
+    print("PASS: test_r_voice_engine_switch_scroll_until_and_traces")
+
+
 if __name__ == "__main__":
     test_a_voice_filter()
     test_b_steering()
@@ -1255,4 +1312,5 @@ if __name__ == "__main__":
     test_o_step1_wait_and_vlm_browser_context()
     test_p_async_browser_media_and_host_rpc_wiring()
     test_q_generic_link_href_and_site_home_preflight()
+    test_r_voice_engine_switch_scroll_until_and_traces()
     print("ALL LONG HORIZON TESTS PASSED")

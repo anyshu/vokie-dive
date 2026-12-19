@@ -73,6 +73,7 @@ Allowed actions:
 - {"action": "click_text", "text": "播放", "index": 0}
 - {"action": "hotkey", "keys": ["cmd", "l"]}
 - {"action": "scroll", "dy": -300}
+- {"action": "scroll_until", "query": "目标文字", "direction": "down", "max_scrolls": 6}  (atomically scrolls until matching text appears on screen, avoiding multi-turn scroll loops)
 - {"action": "wait", "seconds": 1.0}
 - {"action": "save_note", "text": "提取到的网页/屏幕关键信息"}     (saves text into Scratchpad for reuse across tasks)
 - {"action": "done", "summary": "已完成", "note": "可选：保存到Scratchpad供后续任务使用的信息"}
@@ -534,7 +535,10 @@ class VLMBrain:
             step_num = h.get("step", idx + 1)
             act = h.get("action") or {}
             act_name = str(act.get("action") or "unknown")
-            ui_els = h.get("ui_elements") or []
+            # Collapse older history turns (>2 turns behind) into ultra-compact summaries
+            # (adapted from BestWay observation collapsing) to keep long-horizon prompts lean.
+            is_stale_turn = idx < max(0, last_idx - 1)
+            ui_els = [] if is_stale_turn else (h.get("ui_elements") or [])
 
             if act_name == "click_id":
                 tid = act.get("id")
@@ -563,6 +567,8 @@ class VLMBrain:
                 act_desc = f"hotkey {keys}"
             elif act_name == "scroll":
                 act_desc = f"scroll dy={act.get('dy', 0)}"
+            elif act_name == "scroll_until":
+                act_desc = f'scroll_until "{str(act.get("query", ""))[:24]}" ({act.get("direction", "down")})'
             elif act_name == "drag":
                 act_desc = f"drag ({act.get('x1', 0)},{act.get('y1', 0)})->({act.get('x2', 0)},{act.get('y2', 0)})"
             elif act_name == "wait":

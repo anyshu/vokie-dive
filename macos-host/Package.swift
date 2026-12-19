@@ -14,11 +14,13 @@ let package = Package(
             name: "SkydiveHost",
             path: "Sources/SkydiveHost",
             linkerSettings: [
+                .linkedFramework("Accelerate"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("Network"),
                 .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Speech"),
                 .linkedFramework("Vision"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("CoreGraphics"),

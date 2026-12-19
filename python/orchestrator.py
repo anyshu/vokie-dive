@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import os
+from pathlib import Path
 import re
 import time
 import uuid
@@ -184,6 +185,8 @@ class OrchestratorState:
 
         # Continuous Streaming Execution (live session while speaking)
         self.continuous_execution: bool = os.environ.get("SKYDIVE_CONTINUOUS_EXECUTION", "1") != "0"
+        self.voice_engine: str = normalize_voice_engine(os.environ.get("SKYDIVE_VOICE_ENGINE"))
+        self.trace_events: list[dict[str, Any]] = []
         self.live_session_task: TaskItem | None = None
         self.live_session_turns: list[str] = []
         self.live_session_steer_notes: list[str] = []
@@ -196,6 +199,45 @@ class OrchestratorState:
         self.last_browser_context: dict[str, Any] = {}
 
 
+def normalize_voice_engine(raw: str | None) -> str:
+    norm = (raw or "").strip().lower()
+    if norm in ("local", "local_duplex", "local-duplex", "apple", "native", "macos", "duplex"):
+        return "local_duplex"
+    return "vokie"
+
+
+TRACE_JSONL_PATH = Path(os.environ.get("SKYDIVE_TRACE_JSONL", "/tmp/skydive_trace.jsonl"))
+
+
+def record_trace_event(
+    stage: str,
+    run_id: str = "",
+    detail: str = "",
+    elapsed_ms: int | float | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    evt: dict[str, Any] = {
+        "ts": round(time.time(), 3),
+        "stage": stage,
+        "run_id": run_id,
+        "voice_engine": state.voice_engine,
+        "detail": detail[:200],
+    }
+    if elapsed_ms is not None:
+        evt["elapsed_ms"] = round(float(elapsed_ms), 1)
+    if extra:
+        evt.update(extra)
+    state.trace_events.append(evt)
+    if len(state.trace_events) > 200:
+        del state.trace_events[:-200]
+    try:
+        with TRACE_JSONL_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(evt, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    return evt
+
+
 state = OrchestratorState()
 
 
@@ -204,6 +246,7 @@ def snapshot_dict() -> dict[str, Any]:
         "jev_connected": state.jev_ws is not None,
         "host_connected": state.host_ws is not None,
         "vlm_backend": brain.backend,
+        "voice_engine": state.voice_engine,
         "speech_prob": state.speech_prob,
         "in_speech": state.in_speech,
         "live_transcript": state.current_utterance_text,
@@ -251,7 +294,7 @@ def _should_abort_batch_after_click(
 DRY_RUN_INTERCEPTED_ACTIONS = (
     "click_id", "click", "click_text", "right_click", "drag", "hover",
     "type_text", "hotkey", "open_app", "open_url", "browser_media",
-    "system_volume", "scroll", "window_tile",
+    "system_volume", "scroll", "scroll_until", "window_tile",
 )
 
 
@@ -455,6 +498,7 @@ async def broadcast_hud_state(force: bool = False) -> None:
             "cursorless": state.cursorless,
             "dry_run": state.dry_run,
             "continuous_execution": state.continuous_execution,
+            "voice_engine": state.voice_engine,
             "listening_paused": state.listening_paused,
         }
     )
@@ -481,6 +525,7 @@ async def enqueue_task(instruction: str, source: str = "voice") -> TaskItem:
     )
     state.queued_items.append(item)
     await state.task_queue.put(item)
+    record_trace_event("enqueue", run_id=item.id, detail=item.instruction, extra={"source": source})
     print(f"[orchestrator] Enqueued task {item.id} ({source}): {item.instruction}", flush=True)
     await send_host_json({"type": "feedback_sound", "kind": "enqueued"})
     await broadcast_hud_state(force=True)
@@ -1154,6 +1199,8 @@ def format_step_label(step_idx: int, action_obj: dict[str, Any]) -> str:
         return f"Step {step_idx}: 快捷键 {'+'.join(str(k) for k in action_obj.get('keys', []))}"
     if act == "scroll":
         return f"Step {step_idx}: 滚动"
+    if act == "scroll_until":
+        return f"Step {step_idx}: 滚动查找「{action_obj.get('query', '')}」"
     if act == "system_volume":
         return f"Step {step_idx}: 调节系统音量"
     if act == "window_tile":
@@ -3514,6 +3561,16 @@ async def get_metrics() -> dict[str, Any]:
     return metrics_dict()
 
 
+@app.get("/traces")
+async def get_traces(limit: int = 50) -> dict[str, Any]:
+    n = max(1, min(200, int(limit)))
+    return {
+        "voice_engine": state.voice_engine,
+        "trace_path": str(TRACE_JSONL_PATH),
+        "events": state.trace_events[-n:],
+    }
+
+
 class EnqueueBody(BaseModel):
     instruction: str
     source: str = "api"
@@ -3559,6 +3616,7 @@ class ModeBody(BaseModel):
     cursorless: bool | None = None
     dry_run: bool | None = None
     continuous_execution: bool | None = None
+    voice_engine: str | None = None
 
 
 @app.post("/mode")
@@ -3569,12 +3627,19 @@ async def post_mode(body: ModeBody) -> dict[str, Any]:
         state.dry_run = bool(body.dry_run)
     if body.continuous_execution is not None:
         state.continuous_execution = bool(body.continuous_execution)
+    if body.voice_engine is not None:
+        new_engine = normalize_voice_engine(body.voice_engine)
+        if new_engine != state.voice_engine:
+            state.voice_engine = new_engine
+            await send_host_json({"type": "set_voice_engine", "voice_engine": new_engine})
+            record_trace_event("voice_engine_switch", detail=new_engine)
     await broadcast_hud_state(force=True)
     return {
         "ok": True,
         "cursorless": state.cursorless,
         "dry_run": state.dry_run,
         "continuous_execution": state.continuous_execution,
+        "voice_engine": state.voice_engine,
     }
 
 
@@ -3642,18 +3707,38 @@ async def host_ws(ws: WebSocket) -> None:
                     if isinstance(apps, list):
                         state.installed_apps = [str(a) for a in apps]
                     state.host_capabilities = {str(c) for c in (data.get("capabilities") or [])}
+                    if data.get("voice_engine"):
+                        state.voice_engine = normalize_voice_engine(str(data["voice_engine"]))
+                    await broadcast_hud_state(force=True)
+                elif mtype == "instant_executed":
+                    inst_text = str(data.get("text", "")).strip()
+                    inst_label = str(data.get("label", "")).strip()
+                    elapsed_ms = data.get("elapsed_ms")
+                    record_trace_event(
+                        "instant",
+                        detail=f"{inst_label}: {inst_text}" if inst_label else inst_text,
+                        elapsed_ms=elapsed_ms if isinstance(elapsed_ms, (int, float)) else None,
+                    )
+                    async with state.utterance_lock:
+                        state.current_utterance_text = ""
+                        state.last_asr_is_final = False
                     await broadcast_hud_state(force=True)
                 elif mtype == "asr":
                     if state.listening_paused:
                         continue
                     text = str(data.get("text", ""))
                     is_final = bool(data.get("is_final", False))
+                    endpoint_final = bool(data.get("endpoint_final", False))
+                    if data.get("engine"):
+                        state.voice_engine = normalize_voice_engine(str(data["engine"]))
                     cleaned = normalize_command(text)
                     if (time.monotonic() - state.last_stop_ts) < 0.75 and cleaned not in STOP_COMMANDS:
                         continue
                     state.current_utterance_text = text
                     state.last_asr_is_final = is_final
                     state.last_asr_change_ts = time.monotonic()
+                    if is_final and text.strip():
+                        record_trace_event("asr_final", detail=text.strip(), extra={"endpoint_final": endpoint_final})
                     if state.running_task is not None and cleaned in STOP_COMMANDS:
                         await commit_utterance("instant_stop")
                     elif (
@@ -3663,6 +3748,8 @@ async def host_ws(ws: WebSocket) -> None:
                         and cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES
                     ):
                         await commit_utterance("instant_abandon")
+                    elif endpoint_final and text.strip():
+                        await commit_utterance("local_duplex_endpoint")
                     elif (
                         state.pending_jev_turn_until > 0.0
                         and time.monotonic() <= state.pending_jev_turn_until
@@ -3750,6 +3837,8 @@ async def host_ws(ws: WebSocket) -> None:
                         state.dry_run = bool(data["dry_run"])
                     if data.get("continuous_execution") is not None:
                         state.continuous_execution = bool(data["continuous_execution"])
+                    if data.get("voice_engine") is not None:
+                        state.voice_engine = normalize_voice_engine(str(data["voice_engine"]))
                     await broadcast_hud_state(force=True)
                 elif mtype in ("observe_response", "execute_result", "browser_control_result"):
                     req_id = str(data.get("request_id", ""))

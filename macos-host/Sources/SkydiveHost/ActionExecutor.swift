@@ -199,6 +199,13 @@ final class ActionExecutor {
             let dx = Int32(numberValue(actionDict["dx"]) ?? 0.0)
             result = scroll(dx: dx, dy: dy)
 
+        case "scroll_until":
+            let query = (actionDict["query"] as? String ?? actionDict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let direction = (actionDict["direction"] as? String ?? "down").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let amount = Int32(max(120, min(1200, Int(numberValue(actionDict["amount"]) ?? 420.0))))
+            let maxScrolls = max(1, min(12, Int(numberValue(actionDict["max_scrolls"]) ?? 6.0)))
+            result = await scrollUntil(query: query, direction: direction, amount: amount, maxScrolls: maxScrolls)
+
         case "system_volume":
             let mute = actionDict["mute"] as? Bool
             let delta = numberValue(actionDict["delta"]).map { Int($0.rounded()) }
@@ -223,7 +230,7 @@ final class ActionExecutor {
         let mutatingActions: Set<String> = [
             "open_app", "open_url", "click", "click_id", "click_text",
             "hover", "right_click", "drag", "type_text", "hotkey",
-            "scroll", "system_volume", "window_tile"
+            "scroll", "scroll_until", "system_volume", "window_tile"
         ]
         if mutatingActions.contains(action) {
             ScreenObserver.shared.invalidateObservationCache()
@@ -500,7 +507,11 @@ final class ActionExecutor {
             return abortedResult()
         }
         let src = makeAIEventSource()
-        try? await Task.sleep(nanoseconds: 12_000_000)
+        // Explicit hover settle before click (prevents missed clicks on Chromium/Electron hover-revealed targets)
+        postAIEvent(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() ?? ""
+        let isChromiumOrElectron = frontBundle.contains("chrome") || frontBundle.contains("chromium") || frontBundle.contains("edge") || frontBundle.contains("brave") || frontBundle.contains("arc") || frontBundle.contains("dia") || frontBundle.contains("electron") || frontBundle.contains("vscode") || frontBundle.contains("cursor")
+        try? await Task.sleep(nanoseconds: isChromiumOrElectron ? 35_000_000 : 14_000_000)
         for clickIdx in 1...count {
             if isCancelled(since: gen) {
                 return abortedResult()
@@ -1006,13 +1017,13 @@ final class ActionExecutor {
         let typeMode = (ProcessInfo.processInfo.environment["SKYDIVE_TYPE_MODE"] ?? "auto")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let useUnicodeDirect = (
-            typeMode != "paste"
-            && !text.isEmpty
-            && text.utf16.count <= 64
+        // Safe clipboard-backed paste for CJK/non-ASCII or long (>20 UTF-16) text (adapted from BestWay Actions.swift)
+        let isShortASCII = !text.isEmpty
+            && text.utf16.count <= 20
+            && text.unicodeScalars.allSatisfy { $0.isASCII }
             && !text.contains("\n")
             && !text.contains("\r")
-        )
+        let useUnicodeDirect = (typeMode != "paste" && isShortASCII)
 
         var pbInfo: (prev: String?, changeCount: Int)? = nil
         if useUnicodeDirect {
@@ -1183,6 +1194,66 @@ final class ActionExecutor {
         }
         postAIEvent(ev)
         return ["ok": true, "detail": "scroll dy=\(dy)"]
+    }
+
+    private func scrollUntil(query: String, direction: String, amount: Int32, maxScrolls: Int) async -> [String: Any] {
+        guard !query.isEmpty else {
+            return ["ok": false, "error": "scroll_until requires non-empty query"]
+        }
+        let gen = currentCancelGen()
+        let qLower = query.lowercased()
+        let dy: Int32 = (direction == "up") ? abs(amount) : -abs(amount)
+
+        func findMatch(in elements: [UIElement]) -> UIElement? {
+            if let exact = elements.first(where: { $0.text.lowercased().contains(qLower) }) {
+                return exact
+            }
+            return nil
+        }
+
+        if let hit = findMatch(in: ScreenObserver.shared.latestUIElements) {
+            return [
+                "ok": true,
+                "found": true,
+                "scrolls": 0,
+                "element_id": hit.id,
+                "element_text": hit.text,
+                "x": hit.x,
+                "y": hit.y,
+                "detail": "scroll_until found '\(query)' already visible as #\(hit.id)"
+            ]
+        }
+
+        for step in 1...maxScrolls {
+            if isCancelled(since: gen) {
+                return abortedResult()
+            }
+            _ = scroll(dx: 0, dy: dy)
+            ScreenObserver.shared.invalidateObservationCache()
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            if isCancelled(since: gen) {
+                return abortedResult()
+            }
+            if let _ = try? await ScreenObserver.shared.captureAndObserve(roiFocus: nil),
+               let hit = findMatch(in: ScreenObserver.shared.latestUIElements) {
+                return [
+                    "ok": true,
+                    "found": true,
+                    "scrolls": step,
+                    "element_id": hit.id,
+                    "element_text": hit.text,
+                    "x": hit.x,
+                    "y": hit.y,
+                    "detail": "scroll_until found '\(query)' as #\(hit.id) after \(step) scroll(s)"
+                ]
+            }
+        }
+        return [
+            "ok": true,
+            "found": false,
+            "scrolls": maxScrolls,
+            "detail": "scroll_until did not find '\(query)' after \(maxScrolls) scroll(s)"
+        ]
     }
 
     private func runOsascript(_ script: String) async -> (ok: Bool, stdout: String, error: String) {
