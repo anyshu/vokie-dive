@@ -271,6 +271,16 @@ final class ActionExecutor {
         return isSingleLine
     }
 
+    static func spliceUTF16Text(full: String, location: Int, length: Int, replacement: String) -> (result: String, newCursorUTF16: Int) {
+        let ns = full as NSString
+        let totalLen = ns.length
+        let safeLoc = max(0, min(totalLen, location))
+        let safeLen = max(0, min(totalLen - safeLoc, length))
+        let result = ns.replacingCharacters(in: NSRange(location: safeLoc, length: safeLen), with: replacement)
+        let newCursorUTF16 = safeLoc + (replacement as NSString).length
+        return (result: result, newCursorUTF16: newCursorUTF16)
+    }
+
     static func shouldUseUnicodeDirect(text: String, targetIsSecure: Bool, typeMode: String) -> Bool {
         // Hard security rule: ALWAYS use typeUnicodeDirect for secure/password fields regardless of length (>20 chars included)
         if targetIsSecure {
@@ -341,7 +351,9 @@ final class ActionExecutor {
                 a.hide()
             }
         }
-        if e.prevFrontmostPID > 0, let prev = NSRunningApplication(processIdentifier: e.prevFrontmostPID) {
+        if e.prevFrontmostPID > 0,
+           let prev = NSRunningApplication(processIdentifier: e.prevFrontmostPID),
+           prev.bundleIdentifier != "com.apple.loginwindow" {
             prev.activate(options: [])
         }
         if e.prevScrollDY != 0 {
@@ -597,6 +609,19 @@ final class ActionExecutor {
         case "done":
             result = ["ok": true, "detail": actionDict["summary"] as? String ?? "done"]
 
+        case "ax_read_value":
+            let targetID = numberValue(actionDict["id"]).map { Int($0) }
+            let pid = numberValue(actionDict["pid"]).map { pid_t($0) }
+            result = axReadValue(targetID: targetID, pid: pid)
+
+        case "ax_select_range":
+            let targetID = numberValue(actionDict["id"]).map { Int($0) }
+            let pid = numberValue(actionDict["pid"]).map { pid_t($0) }
+            let loc = numberValue(actionDict["location"]).map { Int($0) }
+            let len = numberValue(actionDict["length"]).map { Int($0) }
+            let query = actionDict["query"] as? String
+            result = axSelectRange(targetID: targetID, pid: pid, location: loc, length: len, query: query)
+
         default:
             result = ["ok": false, "error": "Unsupported action: \(action)"]
         }
@@ -604,7 +629,7 @@ final class ActionExecutor {
         let mutatingActions: Set<String> = [
             "open_app", "open_url", "click", "click_id", "click_text",
             "hover", "right_click", "drag", "type_text", "hotkey",
-            "scroll", "scroll_until", "system_volume", "window_tile"
+            "scroll", "scroll_until", "system_volume", "window_tile", "ax_select_range"
         ]
         if mutatingActions.contains(action) {
             ScreenObserver.shared.invalidateObservationCache()
@@ -664,6 +689,25 @@ final class ActionExecutor {
         return false
     }
 
+    private func markPreferredRunningApp(names: [String], bundlePath: String? = nil) {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let lowerNames = names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        if let app = NSWorkspace.shared.runningApplications.first(where: { app in
+            guard app.processIdentifier != ownPID, !app.isTerminated, app.bundleIdentifier != "com.apple.loginwindow" else {
+                return false
+            }
+            if let bp = bundlePath, !bp.isEmpty, app.bundleURL?.path == bp {
+                return true
+            }
+            let loc = (app.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let bName = (app.bundleURL?.deletingPathExtension().lastPathComponent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lowerNames.contains(loc) || lowerNames.contains(bName)
+        }) {
+            ScreenObserver.shared.setPreferredTargetPID(app.processIdentifier)
+            ScreenObserver.shared.pushFocusContextNow()
+        }
+    }
+
     private func openApp(name: String, waitSettle: Bool = false) async -> [String: Any] {
         let cleanedName = stripAppModifiers(name)
         let lower = cleanedName.lowercased()
@@ -673,6 +717,7 @@ final class ActionExecutor {
             if let resolved = SpeechContextCatalog.resolveApp(named: "网易云音乐")
                 ?? SpeechContextCatalog.resolveApp(named: "NeteaseMusic") {
                 if isAppAlreadyFrontmost(names: [resolved.displayName, "NeteaseMusic", "网易云音乐"], bundlePath: resolved.bundlePath) {
+                    markPreferredRunningApp(names: [resolved.displayName, "NeteaseMusic", "网易云音乐"], bundlePath: resolved.bundlePath)
                     return ["ok": true, "detail": "already_frontmost(\(resolved.displayName))", "settled": true]
                 }
                 return await runOpenProcess(
@@ -681,12 +726,14 @@ final class ActionExecutor {
                     maxWaitMs: 1600,
                     waitSettle: waitSettle,
                     label: "open_app(\(resolved.displayName))",
-                    expectedAppNames: [resolved.displayName, "NeteaseMusic", "网易云音乐"]
+                    expectedAppNames: [resolved.displayName, "NeteaseMusic", "网易云音乐"],
+                    expectedBundlePath: resolved.bundlePath
                 )
             }
             for candidatePath in ["/Applications/NeteaseMusic.app", NSHomeDirectory() + "/Applications/NeteaseMusic.app"] {
                 if FileManager.default.fileExists(atPath: candidatePath) {
                     if isAppAlreadyFrontmost(names: ["NeteaseMusic", "网易云音乐"], bundlePath: candidatePath) {
+                        markPreferredRunningApp(names: ["NeteaseMusic", "网易云音乐"], bundlePath: candidatePath)
                         return ["ok": true, "detail": "already_frontmost(NeteaseMusic)", "settled": true]
                     }
                     return await runOpenProcess(
@@ -695,7 +742,8 @@ final class ActionExecutor {
                         maxWaitMs: 1600,
                         waitSettle: waitSettle,
                         label: "open_app(NeteaseMusic)",
-                        expectedAppNames: ["NeteaseMusic", "网易云音乐"]
+                        expectedAppNames: ["NeteaseMusic", "网易云音乐"],
+                        expectedBundlePath: candidatePath
                     )
                 }
             }
@@ -706,6 +754,7 @@ final class ActionExecutor {
             if let resolved = SpeechContextCatalog.resolveApp(named: "Google Chrome")
                 ?? SpeechContextCatalog.resolveApp(named: "Safari") {
                 if isAppAlreadyFrontmost(names: [resolved.displayName], bundlePath: resolved.bundlePath) {
+                    markPreferredRunningApp(names: [resolved.displayName], bundlePath: resolved.bundlePath)
                     return ["ok": true, "detail": "already_frontmost(\(resolved.displayName))", "settled": true]
                 }
                 return await runOpenProcess(
@@ -714,10 +763,12 @@ final class ActionExecutor {
                     maxWaitMs: 1600,
                     waitSettle: waitSettle,
                     label: "open_app(\(resolved.displayName))",
-                    expectedAppNames: [resolved.displayName]
+                    expectedAppNames: [resolved.displayName],
+                    expectedBundlePath: resolved.bundlePath
                 )
             }
             if isAppAlreadyFrontmost(names: ["Safari"]) {
+                markPreferredRunningApp(names: ["Safari"])
                 return ["ok": true, "detail": "already_frontmost(Safari)", "settled": true]
             }
             return await runOpenProcess(
@@ -732,6 +783,7 @@ final class ActionExecutor {
 
         if let resolved = SpeechContextCatalog.resolveApp(named: cleanedName) {
             if isAppAlreadyFrontmost(names: [resolved.displayName, cleanedName], bundlePath: resolved.bundlePath) {
+                markPreferredRunningApp(names: [resolved.displayName, cleanedName], bundlePath: resolved.bundlePath)
                 return ["ok": true, "detail": "already_frontmost(\(resolved.displayName))", "settled": true]
             }
             return await runOpenProcess(
@@ -740,11 +792,13 @@ final class ActionExecutor {
                 maxWaitMs: 1600,
                 waitSettle: waitSettle,
                 label: "open_app(\(resolved.displayName))",
-                expectedAppNames: [resolved.displayName, cleanedName]
+                expectedAppNames: [resolved.displayName, cleanedName],
+                expectedBundlePath: resolved.bundlePath
             )
         }
 
         if isAppAlreadyFrontmost(names: [cleanedName]) {
+            markPreferredRunningApp(names: [cleanedName])
             return ["ok": true, "detail": "already_frontmost(\(cleanedName))", "settled": true]
         }
 
@@ -783,7 +837,8 @@ final class ActionExecutor {
         maxWaitMs: Int,
         waitSettle: Bool,
         label: String,
-        expectedAppNames: [String] = []
+        expectedAppNames: [String] = [],
+        expectedBundlePath: String? = nil
     ) async -> [String: Any] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -799,13 +854,15 @@ final class ActionExecutor {
                 return ["ok": false, "error": errText.trimmingCharacters(in: .whitespacesAndNewlines)]
             }
             if !expectedAppNames.isEmpty {
-                let deadline = CFAbsoluteTimeGetCurrent() + 1.4
+                let displayAsleep = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
+                let deadline = CFAbsoluteTimeGetCurrent() + (displayAsleep ? 0.35 : 1.4)
                 while CFAbsoluteTimeGetCurrent() < deadline {
-                    if isAppAlreadyFrontmost(names: expectedAppNames) {
+                    if isAppAlreadyFrontmost(names: expectedAppNames, bundlePath: expectedBundlePath) {
                         break
                     }
                     try? await Task.sleep(nanoseconds: 80_000_000)
                 }
+                markPreferredRunningApp(names: expectedAppNames, bundlePath: expectedBundlePath)
             }
             if waitSettle {
                 let settled = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: minWaitMs, maxWaitMs: maxWaitMs)
@@ -1114,8 +1171,11 @@ final class ActionExecutor {
             OverlayHUD.shared.flashElementBox(el, captureRect: capRect, isWarning: false, duration: 0.22)
         }
 
-        let roleAllowedForAX = cursorless || (currentSpeedProfile == "fastest") || ["button", "link", "menu", "tab", "checkbox", "radio"].contains(el.role)
-        if (cursorless || preferAX || currentSpeedProfile == "fastest"),
+        let displayAsleep = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
+        let effectivePreferAX = preferAX || displayAsleep
+        let axPressRoles: Set<String> = ["button", "link", "menu", "tab", "checkbox", "radio", "cell", "input", "text", "search", "select", "combo", "row"]
+        let roleAllowedForAX = cursorless || displayAsleep || (currentSpeedProfile == "fastest") || axPressRoles.contains(el.role)
+        if (cursorless || effectivePreferAX || currentSpeedProfile == "fastest"),
            count == 1,
            roleAllowedForAX,
            let axRef = ScreenObserver.shared.latestAXRef(for: effectiveID) {
@@ -1129,6 +1189,7 @@ final class ActionExecutor {
                     let pillPrefix = cursorless ? "后台直触 " : "直触 "
                     OverlayHUD.shared.updateCursorPill(at: pt, label: pillPrefix + (el.text.isEmpty ? "#\(effectiveID)" : el.text))
                 }
+                ScreenObserver.shared.pushFocusContextNow()
                 var settled = false
                 if waitSettle {
                     settled = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 120, maxWaitMs: 600)
@@ -1353,6 +1414,388 @@ final class ActionExecutor {
         return result
     }
 
+    private func axReadValue(targetID: Int?, pid: pid_t?) -> [String: Any] {
+        guard AXIsProcessTrusted() else {
+            return ["ok": false, "error": "accessibility_not_trusted"]
+        }
+        guard let axEl = targetID.flatMap({ ScreenObserver.shared.latestAXRef(for: $0) })
+                ?? ScreenObserver.shared.resolveFocusedOrPrimaryEditableAXElement(pid: pid) else {
+            return ["ok": false, "error": "ax_element_not_found"]
+        }
+        AXUIElementSetMessagingTimeout(axEl, 0.15)
+        if ScreenObserver.isElementOrAncestorSecure(axEl) {
+            return [
+                "ok": false,
+                "error": "blocked_secure_field",
+                "secure_field": true,
+                "blocked": true
+            ]
+        }
+        var valRef: CFTypeRef?
+        let valErr = AXUIElementCopyAttributeValue(axEl, kAXValueAttribute as CFString, &valRef)
+        let fullVal = (valErr == .success) ? ((valRef as? String) ?? "") : ""
+
+        var rangeRef: CFTypeRef?
+        var loc = 0
+        var len = 0
+        if AXUIElementCopyAttributeValue(axEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rv = rangeRef,
+           CFGetTypeID(rv) == AXValueGetTypeID() {
+            var tmp = CFRange(location: 0, length: 0)
+            if AXValueGetValue(rv as! AXValue, .cfRange, &tmp) {
+                loc = max(0, tmp.location)
+                len = max(0, tmp.length)
+            }
+        }
+        var selRef: CFTypeRef?
+        var selText = ""
+        if AXUIElementCopyAttributeValue(axEl, kAXSelectedTextAttribute as CFString, &selRef) == .success,
+           let s = selRef as? String {
+            selText = s
+        } else if len > 0 {
+            let ns = fullVal as NSString
+            let safeLoc = max(0, min(ns.length, loc))
+            let safeLen = max(0, min(ns.length - safeLoc, len))
+            if safeLen > 0 {
+                selText = ns.substring(with: NSRange(location: safeLoc, length: safeLen))
+            }
+        }
+        return [
+            "ok": true,
+            "value": fullVal,
+            "utf16_len": (fullVal as NSString).length,
+            "selected_range_loc": loc,
+            "selected_range_len": len,
+            "selected_text": selText
+        ]
+    }
+
+    private func axSelectRange(targetID: Int?, pid: pid_t?, location: Int?, length: Int?, query: String?) -> [String: Any] {
+        guard AXIsProcessTrusted() else {
+            return ["ok": false, "error": "accessibility_not_trusted"]
+        }
+        guard let axEl = targetID.flatMap({ ScreenObserver.shared.latestAXRef(for: $0) })
+                ?? ScreenObserver.shared.resolveFocusedOrPrimaryEditableAXElement(pid: pid) else {
+            return ["ok": false, "error": "ax_element_not_found"]
+        }
+        AXUIElementSetMessagingTimeout(axEl, 0.15)
+        if ScreenObserver.isElementOrAncestorSecure(axEl) {
+            return [
+                "ok": false,
+                "error": "blocked_secure_field",
+                "secure_field": true,
+                "blocked": true
+            ]
+        }
+        var valRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axEl, kAXValueAttribute as CFString, &valRef) == .success,
+              let fullVal = valRef as? String else {
+            return ["ok": false, "error": "ax_value_unreadable"]
+        }
+        let ns = fullVal as NSString
+        let totalLen = ns.length
+        var targetLoc = location ?? 0
+        var targetLen = length ?? 0
+        if let q = query, !q.isEmpty {
+            let found = ns.range(of: q)
+            guard found.location != NSNotFound else {
+                return ["ok": false, "error": "query_not_found", "value_len": totalLen]
+            }
+            targetLoc = found.location
+            targetLen = found.length
+        }
+        let safeLoc = max(0, min(totalLen, targetLoc))
+        let safeLen = max(0, min(totalLen - safeLoc, targetLen))
+        var cfRange = CFRange(location: safeLoc, length: safeLen)
+        guard let rangeVal = AXValueCreate(.cfRange, &cfRange) else {
+            return ["ok": false, "error": "ax_range_create_failed"]
+        }
+        let setErr = AXUIElementSetAttributeValue(axEl, kAXSelectedTextRangeAttribute as CFString, rangeVal)
+        guard setErr == .success else {
+            return ["ok": false, "error": "ax_set_range_failed(\(setErr.rawValue))"]
+        }
+        ScreenObserver.shared.pushFocusContextNow()
+        let selectedText = safeLen > 0 ? ns.substring(with: NSRange(location: safeLoc, length: safeLen)) : ""
+        return [
+            "ok": true,
+            "location": safeLoc,
+            "length": safeLen,
+            "selected_text": selectedText
+        ]
+    }
+
+    private func setAXSelectedRange(_ el: AXUIElement, location: Int, length: Int) {
+        var r = CFRange(location: max(0, location), length: max(0, length))
+        if let val = AXValueCreate(.cfRange, &r) {
+            _ = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, val)
+        }
+    }
+
+    private func tryNativeAXTextMutation(
+        text: String,
+        submit: Bool,
+        targetID: Int?,
+        effectiveWriteMode: String,
+        expectedOld: String?,
+        expectedSelectionHash: String?,
+        allowSecure: Bool,
+        liveFocus: OSFocusContext
+    ) async -> [String: Any]? {
+        guard AXIsProcessTrusted() else { return nil }
+        let targetPID = liveFocus.frontmost_pid > 0 ? liveFocus.frontmost_pid : ScreenObserver.shared.resolveEffectiveTargetApp().pid
+        guard let axEl = targetID.flatMap({ ScreenObserver.shared.latestAXRef(for: $0) })
+                ?? ScreenObserver.shared.resolveFocusedOrPrimaryEditableAXElement(pid: targetPID) else {
+            return nil
+        }
+        AXUIElementSetMessagingTimeout(axEl, 0.25)
+
+        if ScreenObserver.isElementOrAncestorSecure(axEl) && !allowSecure {
+            return [
+                "ok": false,
+                "error": "blocked_secure_field: 原生 AX 检测到密码框，拒绝写入",
+                "secure_field": true,
+                "blocked": true
+            ]
+        }
+
+        var valSettable = DarwinBoolean(false)
+        var selSettable = DarwinBoolean(false)
+        let canSetVal = (AXUIElementIsAttributeSettable(axEl, kAXValueAttribute as CFString, &valSettable) == .success) && valSettable.boolValue
+        let canSetSel = (AXUIElementIsAttributeSettable(axEl, kAXSelectedTextAttribute as CFString, &selSettable) == .success) && selSettable.boolValue
+        guard canSetVal || canSetSel else {
+            return nil
+        }
+
+        var valRef: CFTypeRef?
+        let hasVal = (AXUIElementCopyAttributeValue(axEl, kAXValueAttribute as CFString, &valRef) == .success)
+        let fullVal = (valRef as? String) ?? ""
+        if !hasVal && !canSetSel {
+            return nil
+        }
+        let nsFull = fullVal as NSString
+
+        var rangeRef: CFTypeRef?
+        var hasSelRange = false
+        var selRange = CFRange(location: nsFull.length, length: 0)
+        if AXUIElementCopyAttributeValue(axEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rv = rangeRef,
+           CFGetTypeID(rv) == AXValueGetTypeID() {
+            var tmp = CFRange(location: 0, length: 0)
+            if AXValueGetValue(rv as! AXValue, .cfRange, &tmp) {
+                let loc = max(0, min(nsFull.length, tmp.location))
+                let len = max(0, min(nsFull.length - loc, tmp.length))
+                selRange = CFRange(location: loc, length: len)
+                hasSelRange = true
+            }
+        }
+
+        var roleRef: CFTypeRef?
+        var subroleRef: CFTypeRef?
+        var editRef: CFTypeRef?
+        var lineRef: CFTypeRef?
+        let role = (AXUIElementCopyAttributeValue(axEl, kAXRoleAttribute as CFString, &roleRef) == .success) ? ((roleRef as? String) ?? "") : ""
+        let subrole = (AXUIElementCopyAttributeValue(axEl, kAXSubroleAttribute as CFString, &subroleRef) == .success) ? ((subroleRef as? String) ?? "") : ""
+        let hasAXEditable = (AXUIElementCopyAttributeValue(axEl, "AXEditable" as CFString, &editRef) == .success) && ((editRef as? Bool) == true)
+        let hasLineNum = (AXUIElementCopyAttributeValue(axEl, "AXInsertionPointLineNumber" as CFString, &lineRef) == .success)
+        let cls = ScreenObserver.classifyFocusEditability(
+            role: role,
+            subrole: subrole,
+            hasAXEditable: hasAXEditable,
+            hasSelectedTextRange: hasSelRange,
+            hasInsertionLineNumber: hasLineNum,
+            isSecure: false
+        )
+
+        let resolvedMode: String = {
+            if effectiveWriteMode == "auto" {
+                return (!cls.isSingleLine || targetID == nil) ? "append" : "replace_field"
+            }
+            return effectiveWriteMode
+        }()
+
+        func writeAndVerify(spliceLoc: Int, spliceLen: Int, replacement: String) -> Bool {
+            let (expectedFull, newCursor) = Self.spliceUTF16Text(full: fullVal, location: spliceLoc, length: spliceLen, replacement: replacement)
+            var wrote = false
+            if canSetSel && hasSelRange {
+                setAXSelectedRange(axEl, location: spliceLoc, length: spliceLen)
+                if AXUIElementSetAttributeValue(axEl, kAXSelectedTextAttribute as CFString, replacement as CFTypeRef) == .success {
+                    wrote = true
+                }
+            }
+            if wrote && hasVal {
+                var verifyRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axEl, kAXValueAttribute as CFString, &verifyRef) == .success,
+                   let verified = verifyRef as? String,
+                   verified != expectedFull {
+                    wrote = false
+                }
+            }
+            if !wrote && canSetVal {
+                if AXUIElementSetAttributeValue(axEl, kAXValueAttribute as CFString, expectedFull as CFTypeRef) == .success {
+                    var verifyRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(axEl, kAXValueAttribute as CFString, &verifyRef) == .success,
+                       let verified = verifyRef as? String {
+                        wrote = (verified == expectedFull)
+                    } else {
+                        wrote = true
+                    }
+                }
+            }
+            if wrote {
+                setAXSelectedRange(axEl, location: newCursor, length: 0)
+            }
+            return wrote
+        }
+
+        let elemHash = ScreenObserver.computeElementHash(pid: targetPID, role: role, subrole: subrole, frame: nil)
+        let pidForAnchor = targetPID > 0 ? targetPID : liveFocus.frontmost_pid
+
+        switch resolvedMode {
+        case "append":
+            guard writeAndVerify(spliceLoc: selRange.location, spliceLen: 0, replacement: text) else {
+                return nil
+            }
+            if submit {
+                if AXUIElementPerformAction(axEl, kAXConfirmAction as CFString) != .success {
+                    let src = makeAIEventSource()
+                    await postKeyTap(keyCode: 36, flags: [], source: src)
+                }
+            }
+            ScreenObserver.shared.pushFocusContextNow()
+            var out: [String: Any] = [
+                "ok": true,
+                "detail": "ax_native_append (\(text.count) chars, submit=\(submit))",
+                "secure_field": false
+            ]
+            if !text.isEmpty {
+                let newAnchor = LastDictationAnchor(
+                    pid: pidForAnchor,
+                    element_hash: elemHash,
+                    injected_text: text,
+                    grapheme_count: text.count,
+                    utf16_len: text.utf16.count,
+                    timestamp: Date().timeIntervalSince1970
+                )
+                setLastAnchor(newAnchor)
+                out["anchor"] = [
+                    "pid": newAnchor.pid,
+                    "grapheme_count": newAnchor.grapheme_count,
+                    "utf16_len": newAnchor.utf16_len
+                ]
+            }
+            return out
+
+        case "replace_last":
+            let oldTarget = (expectedOld?.isEmpty == false)
+                ? expectedOld!
+                : (lastDictationAnchor?.injected_text ?? "")
+            guard !oldTarget.isEmpty else {
+                return ["ok": false, "error": "no_last_anchor"]
+            }
+            let livePrefix = nsFull.substring(to: selRange.location)
+            let liveSuffix = nsFull.substring(from: selRange.location)
+            guard let matched = Self.matchAnchorSuffix(livePrefix: livePrefix, expectedOld: oldTarget) else {
+                return [
+                    "ok": false,
+                    "error": "cursor_moved",
+                    "live_prefix": String(livePrefix.suffix(120)),
+                    "live_suffix": String(liveSuffix.prefix(80))
+                ]
+            }
+            let matchedU16Len = (matched as NSString).length
+            let replaceLoc = max(0, selRange.location - matchedU16Len)
+            guard writeAndVerify(spliceLoc: replaceLoc, spliceLen: matchedU16Len, replacement: text) else {
+                return nil
+            }
+            ScreenObserver.shared.pushFocusContextNow()
+            let newAnchor = LastDictationAnchor(
+                pid: pidForAnchor,
+                element_hash: elemHash,
+                injected_text: text,
+                grapheme_count: text.count,
+                utf16_len: text.utf16.count,
+                timestamp: Date().timeIntervalSince1970
+            )
+            setLastAnchor(newAnchor)
+            return [
+                "ok": true,
+                "detail": "ax_native_replace_last (\(matched.count) -> \(text.count) graphemes)",
+                "anchor": [
+                    "pid": newAnchor.pid,
+                    "grapheme_count": newAnchor.grapheme_count,
+                    "utf16_len": newAnchor.utf16_len
+                ]
+            ]
+
+        case "replace_selection":
+            guard selRange.length > 0 else {
+                return ["ok": false, "error": "selection_changed"]
+            }
+            let currentSelText = nsFull.substring(with: NSRange(location: selRange.location, length: selRange.length))
+            if let expHash = expectedSelectionHash, !expHash.isEmpty {
+                let curHash = String(ScreenObserver.computeElementHash(pid: pidForAnchor, role: currentSelText, subrole: "", frame: nil))
+                if curHash != expHash && currentSelText.isEmpty {
+                    return ["ok": false, "error": "selection_changed"]
+                }
+            }
+            guard writeAndVerify(spliceLoc: selRange.location, spliceLen: selRange.length, replacement: text) else {
+                return nil
+            }
+            ScreenObserver.shared.pushFocusContextNow()
+            var out: [String: Any] = [
+                "ok": true,
+                "detail": "ax_native_replace_selection (\(selRange.length) utf16 -> \(text.count) chars)"
+            ]
+            if !text.isEmpty {
+                let newAnchor = LastDictationAnchor(
+                    pid: pidForAnchor,
+                    element_hash: elemHash,
+                    injected_text: text,
+                    grapheme_count: text.count,
+                    utf16_len: text.utf16.count,
+                    timestamp: Date().timeIntervalSince1970
+                )
+                setLastAnchor(newAnchor)
+                out["anchor"] = [
+                    "pid": newAnchor.pid,
+                    "grapheme_count": newAnchor.grapheme_count,
+                    "utf16_len": newAnchor.utf16_len
+                ]
+            }
+            return out
+
+        case "replace_field":
+            let allowClear = Self.shouldAllowCmdA(writeMode: resolvedMode, isSingleLine: cls.isSingleLine, targetIsSecure: false)
+            guard allowClear else {
+                return [
+                    "ok": false,
+                    "error": "blocked_multiline_clear: 拒绝在多行文档执行全文替换"
+                ]
+            }
+            guard canSetVal else {
+                return nil
+            }
+            guard AXUIElementSetAttributeValue(axEl, kAXValueAttribute as CFString, text as CFTypeRef) == .success else {
+                return nil
+            }
+            setAXSelectedRange(axEl, location: (text as NSString).length, length: 0)
+            if submit {
+                if AXUIElementPerformAction(axEl, kAXConfirmAction as CFString) != .success {
+                    let src = makeAIEventSource()
+                    await postKeyTap(keyCode: 36, flags: [], source: src)
+                }
+            }
+            ScreenObserver.shared.pushFocusContextNow()
+            return [
+                "ok": true,
+                "detail": "ax_native_replace_field (\(text.count) chars, submit=\(submit))"
+            ]
+
+        default:
+            return nil
+        }
+    }
+
     private func typeTextCore(
         text: String,
         submit: Bool,
@@ -1374,7 +1817,8 @@ final class ActionExecutor {
             OverlayHUD.shared.releaseKeyFocusForAI()
         }
         if let frontApp = NSWorkspace.shared.frontmostApplication,
-           frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+           frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+           frontApp.bundleIdentifier != "com.apple.loginwindow" {
             frontApp.activate(options: [])
         }
 
@@ -1385,6 +1829,22 @@ final class ActionExecutor {
                 effectiveWriteMode = "append"
             } else if replaceExplicit == true && liveFocus.is_single_line {
                 effectiveWriteMode = "replace_field"
+            }
+        }
+
+        let displayAsleep = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
+        if cursorless || displayAsleep || effectiveWriteMode == "replace_last" || effectiveWriteMode == "replace_selection" {
+            if let axResult = await tryNativeAXTextMutation(
+                text: text,
+                submit: submit,
+                targetID: targetID,
+                effectiveWriteMode: effectiveWriteMode,
+                expectedOld: expectedOld,
+                expectedSelectionHash: expectedSelectionHash,
+                allowSecure: allowSecure,
+                liveFocus: liveFocus
+            ) {
+                return axResult
             }
         }
 

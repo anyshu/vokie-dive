@@ -19,7 +19,7 @@ from mlx_vlm.models.qwen_audio_jev import JevStreamingSession
 from pydantic import BaseModel
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-MODELS_JSON = ROOT_DIR / ".models.json"
+MODELS_JSON = Path(os.environ.get("SKYDIVE_MODELS_JSON", str(ROOT_DIR / ".models.json")))
 OWNER_VOICE_PATH = Path(os.environ.get("SKYDIVE_OWNER_VOICE", str(ROOT_DIR / ".owner_voice.wav")))
 SAMPLE_RATE = 16000
 MAX_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 30  # 30s rolling buffer (16kHz int16 mono)
