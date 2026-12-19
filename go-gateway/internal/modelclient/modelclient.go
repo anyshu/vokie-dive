@@ -42,7 +42,61 @@ const VisualActorSystemPrompt = `你是 Vokie Dive 的视觉 GUI 操作执行器
 {"action":"click|click_id|type_text|hotkey|scroll|annotate|done","id":0,"x":500,"y":500,"text":"","keys":[],"label":"","style":"circle|box|arrow_callout","step_badge":"","summary":""}
 严禁输出任何 Markdown 代码块或多余文字。`
 
+const SemanticGUISystemPrompt = `你是 Vokie Dive 的 AX+OCR 语义 GUI 规划引擎 (Semantic Grounder)。
+当外部像素视觉模型未挂载时，你直接基于结构化桌面语义上下文（frontmost_app、window_title、active_url、ui_elements、ocr_elements、step_history）为目标 (goal) 规划唯一的一步动作。
+只输出严格单行 JSON 对象（不要任何解释或 Markdown 代码块）：
+{"action":"click_id|click_text|click|type_text|hotkey|scroll|scroll_until|browser_control|annotate|done","id":0,"x":500,"y":500,"text":"","keys":[],"direction":"down","query":"","op":"set_url|exec_js|get_dom","url":"","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"","summary":"","high_risk":false,"risk_reason":""}
+
+严格规则：
+1. 若 ui_elements 中存在目标控件，优先输出 click_id 并填精确整数 id（不猜测坐标）。
+2. 若目标仅出现在 ocr_elements 或网页文字中而无可靠 id，输出 click_text 并填精确 text。
+3. 若当前在浏览器（Chrome/Safari/Edge/Arc）中且需要跳转网址、执行脚本或读取 DOM，输出 browser_control（op 为 set_url|exec_js|get_dom，附带 url 或 js）。
+4. 若列表里暂未看到目标且需要滚动查找，输出 scroll_until（query 为目标关键词，direction 为 down/up）或 scroll。
+5. 若 guide_only=true，必须输出 action="annotate"（附带目标 id 或 x/y、简洁中文 label、style="arrow_callout"），绝不代点。
+6. 若 step_history 显示目标已完成或无需继续，输出 action="done" 并写简洁 summary。
+7. 若本步动作属于不可逆高危操作（删除、移除、清空、格式化、卸载、支付、付款、转账、购买、发送、提交订单、注销、Cmd+Q），设 high_risk=true 并写 risk_reason；普通打开、查看、点击导出按钮等只读/导航操作保持 high_risk=false。`
+
 var ErrOpenAIOfficialBlocked = errors.New("forbidden_openai_official_endpoint: calls to openai.com are strictly banned")
+var ErrUnusableVisualModel = errors.New("unusable_visual_model: qwen3-vl is known broken/disabled; use AX+OCR semantic mode or connect external Visual Actor module")
+
+// BlockedModels returns the list of known-broken visual models quarantined by the gateway.
+func BlockedModels() []string {
+	return []string{"qwen3-vl"}
+}
+
+// ValidateVisualModel rejects known-broken visual models (case-insensitive *qwen3-vl*, including org prefixes like Qwen/Qwen3-VL-72B).
+func ValidateVisualModel(model string) error {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return nil
+	}
+	lower := strings.ToLower(m)
+	if strings.Contains(lower, "qwen3-vl") {
+		return fmt.Errorf("%w (model=%s)", ErrUnusableVisualModel, m)
+	}
+	return nil
+}
+
+func normalizeVisualEnabled(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "enabled":
+		return "enabled"
+	case "disabled":
+		return "disabled"
+	default:
+		return "auto"
+	}
+}
+
+// IsValidVisualEnabled validates explicit visual_enabled mode strings.
+func IsValidVisualEnabled(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "auto", "enabled", "disabled":
+		return true
+	default:
+		return false
+	}
+}
 
 // ValidateEndpointURL rejects official OpenAI API hosts while allowing non-OpenAI OpenAI-compatible gateways.
 func ValidateEndpointURL(rawURL string) error {
@@ -75,17 +129,41 @@ func NormalizeModelID(model string) string {
 
 // Config holds live model routing configuration (never logs raw keys).
 type Config struct {
-	Backend       string `json:"backend"`
-	DirectorURL   string `json:"director_url"`
-	DirectorModel string `json:"director_model"`
-	ComposerURL   string `json:"composer_url"`
-	ComposerModel string `json:"composer_model"`
-	VisualURL     string `json:"visual_url"`
-	VisualModel   string `json:"visual_model"`
-	APIKey        string `json:"-"`
-	APIKeyMasked  string `json:"api_key_masked"`
-	HasAPIKey     bool   `json:"has_api_key"`
-	ProfilesPath  string `json:"-"`
+	Backend            string `json:"backend"`
+	DirectorURL        string `json:"director_url"`
+	DirectorModel      string `json:"director_model"`
+	ComposerURL        string `json:"composer_url"`
+	ComposerModel      string `json:"composer_model"`
+	VisualURL          string `json:"visual_url"`
+	VisualModel        string `json:"visual_model"`
+	VisualEnabled      string `json:"visual_enabled"`
+	VisualExplicitURL  bool   `json:"visual_explicit_url"`
+	VisualModuleStatus string `json:"visual_module_status"`
+	APIKey             string `json:"-"`
+	APIKeyMasked       string `json:"api_key_masked"`
+	HasAPIKey          bool   `json:"has_api_key"`
+	ProfilesPath       string `json:"-"`
+}
+
+func computeVisualReady(cfg Config) bool {
+	if ValidateVisualModel(cfg.VisualModel) != nil {
+		return false
+	}
+	switch normalizeVisualEnabled(cfg.VisualEnabled) {
+	case "disabled":
+		return false
+	case "enabled":
+		return strings.TrimSpace(cfg.VisualURL) != "" && strings.TrimSpace(cfg.VisualModel) != ""
+	default: // "auto"
+		return cfg.VisualExplicitURL && strings.TrimSpace(cfg.VisualURL) != "" && strings.TrimSpace(cfg.VisualModel) != ""
+	}
+}
+
+func computeVisualModuleStatus(cfg Config) string {
+	if computeVisualReady(cfg) {
+		return "external_pixel_vlm_ready"
+	}
+	return "ax_ocr_semantic_standby"
 }
 
 type Profile struct {
@@ -132,12 +210,24 @@ func NewRouter(cfg Config) (*Router, error) {
 		if err := ValidateEndpointURL(cfg.VisualURL); err != nil {
 			return nil, err
 		}
+		if strings.TrimRight(strings.TrimSpace(cfg.VisualURL), "/") != strings.TrimRight(strings.TrimSpace(cfg.DirectorURL), "/") {
+			cfg.VisualExplicitURL = true
+		}
+	}
+	for _, m := range []string{cfg.DirectorModel, cfg.ComposerModel, cfg.VisualModel} {
+		if strings.TrimSpace(m) != "" {
+			if err := ValidateVisualModel(m); err != nil {
+				return nil, err
+			}
+		}
 	}
 	cfg.DirectorModel = NormalizeModelID(defaultIfEmpty(cfg.DirectorModel, "qwen4-35b-a3b"))
 	cfg.ComposerModel = NormalizeModelID(defaultIfEmpty(cfg.ComposerModel, "Qwen3.8-27B"))
 	cfg.VisualModel = NormalizeModelID(defaultIfEmpty(cfg.VisualModel, "holo4-27b-nvfp4"))
 	cfg.ComposerURL = defaultIfEmpty(cfg.ComposerURL, cfg.DirectorURL)
 	cfg.VisualURL = defaultIfEmpty(cfg.VisualURL, cfg.DirectorURL)
+	cfg.VisualEnabled = normalizeVisualEnabled(cfg.VisualEnabled)
+	cfg.VisualModuleStatus = computeVisualModuleStatus(cfg)
 	cfg.APIKeyMasked = redact.MaskAPIKey(cfg.APIKey)
 	cfg.HasAPIKey = strings.TrimSpace(cfg.APIKey) != ""
 
@@ -190,7 +280,11 @@ func LoadDotEnv(path string) {
 }
 
 // ConfigFromEnv builds a validated Config from environment variables and local .env.
+// Checks SKYDIVE_ENV_PATH first when set so live tests can point to an external .env without copying secrets.
 func ConfigFromEnv(envPath, profilesPath string) Config {
+	if override := strings.TrimSpace(os.Getenv("SKYDIVE_ENV_PATH")); override != "" {
+		LoadDotEnv(override)
+	}
 	if envPath != "" {
 		LoadDotEnv(envPath)
 	}
@@ -204,25 +298,56 @@ func ConfigFromEnv(envPath, profilesPath string) Config {
 		os.Getenv("SKYDIVE_VLM_API_KEY"),
 		os.Getenv("OPENAI_API_KEY"),
 	)
-	return Config{
-		Backend:       firstNonEmpty(os.Getenv("SKYDIVE_VLM_BACKEND"), "openai"),
-		DirectorURL:   baseURL,
-		DirectorModel: NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_DIRECTOR_MODEL"), os.Getenv("SKYDIVE_VLM_MODEL"), "qwen4-35b-a3b")),
-		ComposerURL:   firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_URL"), baseURL),
-		ComposerModel: NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_MODEL"), "Qwen3.8-27B")),
-		VisualURL:     firstNonEmpty(os.Getenv("SKYDIVE_VISUAL_URL"), baseURL),
-		VisualModel:   NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_VISUAL_MODEL"), "holo4-27b-nvfp4")),
-		APIKey:        apiKey,
-		APIKeyMasked:  redact.MaskAPIKey(apiKey),
-		HasAPIKey:     strings.TrimSpace(apiKey) != "",
-		ProfilesPath:  profilesPath,
+	rawVisualURL := strings.TrimSpace(os.Getenv("SKYDIVE_VISUAL_URL"))
+	cfg := Config{
+		Backend:           firstNonEmpty(os.Getenv("SKYDIVE_VLM_BACKEND"), "openai"),
+		DirectorURL:       baseURL,
+		DirectorModel:     NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_DIRECTOR_MODEL"), os.Getenv("SKYDIVE_VLM_MODEL"), "qwen4-35b-a3b")),
+		ComposerURL:       firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_URL"), baseURL),
+		ComposerModel:     NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_MODEL"), "Qwen3.8-27B")),
+		VisualURL:         firstNonEmpty(rawVisualURL, baseURL),
+		VisualModel:       NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_VISUAL_MODEL"), "holo4-27b-nvfp4")),
+		VisualEnabled:     normalizeVisualEnabled(os.Getenv("SKYDIVE_VISUAL_ENABLED")),
+		VisualExplicitURL: rawVisualURL != "",
+		APIKey:            apiKey,
+		APIKeyMasked:      redact.MaskAPIKey(apiKey),
+		HasAPIKey:         strings.TrimSpace(apiKey) != "",
+		ProfilesPath:      profilesPath,
 	}
+	cfg.VisualModuleStatus = computeVisualModuleStatus(cfg)
+	return cfg
 }
 
 func (r *Router) GetConfig() Config {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.cfg
+	cfg := r.cfg
+	cfg.VisualModuleStatus = computeVisualModuleStatus(cfg)
+	return cfg
+}
+
+func (r *Router) VisualReady() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return computeVisualReady(r.cfg)
+}
+
+func (r *Router) VisualModuleStatus() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return computeVisualModuleStatus(r.cfg)
+}
+
+func (r *Router) BlockedModels() []string {
+	return BlockedModels()
+}
+
+func (r *Router) ClearExternalVisualURL() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cfg.VisualExplicitURL = false
+	r.cfg.VisualURL = r.cfg.DirectorURL
+	r.cfg.VisualModuleStatus = computeVisualModuleStatus(r.cfg)
 }
 
 func (r *Router) UpdateConfig(next Config) error {
@@ -233,13 +358,24 @@ func (r *Router) UpdateConfig(next Config) error {
 			}
 		}
 	}
+	for _, m := range []string{next.DirectorModel, next.ComposerModel, next.VisualModel} {
+		if strings.TrimSpace(m) != "" {
+			if err := ValidateVisualModel(m); err != nil {
+				return err
+			}
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if next.Backend != "" {
 		r.cfg.Backend = next.Backend
 	}
 	if next.DirectorURL != "" {
-		r.cfg.DirectorURL = strings.TrimRight(next.DirectorURL, "/")
+		trimmedDir := strings.TrimRight(strings.TrimSpace(next.DirectorURL), "/")
+		r.cfg.DirectorURL = trimmedDir
+		if !r.cfg.VisualExplicitURL && strings.TrimSpace(next.VisualURL) == "" {
+			r.cfg.VisualURL = trimmedDir
+		}
 	}
 	if next.DirectorModel != "" {
 		r.cfg.DirectorModel = NormalizeModelID(next.DirectorModel)
@@ -251,16 +387,28 @@ func (r *Router) UpdateConfig(next Config) error {
 		r.cfg.ComposerModel = NormalizeModelID(next.ComposerModel)
 	}
 	if next.VisualURL != "" {
-		r.cfg.VisualURL = strings.TrimRight(next.VisualURL, "/")
+		trimmed := strings.TrimRight(strings.TrimSpace(next.VisualURL), "/")
+		if next.VisualExplicitURL || trimmed != r.cfg.DirectorURL {
+			r.cfg.VisualExplicitURL = true
+		} else {
+			r.cfg.VisualExplicitURL = false
+		}
+		r.cfg.VisualURL = trimmed
+	} else if next.VisualExplicitURL {
+		r.cfg.VisualExplicitURL = true
 	}
 	if next.VisualModel != "" {
 		r.cfg.VisualModel = NormalizeModelID(next.VisualModel)
+	}
+	if next.VisualEnabled != "" {
+		r.cfg.VisualEnabled = normalizeVisualEnabled(next.VisualEnabled)
 	}
 	if next.APIKey != "" {
 		r.cfg.APIKey = next.APIKey
 		r.cfg.APIKeyMasked = redact.MaskAPIKey(next.APIKey)
 		r.cfg.HasAPIKey = true
 	}
+	r.cfg.VisualModuleStatus = computeVisualModuleStatus(r.cfg)
 	return nil
 }
 
@@ -280,6 +428,9 @@ func (r *Router) Profiles() ([]Profile, string) {
 
 func (r *Router) SaveProfile(p Profile) error {
 	if err := ValidateEndpointURL(p.URL); err != nil {
+		return err
+	}
+	if err := ValidateVisualModel(p.Model); err != nil {
 		return err
 	}
 	p.Model = NormalizeModelID(p.Model)
@@ -532,10 +683,14 @@ type VisualRequest struct {
 	GuideOnly     bool
 }
 
-// StreamVisualAction sends a clean screenshot to holo4-27b-nvfp4 / qwen3-vl and streams JSON actions.
+// StreamVisualAction sends a clean screenshot to an external Visual Actor module (holo4-27b-nvfp4 etc.).
+// Known-broken qwen3-vl models are strictly blocked by ValidateVisualModel.
 func (r *Router) StreamVisualAction(ctx context.Context, req VisualRequest, onAction func(map[string]any)) (map[string]any, int64, error) {
 	cfg := r.GetConfig()
 	if err := ValidateEndpointURL(cfg.VisualURL); err != nil {
+		return nil, 0, err
+	}
+	if err := ValidateVisualModel(cfg.VisualModel); err != nil {
 		return nil, 0, err
 	}
 	modeHint := "执行点击/输入操作完成目标"
@@ -593,9 +748,126 @@ func (r *Router) StreamVisualAction(ctx context.Context, req VisualRequest, onAc
 	return firstAction, elapsed, nil
 }
 
+// SemanticGUIRequest carries structured AX+OCR context for text-based GUI planning without pixel VLMs.
+type SemanticGUIRequest struct {
+	Goal         string
+	FrontmostApp string
+	WindowTitle  string
+	ActiveURL    string
+	UIElements   []protocol.UIElement
+	OCRElements  []protocol.UIElement
+	StepHistory  []string
+	GuideOnly    bool
+}
+
+// RouteSemanticGUIAction uses qwen4-35b-a3b (with Qwen3.8-27B HA failover) to plan one GUI step over AX+OCR context.
+func (r *Router) RouteSemanticGUIAction(ctx context.Context, req SemanticGUIRequest) (map[string]any, int64, error) {
+	act, ms, _, err := r.RouteSemanticGUIActionWithModel(ctx, req)
+	return act, ms, err
+}
+
+// RouteSemanticGUIActionWithModel returns the planned action, total latency, and the actual model that succeeded.
+func (r *Router) RouteSemanticGUIActionWithModel(ctx context.Context, req SemanticGUIRequest) (map[string]any, int64, string, error) {
+	cfg := r.GetConfig()
+	userPrompt := formatSemanticGUIPrompt(req)
+
+	primaryModel := NormalizeModelID(cfg.DirectorModel)
+	primaryCtx, cancelPrimary := context.WithTimeout(ctx, 6*time.Second)
+	act, ms, err := r.callSemanticGUISSE(primaryCtx, cfg.DirectorURL, primaryModel, cfg.APIKey, userPrompt)
+	cancelPrimary()
+	if err == nil {
+		return act, ms, primaryModel, nil
+	}
+
+	if ctx.Err() != nil {
+		return nil, ms, primaryModel, ctx.Err()
+	}
+	if errors.Is(err, ErrOpenAIOfficialBlocked) || errors.Is(err, ErrUnusableVisualModel) {
+		return nil, ms, primaryModel, err
+	}
+	fallbackModel := NormalizeModelID(cfg.ComposerModel)
+	if fallbackModel == "" || fallbackModel == primaryModel {
+		return nil, ms, primaryModel, err
+	}
+	fallbackCtx, cancelFB := context.WithTimeout(ctx, 8*time.Second)
+	defer cancelFB()
+	fbAct, fbMs, fbErr := r.callSemanticGUISSE(fallbackCtx, cfg.ComposerURL, fallbackModel, cfg.APIKey, userPrompt)
+	return fbAct, ms + fbMs, fallbackModel, fbErr
+}
+
+func formatSemanticGUIPrompt(req SemanticGUIRequest) string {
+	uiSlice := req.UIElements
+	if len(uiSlice) > 80 {
+		uiSlice = uiSlice[:80]
+	}
+	ocrSlice := req.OCRElements
+	if len(ocrSlice) > 60 {
+		ocrSlice = ocrSlice[:60]
+	}
+	uiJSON, _ := json.Marshal(uiSlice)
+	ocrJSON, _ := json.Marshal(ocrSlice)
+	histJSON, _ := json.Marshal(req.StepHistory)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "goal: %s\n", req.Goal)
+	fmt.Fprintf(&b, "guide_only: %v\n", req.GuideOnly)
+	fmt.Fprintf(&b, "frontmost_app: %s\n", req.FrontmostApp)
+	fmt.Fprintf(&b, "window_title: %s\n", req.WindowTitle)
+	if req.ActiveURL != "" {
+		fmt.Fprintf(&b, "active_url: %s\n", req.ActiveURL)
+	}
+	fmt.Fprintf(&b, "step_history: %s\n", string(histJSON))
+	fmt.Fprintf(&b, "ui_elements: %s\n", string(uiJSON))
+	fmt.Fprintf(&b, "ocr_elements: %s\n", string(ocrJSON))
+	return b.String()
+}
+
+func (r *Router) callSemanticGUISSE(ctx context.Context, baseURL, model, apiKey, userPrompt string) (map[string]any, int64, error) {
+	if err := ValidateEndpointURL(baseURL); err != nil {
+		return nil, 0, err
+	}
+	if err := ValidateVisualModel(model); err != nil {
+		return nil, 0, err
+	}
+	payload := map[string]any{
+		"model":       NormalizeModelID(model),
+		"temperature": 0.0,
+		"max_tokens":  260,
+		"stream":      true,
+		"response_format": map[string]any{
+			"type": "json_object",
+		},
+		"chat_template_kwargs": map[string]any{
+			"enable_thinking": false,
+		},
+		"messages": []map[string]any{
+			{"role": "system", "content": SemanticGUISystemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	start := time.Now()
+	text, _, _, err := r.doStreamChat(ctx, baseURL, apiKey, payload, nil)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		return nil, elapsed, err
+	}
+	clean := extractFirstJSONObject(text)
+	var act map[string]any
+	if err := json.Unmarshal([]byte(clean), &act); err != nil || act == nil {
+		return nil, elapsed, fmt.Errorf("invalid semantic GUI JSON from %s: %w (raw=%q)", model, err, truncateForErr(text))
+	}
+	if _, ok := act["action"].(string); !ok {
+		return nil, elapsed, fmt.Errorf("missing action field from %s (raw=%q)", model, truncateForErr(text))
+	}
+	return act, elapsed, nil
+}
+
 // TestConnection runs a lightweight live ping and reports TTFT + model availability.
 func (r *Router) TestConnection(ctx context.Context, rawURL, model, apiKey string) (map[string]any, error) {
 	if err := ValidateEndpointURL(rawURL); err != nil {
+		return nil, err
+	}
+	if err := ValidateVisualModel(model); err != nil {
 		return nil, err
 	}
 	m := NormalizeModelID(model)

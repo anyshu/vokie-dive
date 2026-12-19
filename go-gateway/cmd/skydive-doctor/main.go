@@ -47,7 +47,6 @@ func main() {
 	gw := probe(strings.TrimRight(*orchURL, "/")+"/status", timeout)
 
 	cfg := modelclient.ConfigFromEnv(".env", ".vlm_profiles.json")
-	urlErr := modelclient.ValidateEndpointURL(cfg.DirectorURL)
 	var hints []string
 	if !gw.OK {
 		hints = append(hints, "Start skydive-gateway (./run.sh or go-gateway/bin/skydive-gateway)")
@@ -55,12 +54,39 @@ func main() {
 	if !jev.OK {
 		hints = append(hints, "Optional: start python/jev_worker.py on :18761 if using local MLX voiceprint/turn eval")
 	}
-	if urlErr != nil {
-		hints = append(hints, "Blocked endpoint URL: "+redact.Text(urlErr.Error()))
+
+	nonOpenAIOK := true
+	for _, ep := range []struct {
+		name string
+		url  string
+	}{
+		{"director_url", cfg.DirectorURL},
+		{"composer_url", cfg.ComposerURL},
+		{"visual_url", cfg.VisualURL},
+	} {
+		if strings.TrimSpace(ep.url) == "" {
+			continue
+		}
+		if err := modelclient.ValidateEndpointURL(ep.url); err != nil {
+			nonOpenAIOK = false
+			hints = append(hints, "Blocked "+ep.name+": "+redact.Text(err.Error()))
+		}
+	}
+	for _, mdl := range []struct {
+		name  string
+		model string
+	}{
+		{"director_model", cfg.DirectorModel},
+		{"composer_model", cfg.ComposerModel},
+		{"visual_model", cfg.VisualModel},
+	} {
+		if err := modelclient.ValidateVisualModel(mdl.model); err != nil {
+			hints = append(hints, "Blocked "+mdl.name+": "+redact.Text(err.Error()))
+		}
 	}
 
 	var modelCheck map[string]any
-	if *liveModel && urlErr == nil {
+	if *liveModel && nonOpenAIOK {
 		router, err := modelclient.NewRouter(cfg)
 		if err == nil {
 			res, err := router.TestConnection(context.Background(), cfg.DirectorURL, cfg.DirectorModel, cfg.APIKey)
@@ -69,6 +95,8 @@ func main() {
 			} else {
 				modelCheck = res
 			}
+		} else {
+			modelCheck = map[string]any{"ok": false, "error": redact.Text(err.Error())}
 		}
 	}
 
@@ -76,13 +104,19 @@ func main() {
 		"orchestrator": gw,
 		"jev_worker":   jev,
 		"model_config": map[string]any{
-			"director_url":   redact.Text(cfg.DirectorURL),
-			"director_model": cfg.DirectorModel,
-			"composer_model": cfg.ComposerModel,
-			"visual_model":   cfg.VisualModel,
-			"has_api_key":    cfg.HasAPIKey,
-			"api_key_masked": cfg.APIKeyMasked,
-			"non_openai_ok":  urlErr == nil,
+			"director_url":         redact.Text(cfg.DirectorURL),
+			"composer_url":         redact.Text(cfg.ComposerURL),
+			"visual_url":           redact.Text(cfg.VisualURL),
+			"director_model":       cfg.DirectorModel,
+			"composer_model":       cfg.ComposerModel,
+			"visual_model":         cfg.VisualModel,
+			"visual_enabled":       cfg.VisualEnabled,
+			"visual_explicit_url":  cfg.VisualExplicitURL,
+			"visual_module_status": cfg.VisualModuleStatus,
+			"blocked_models":       modelclient.BlockedModels(),
+			"has_api_key":          cfg.HasAPIKey,
+			"api_key_masked":       cfg.APIKeyMasked,
+			"non_openai_ok":        nonOpenAIOK,
 		},
 		"live_model": modelCheck,
 		"hints":      hints,

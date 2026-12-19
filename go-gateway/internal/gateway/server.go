@@ -73,23 +73,27 @@ type Server struct {
 	pending map[string]chan map[string]any
 	reqSeq  atomic.Uint64
 
-	stateMu     sync.RWMutex
-	runningTask *string
-	stepText    *string
-	tasks       []TaskRecord
-	traces      []TraceEvent
-	dirLatMs    []int64
-	skillHits   atomic.Int64
-	openaiCalls atomic.Int64
-	totalTurns  atomic.Int64
-	lastObs     *protocol.ObservationResponse
+	stateMu       sync.RWMutex
+	runningTask   *string
+	stepText      *string
+	tasks         []TaskRecord
+	traces        []TraceEvent
+	dirLatMs      []int64
+	skillHits     atomic.Int64
+	openaiCalls   atomic.Int64
+	totalTurns    atomic.Int64
+	lastObs       *protocol.ObservationResponse
+	installedApps []string
+
+	ConfirmTimeout time.Duration
 }
 
 type Options struct {
-	DataDir string
-	Router  *modelclient.Router
-	JevURL  string
-	TTL     time.Duration
+	DataDir        string
+	Router         *modelclient.Router
+	JevURL         string
+	TTL            time.Duration
+	ConfirmTimeout time.Duration
 }
 
 func NewServer(opts Options) *Server {
@@ -97,20 +101,25 @@ func NewServer(opts Options) *Server {
 	if dataDir == "" {
 		dataDir = "."
 	}
+	confirmTO := opts.ConfirmTimeout
+	if confirmTO <= 0 {
+		confirmTO = 15 * time.Second
+	}
 	return &Server{
 		Kernel: session.NewKernel(session.Options{
 			SessionPath: filepath.Join(dataDir, ".live_session.json"),
 			PrefsPath:   filepath.Join(dataDir, ".skydive_preferences.json"),
 			TTL:         opts.TTL,
 		}),
-		Notes:      appnotes.NewStore(filepath.Join(dataDir, ".app_notes.json")),
-		Fastpath:   fastpath.NewEngine(),
-		Duplex:     duplex.NewScheduler(),
-		Guard:      guard.New(),
-		Router:     opts.Router,
-		jevURL:     strings.TrimRight(opts.JevURL, "/"),
-		httpClient: &http.Client{Timeout: 4 * time.Second},
-		pending:    make(map[string]chan map[string]any),
+		Notes:          appnotes.NewStore(filepath.Join(dataDir, ".app_notes.json")),
+		Fastpath:       fastpath.NewEngine(),
+		Duplex:         duplex.NewScheduler(),
+		Guard:          guard.New(),
+		Router:         opts.Router,
+		jevURL:         strings.TrimRight(opts.JevURL, "/"),
+		httpClient:     &http.Client{Timeout: 4 * time.Second},
+		pending:        make(map[string]chan map[string]any),
+		ConfirmTimeout: confirmTO,
 	}
 }
 
@@ -319,6 +328,15 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 		if ve, ok := msg["voice_engine"].(string); ok && ve != "" {
 			s.Kernel.SetToggles(nil, nil, nil, ve)
 		}
+		if rawApps, ok := msg["installed_apps"].([]any); ok {
+			apps := make([]string, 0, len(rawApps))
+			for _, a := range rawApps {
+				if name, ok := a.(string); ok && strings.TrimSpace(name) != "" {
+					apps = append(apps, strings.TrimSpace(name))
+				}
+			}
+			s.setInstalledApps(apps)
+		}
 		s.RecordTrace("host_hello", "SkydiveHost connected", map[string]any{"capabilities": msg["capabilities"]})
 		s.PushSessionAndHUD()
 
@@ -366,6 +384,7 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 		if len(xy) >= 2 {
 			s.Fastpath.RecordDeixis(xy)
 		}
+		_, _ = s.Duplex.ClearActivePartialS1()
 		s.RecordTrace("human_yield_start", reason, map[string]any{"cursor_xy": xy})
 		s.PushSessionAndHUD()
 
@@ -374,6 +393,9 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 		s.Kernel.BumpEpoch("emergency_stop:" + reason)
 		s.setRunning(nil, nil)
 		s.Guard.ClearPendingConfirm()
+		if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+			s.emitRollbackSpeculative(entry, "emergency_stop")
+		}
 		s.RecordTrace("emergency_stop", reason, nil)
 		s.PushSessionAndHUD()
 
@@ -394,6 +416,11 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 		text, _ := msg["text"].(string)
 		if strings.TrimSpace(text) != "" {
 			go func() {
+				if s.Guard.HasPendingConfirm() {
+					if handled, _, _ := s.tryResolvePendingConfirm(context.Background(), text); handled {
+						return
+					}
+				}
 				_, _ = s.ProcessUtterance(context.Background(), text, "option_d", true)
 			}()
 		}
@@ -405,24 +432,41 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 			return
 		}
 		if s.Duplex.ShouldSuppressEcho(text, false) {
+			if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+				s.emitRollbackSpeculative(entry, "echo_suppressed")
+			}
 			s.RecordTrace("echo_suppressed", text, nil)
 			return
 		}
 		if !isFinal {
-			// Engage Stage 1 non-destructive SoftHold on early speech
+			// Engage Stage 1 non-destructive SoftHold on early speech + S0/S1 speculation
 			s.Duplex.SoftHoldStage1(250 * time.Millisecond)
 			_ = s.sendWS(map[string]any{"type": "preindex_screen", "reason": "vad_onset"})
+			s.handlePartialASRSpeculation(text)
 			return
 		}
-		decision := s.Duplex.EvaluateStage2(text, true)
-		switch decision {
-		case duplex.HoldRollbackS1:
-			s.triggerS1Rollback("asr_correction")
-		case duplex.HoldInterruptAbort:
-			s.Kernel.BumpEpoch("asr_interrupt")
-			_ = s.sendWS(map[string]any{"type": "abort_execution", "epoch": s.Kernel.Epoch()})
-		}
 		go func() {
+			if s.Guard.HasPendingConfirm() {
+				if handled, _, _ := s.tryResolvePendingConfirm(context.Background(), text); handled {
+					return
+				}
+			}
+			decision := s.Duplex.EvaluateStage2(text, true)
+			switch decision {
+			case duplex.HoldRollbackS1:
+				if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+					s.emitRollbackSpeculative(entry, "asr_correction")
+				}
+				s.triggerS1Rollback("asr_correction")
+			case duplex.HoldInterruptAbort:
+				if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+					s.emitRollbackSpeculative(entry, "asr_interrupt")
+				}
+				s.Kernel.BumpEpoch("asr_interrupt")
+				_ = s.sendWS(map[string]any{"type": "abort_execution", "epoch": s.Kernel.Epoch()})
+			default:
+				s.reconcilePartialS1OnFinal(text)
+			}
 			_, _ = s.ProcessUtterance(context.Background(), text, "asr", true)
 		}()
 
@@ -432,6 +476,9 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 			if json.Unmarshal(b, &obs) == nil {
 				s.stateMu.Lock()
 				s.lastObs = &obs
+				if len(obs.InstalledApps) > 0 {
+					s.installedApps = append([]string(nil), obs.InstalledApps...)
+				}
 				s.stateMu.Unlock()
 			}
 		}
@@ -451,19 +498,207 @@ func (s *Server) setRunning(task, step *string) {
 	s.stateMu.Unlock()
 }
 
-func (s *Server) triggerS1Rollback(reason string) bool {
-	s.Kernel.BumpEpoch(reason)
-	entry, ok := s.Duplex.PopLatestRollbackable()
-	if !ok {
-		return false
-	}
+func (s *Server) setInstalledApps(apps []string) {
+	s.stateMu.Lock()
+	s.installedApps = append([]string(nil), apps...)
+	s.stateMu.Unlock()
+}
+
+func (s *Server) getInstalledApps() []string {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return append([]string(nil), s.installedApps...)
+}
+
+func (s *Server) emitRollbackSpeculative(entry duplex.SpeculativeJournalEntry, reason string) {
 	s.RecordTrace("s1_rollback", fmt.Sprintf("rollback %s (%s)", entry.TxID, reason), map[string]any{"tx_id": entry.TxID, "app": entry.TargetApp})
 	_ = s.sendWS(map[string]any{
 		"type":       "rollback_speculative",
 		"request_id": s.nextReqID("rb"),
 		"tx_id":      entry.TxID,
 	})
+}
+
+func (s *Server) triggerS1Rollback(reason string) bool {
+	s.Kernel.BumpEpoch(reason)
+	entry, ok := s.Duplex.PopLatestRollbackable()
+	if !ok {
+		return false
+	}
+	s.emitRollbackSpeculative(entry, reason)
 	return true
+}
+
+func (s *Server) handlePartialASRSpeculation(partial string) {
+	if s.Guard.HasPendingConfirm() {
+		return
+	}
+	snap := s.Kernel.Snapshot()
+	mode := snap.Working.Mode
+	osCtx := snap.LastOSContext
+
+	s.stateMu.RLock()
+	var elements []protocol.UIElement
+	if s.lastObs != nil {
+		elements = append(elements, s.lastObs.UIElements...)
+		elements = append(elements, s.lastObs.OCRElements...)
+	}
+	installed := append([]string(nil), s.installedApps...)
+	s.stateMu.RUnlock()
+
+	if el, ok := s.Duplex.MatchS0HoverTarget(partial, mode, elements); ok {
+		act := map[string]any{
+			"action":      "hover",
+			"duration_ms": 220,
+			"wait_settle": false,
+		}
+		if el.ID > 0 {
+			act["id"] = el.ID
+		} else {
+			act["x"] = el.X
+			act["y"] = el.Y
+		}
+		_ = s.sendWS(map[string]any{
+			"type":       "execute_action",
+			"request_id": s.nextReqID("s0"),
+			"epoch":      s.Kernel.Epoch(),
+			"spec_tier":  duplex.TierS0,
+			"action":     act,
+		})
+		s.RecordTrace("partial_s0_hover", el.Text, map[string]any{"id": el.ID, "x": el.X, "y": el.Y})
+	}
+
+	if appName, ok := s.Duplex.MatchS1PartialOpenApp(partial, mode, installed); ok {
+		txID := s.nextReqID("s1p")
+		entry := duplex.SpeculativeJournalEntry{
+			TxID:             txID,
+			Tier:             duplex.TierS1,
+			Action:           "open_app",
+			TargetApp:        appName,
+			PrevFrontmostPID: osCtx.FrontmostPID,
+			CreatedAt:        time.Now().Unix(),
+		}
+		s.Duplex.SetActivePartialS1(entry)
+		s.Duplex.RecordSpeculative(entry)
+		s.Kernel.SetActiveDocCreated(appName, false)
+		act := map[string]any{
+			"action":      "open_app",
+			"name":        appName,
+			"wait_settle": true,
+		}
+		_ = s.sendWS(map[string]any{
+			"type":       "execute_action",
+			"request_id": s.nextReqID("exec"),
+			"epoch":      s.Kernel.Epoch(),
+			"spec_tier":  duplex.TierS1,
+			"tx_id":      txID,
+			"action":     act,
+		})
+		s.RecordTrace("partial_s1_open_app", appName, map[string]any{"tx_id": txID})
+	}
+}
+
+func (s *Server) reconcilePartialS1OnFinal(finalText string) {
+	activeApp, hasActive := s.Duplex.ActivePartialApp()
+	if !hasActive {
+		return
+	}
+	snap := s.Kernel.Snapshot()
+	fp := s.Fastpath.Match(finalText, snap.LastOSContext.FrontmostApp, snap.Working.Mode)
+	if fp.Matched {
+		if actName, _ := fp.Action["action"].(string); actName == "open_app" {
+			if targetApp, _ := fp.Action["name"].(string); strings.EqualFold(strings.TrimSpace(targetApp), strings.TrimSpace(activeApp)) {
+				return
+			}
+		}
+	}
+	if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+		s.Kernel.BumpEpoch("partial_s1_diverged")
+		s.emitRollbackSpeculative(entry, "partial_s1_diverged")
+	}
+}
+
+var confirmAffirmSet = map[string]bool{
+	"确认":   true,
+	"确定":   true,
+	"执行":   true,
+	"可以":   true,
+	"发吧":   true,
+	"删吧":   true,
+	"好的确认": true,
+	"yes":  true,
+	"confirm": true,
+	"ok":   true,
+}
+
+func normalizeConfirmPhrase(s string) string {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\n', '\r', '。', '！', '？', '，', '、', ',', '.', '!', '?':
+			return -1
+		default:
+			return r
+		}
+	}, lower)
+}
+
+func (s *Server) tryResolvePendingConfirm(ctx context.Context, text string) (handled bool, approved bool, detail string) {
+	if !s.Guard.HasPendingConfirm() {
+		return false, false, ""
+	}
+	stripped := normalizeConfirmPhrase(text)
+	if stripped == "" {
+		return false, false, ""
+	}
+	id, _, pid, obsEpoch, sessEpoch := s.Guard.PendingConfirmFull()
+	if id == "" {
+		return false, false, ""
+	}
+
+	negZH := []string{"不", "别", "否", "等等", "稍等", "暂不", "取消", "算了", "不要", "停"}
+	if stripped == "no" || stripped == "cancel" || stripped == "stop" || containsAnySubstr(stripped, negZH) {
+		if !s.Guard.ResolveConfirmation(id, false) {
+			return false, false, ""
+		}
+		s.RecordTrace("confirm_rejected", redact.Text(text), nil)
+		s.PushSessionAndHUD()
+		return true, false, "cancelled_by_user"
+	}
+
+	if !confirmAffirmSet[stripped] {
+		return false, false, ""
+	}
+
+	if sessEpoch != 0 && s.Kernel.Epoch() != sessEpoch {
+		_ = s.Guard.ResolveConfirmation(id, false)
+		s.RecordTrace("confirm_target_drifted", "session_epoch_drifted", nil)
+		s.PushSessionAndHUD()
+		return true, false, "target_drifted: session_epoch_drifted"
+	}
+
+	ok, reason := s.RecheckConfirmTarget(ctx, pid, obsEpoch)
+	if !ok {
+		_ = s.Guard.ResolveConfirmation(id, false)
+		s.RecordTrace("confirm_target_drifted", reason, nil)
+		s.PushSessionAndHUD()
+		return true, false, "target_drifted: " + reason
+	}
+	if !s.Guard.ResolveConfirmation(id, true) {
+		return false, false, ""
+	}
+	s.RecordTrace("confirm_approved", reason, nil)
+	s.PushSessionAndHUD()
+	return true, true, "approved"
+}
+
+func containsAnySubstr(s string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // ProcessUtterance runs the complete v3 Virtual Live pipeline for a user utterance.
@@ -487,33 +722,34 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 		s.PushSessionAndHUD()
 	}()
 
-	epochCtx, epoch := s.Kernel.BeginEpochContext()
-	ctx, cancel := context.WithCancel(parentCtx)
-	defer cancel()
-	go func() {
-		select {
-		case <-epochCtx.Done():
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-
-	snap := s.Kernel.Snapshot()
-	osCtx := snap.LastOSContext
-
-	// Handle mid-clause self-correction + S1 rollback (e.g. "打开访达……算了别开访达打开备忘录")
+	// Handle mid-clause self-correction + S1 rollback BEFORE binding epochCtx
+	// (e.g. "打开访达……算了别开访达打开备忘录")
 	effectiveUtterance := cleanInput
 	if m := reMidClauseRollback.FindStringSubmatch(cleanInput); len(m) == 3 {
 		s.triggerS1Rollback("mid_clause_correction")
 		effectiveUtterance = strings.TrimSpace(m[2])
 		s.RecordTrace("mid_clause_rewrite", fmt.Sprintf("rolled back -> %s", redact.Text(effectiveUtterance)), nil)
-		// Re-grab epoch after bump
-		epochCtx, epoch = s.Kernel.BeginEpochContext()
-		_ = epochCtx
 	}
+
+	epochCtx, epoch := s.Kernel.BeginEpochContext()
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+	go func(epCtx context.Context) {
+		select {
+		case <-epCtx.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}(epochCtx)
+
+	snap := s.Kernel.Snapshot()
+	osCtx := snap.LastOSContext
 
 	// Mode-aware endpointing: never drop natural prose inside co_writing/dictation/editable focus
 	if !duplex.ShouldProcessUtterance(effectiveUtterance, snap.Working.Mode, osCtx.IsEditable) {
+		if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+			s.emitRollbackSpeculative(entry, "ambient_filtered")
+		}
 		task.Status = "completed"
 		task.Intent = protocol.IntentAmbientIgnore
 		task.Detail = "ambient_filtered"
@@ -530,20 +766,32 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 		task.Model = "fastpath-l0"
 		task.LatencyMs = time.Since(start).Milliseconds()
 		if actName, _ := fp.Action["action"].(string); actName == "open_app" {
-			txID := s.nextReqID("s1")
 			targetApp, _ := fp.Action["name"].(string)
-			s.Duplex.RecordSpeculative(duplex.SpeculativeJournalEntry{
-				TxID:             txID,
-				Tier:             duplex.TierS1,
-				Action:           actName,
-				TargetApp:        targetApp,
-				PrevFrontmostPID: osCtx.FrontmostPID,
-			})
-			s.Kernel.SetActiveDocCreated(targetApp, false)
-			if dispatchToHost {
-				s.dispatchExecute(ctx, epoch, txID, duplex.TierS1, fp.Action)
+			if entry, deduped := s.Duplex.ConsumeMatchingPartialS1(targetApp); deduped {
+				s.Kernel.SetActiveDocCreated(targetApp, false)
+				task.Detail = fmt.Sprintf("deduped_partial_s1: %s (tx=%s)", targetApp, entry.TxID)
+				s.RecordTrace("partial_s1_deduped", targetApp, map[string]any{"tx_id": entry.TxID})
+			} else {
+				if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+					s.emitRollbackSpeculative(entry, "l0_open_app_replaced")
+				}
+				txID := s.nextReqID("s1")
+				s.Duplex.RecordSpeculative(duplex.SpeculativeJournalEntry{
+					TxID:             txID,
+					Tier:             duplex.TierS1,
+					Action:           actName,
+					TargetApp:        targetApp,
+					PrevFrontmostPID: osCtx.FrontmostPID,
+				})
+				s.Kernel.SetActiveDocCreated(targetApp, false)
+				if dispatchToHost {
+					s.dispatchExecute(ctx, epoch, txID, duplex.TierS1, fp.Action)
+				}
 			}
 		} else {
+			if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+				s.emitRollbackSpeculative(entry, "l0_other_action")
+			}
 			if actName == "hotkey" {
 				if ks, ok := fp.Action["keys"].([]string); ok && len(ks) == 2 && ks[0] == "cmd" && ks[1] == "n" {
 					s.Kernel.SetActiveDocCreated(osCtx.FrontmostApp, true)
@@ -561,6 +809,9 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 	}
 
 	// 2. LiveDirector (A800 qwen4-35b-a3b with Qwen3.8-27B HA failover)
+	if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+		s.emitRollbackSpeculative(entry, "diverged_to_director")
+	}
 	if s.Router == nil {
 		task.Status = "failed"
 		task.Detail = "model_router_unconfigured"
@@ -687,82 +938,55 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 				s.dispatchExecute(ctx, epoch, "", duplex.ClassifySpeculativeTier(act), act)
 			}
 			task.Detail = "gui_fast hotkey " + strings.Join(dec.Hotkey, "+")
-		} else if dec.Goal != "" {
-			task.Detail = "gui_fast: " + dec.Goal
+		} else if strings.TrimSpace(dec.Goal) != "" {
+			if fp := s.Fastpath.Match(dec.Goal, osCtx.FrontmostApp, protocol.ModeCommand); fp.Matched {
+				task.Detail = "gui_fast->fastpath: " + fp.Detail
+				task.Model = dec.SourceModel + "+fastpath-l0"
+				if actName, _ := fp.Action["action"].(string); actName == "open_app" {
+					txID := s.nextReqID("s1")
+					targetApp, _ := fp.Action["name"].(string)
+					s.Duplex.RecordSpeculative(duplex.SpeculativeJournalEntry{
+						TxID:             txID,
+						Tier:             duplex.TierS1,
+						Action:           actName,
+						TargetApp:        targetApp,
+						PrevFrontmostPID: osCtx.FrontmostPID,
+					})
+					s.Kernel.SetActiveDocCreated(targetApp, false)
+					if dispatchToHost {
+						s.dispatchExecute(ctx, epoch, txID, duplex.TierS1, fp.Action)
+					}
+				} else if dispatchToHost {
+					s.dispatchExecute(ctx, epoch, "", duplex.ClassifySpeculativeTier(fp.Action), fp.Action)
+				}
+			} else if dispatchToHost {
+				detail, ms, usedModel, loopErr := s.runMultiStepGUILoop(ctx, epoch, dec.Goal, false, 6)
+				task.LatencyMs += ms
+				if usedModel != "" {
+					task.Model = dec.SourceModel + "+" + usedModel
+				}
+				if loopErr != nil {
+					task.Detail = "gui_fast_react_error: " + redact.Text(loopErr.Error())
+				} else {
+					task.Detail = "gui_fast->react: " + detail
+				}
+			} else {
+				task.Detail = "gui_fast_deferred: " + dec.Goal
+			}
 		}
 
 	case protocol.IntentGUIGrounding, protocol.IntentScreenGuideOrQA:
 		guideOnly := dec.Intent == protocol.IntentScreenGuideOrQA
-		if sk, ok := s.Fastpath.LookupSkill(osCtx.FrontmostApp, dec.Goal); ok && !guideOnly {
-			s.skillHits.Add(1)
-			if dispatchToHost {
-				s.dispatchExecute(ctx, epoch, "", duplex.TierS2, sk.Action)
+		if dispatchToHost {
+			detail, ms, usedModel, loopErr := s.runMultiStepGUILoop(ctx, epoch, dec.Goal, guideOnly, 8)
+			task.LatencyMs += ms
+			if usedModel != "" {
+				task.Model = dec.SourceModel + "+" + usedModel
 			}
-			task.Detail = "skill_cache_hit: " + dec.Goal
-		} else if dispatchToHost && s.hasHostConn() {
-			obsResp, err := s.HostRPC(ctx, map[string]any{
-				"type":               "observe_request",
-				"epoch":              epoch,
-				"som_mode":           "clean",
-				"region_union_popup": true,
-			}, 4*time.Second)
-			if err == nil {
-				b64, _ := obsResp["screenshot_b64"].(string)
-				elJSON, _ := json.Marshal(obsResp["ui_elements"])
-				act, vms, err := s.Router.StreamVisualAction(ctx, modelclient.VisualRequest{
-					Goal:          dec.Goal,
-					ScreenshotB64: b64,
-					ElementsJSON:  string(elJSON),
-					GuideOnly:     guideOnly,
-				}, nil)
-				task.LatencyMs += vms
-				if err == nil && act != nil {
-					if guideOnly {
-						act["action"] = "annotate"
-						if _, ok := act["style"]; !ok {
-							act["style"] = "arrow_callout"
-						}
-					}
-					execResp := s.dispatchExecute(ctx, epoch, "", duplex.ClassifySpeculativeTier(act), act)
-					if execResp != nil {
-						if res, ok := execResp["result"].(map[string]any); ok {
-							if okFlag, _ := res["ok"].(bool); !okFlag && !guideOnly {
-								// Second-pass 2x Retina ROI zoom retry when initial grounding fails
-								if rx, hasX := act["x"].(float64); hasX {
-									if ry, hasY := act["y"].(float64); hasY {
-										if roiObs, err := s.HostRPC(ctx, map[string]any{
-											"type":               "observe_request",
-											"epoch":              epoch,
-											"som_mode":           "clean",
-											"region_union_popup": true,
-											"roi_focus":          []float64{rx, ry},
-										}, 4*time.Second); err == nil {
-											roiB64, _ := roiObs["roi_b64"].(string)
-											if roiB64 == "" {
-												roiB64, _ = roiObs["screenshot_b64"].(string)
-											}
-											roiEls, _ := json.Marshal(roiObs["ui_elements"])
-											if retryAct, rvms, rerr := s.Router.StreamVisualAction(ctx, modelclient.VisualRequest{
-												Goal:          dec.Goal + " (2x Retina ROI retry)",
-												ScreenshotB64: roiB64,
-												ElementsJSON:  string(roiEls),
-												GuideOnly:     false,
-											}, nil); rerr == nil && retryAct != nil {
-												task.LatencyMs += rvms
-												s.dispatchExecute(ctx, epoch, "", duplex.ClassifySpeculativeTier(retryAct), retryAct)
-												act = retryAct
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-					if !guideOnly && !snap.Working.DryRun {
-						s.Fastpath.SaveSkill(osCtx.FrontmostApp, dec.Goal, act, false, snap.Working.DryRun)
-					}
-					task.Detail = fmt.Sprintf("visual(%s): %v", dec.Intent, act["action"])
-				}
+			if loopErr != nil {
+				task.Detail = "gui_loop_error: " + redact.Text(loopErr.Error())
+			} else {
+				task.Detail = detail
 			}
 		} else {
 			task.Detail = "visual_deferred: " + dec.Goal
@@ -781,6 +1005,501 @@ func (s *Server) hasHostConn() bool {
 	s.wsMu.RLock()
 	defer s.wsMu.RUnlock()
 	return s.hostConn != nil
+}
+
+// runMultiStepGUILoop executes a bounded closed-loop ReAct cycle (observe -> plan -> guard -> execute)
+// using external Visual Actor when VisualReady() is true, or AX+OCR Semantic Grounder (qwen4-35b-a3b) on standby.
+func (s *Server) runMultiStepGUILoop(ctx context.Context, epoch uint64, goal string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
+	if maxSteps <= 0 {
+		maxSteps = 8
+	}
+	if s.Router == nil {
+		return "", 0, "", errors.New("model_router_unconfigured")
+	}
+
+	snap := s.Kernel.Snapshot()
+	osCtx := snap.LastOSContext
+
+	if !guideOnly {
+		if sk, ok := s.Fastpath.LookupSkill(osCtx.FrontmostApp, goal); ok {
+			s.skillHits.Add(1)
+			if snap.Working.DryRun {
+				s.sendDryRunPreview(ctx, epoch, sk.Action, nil)
+				return "dry_run_skill: " + goal, 0, "skill-cache", nil
+			}
+			if s.hasHostConn() {
+				resp := s.dispatchExecute(ctx, epoch, "", duplex.TierS2, sk.Action)
+				if res, ok := resp["result"].(map[string]any); ok {
+					if okFlag, _ := res["ok"].(bool); okFlag {
+						return "skill_cache_hit: " + goal, 0, "skill-cache", nil
+					}
+				}
+			} else {
+				return "skill_cache_hit: " + goal, 0, "skill-cache", nil
+			}
+		}
+	}
+
+	s.Guard.ResetRepeat()
+	var stepHistory []string
+	var executedSteps int
+	var lastSingleAction map[string]any
+	var lastWasHighRisk bool
+
+	for step := 1; step <= maxSteps; step++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "cancelled", totalMs, modelUsed, ctxErr
+		}
+		if abort, reason := s.Guard.ShouldAbortMicroBatch(0, false); abort {
+			s.RecordTrace("react_aborted", reason, map[string]any{"step": step})
+			return "aborted: " + reason, totalMs, modelUsed, nil
+		}
+
+		// Observe latest screen state
+		var obs protocol.ObservationResponse
+		if s.hasHostConn() {
+			obsResp, obsErr := s.HostRPC(ctx, map[string]any{
+				"type":               "observe_request",
+				"epoch":              epoch,
+				"som_mode":           "clean",
+				"region_union_popup": true,
+			}, 4*time.Second)
+			if obsErr == nil {
+				if b, mErr := json.Marshal(obsResp); mErr == nil {
+					_ = json.Unmarshal(b, &obs)
+				}
+			}
+		}
+		if obs.FrontmostApp == "" && len(obs.UIElements) == 0 && len(obs.OCRElements) == 0 {
+			s.stateMu.RLock()
+			if s.lastObs != nil {
+				obs = *s.lastObs
+			}
+			s.stateMu.RUnlock()
+		}
+		if obs.FrontmostApp == "" {
+			obs.FrontmostApp = osCtx.FrontmostApp
+		}
+		if obs.WindowTitle == "" {
+			obs.WindowTitle = osCtx.WindowTitle
+		}
+		if obs.ActiveURL == "" {
+			obs.ActiveURL = osCtx.ActiveURL
+		}
+		if obs.FrontmostPID == 0 {
+			obs.FrontmostPID = osCtx.FrontmostPID
+		}
+
+		// Plan next step
+		var act map[string]any
+		var stepMs int64
+		var planErr error
+
+		if s.Router.VisualReady() {
+			elJSON, _ := json.Marshal(obs.UIElements)
+			act, stepMs, planErr = s.Router.StreamVisualAction(ctx, modelclient.VisualRequest{
+				Goal:          goal,
+				ScreenshotB64: obs.ScreenshotB64,
+				ElementsJSON:  string(elJSON),
+				GuideOnly:     guideOnly,
+			}, nil)
+			totalMs += stepMs
+			if planErr == nil && act != nil {
+				modelUsed = s.Router.GetConfig().VisualModel
+			}
+		}
+		if !s.Router.VisualReady() || planErr != nil || act == nil {
+			var semanticModel string
+			act, stepMs, semanticModel, planErr = s.Router.RouteSemanticGUIActionWithModel(ctx, modelclient.SemanticGUIRequest{
+				Goal:         goal,
+				FrontmostApp: obs.FrontmostApp,
+				WindowTitle:  obs.WindowTitle,
+				ActiveURL:    obs.ActiveURL,
+				UIElements:   obs.UIElements,
+				OCRElements:  obs.OCRElements,
+				StepHistory:  stepHistory,
+				GuideOnly:    guideOnly,
+			})
+			totalMs += stepMs
+			if semanticModel != "" {
+				modelUsed = semanticModel
+			} else {
+				modelUsed = s.Router.GetConfig().DirectorModel
+			}
+			if planErr != nil {
+				return "planner_error", totalMs, modelUsed, planErr
+			}
+		}
+		if act == nil {
+			return "empty_action", totalMs, modelUsed, errors.New("empty_action_from_planner")
+		}
+
+		actName, _ := act["action"].(string)
+		if actName == "done" {
+			summary, _ := act["summary"].(string)
+			if strings.TrimSpace(summary) == "" {
+				summary = "done"
+			}
+			if executedSteps == 1 && !snap.Working.DryRun && !lastWasHighRisk && !guideOnly && lastSingleAction != nil {
+				s.saveSingleStepSkill(obs.FrontmostApp, goal, lastSingleAction, osCtx.IsSecure, snap.Working.DryRun)
+			}
+			return summary, totalMs, modelUsed, nil
+		}
+
+		if guideOnly {
+			act["action"] = "annotate"
+			if st, _ := act["style"].(string); strings.TrimSpace(st) == "" {
+				act["style"] = "arrow_callout"
+			}
+			if lbl, _ := act["label"].(string); strings.TrimSpace(lbl) == "" {
+				act["label"] = goal
+			}
+			if s.hasHostConn() {
+				s.dispatchExecute(ctx, epoch, "", duplex.TierS0, act)
+			}
+			return fmt.Sprintf("annotate: %v", act["label"]), totalMs, modelUsed, nil
+		}
+
+		outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, act, step, maxSteps)
+		if outcome.highRiskArmed {
+			lastWasHighRisk = true
+		}
+		if outcome.repeatTripped {
+			return "repeat_breaker_tripped: " + outcome.repeatSig, totalMs, modelUsed, nil
+		}
+		if outcome.dryRunPreviewed {
+			return fmt.Sprintf("dry_run_preview(%s): %s", actName, outcome.repeatSig), totalMs, modelUsed, nil
+		}
+		if outcome.highRiskCancelled {
+			return "cancelled_high_risk", totalMs, modelUsed, nil
+		}
+
+		stepOK := outcome.stepOK
+		stepDetail := outcome.stepDetail
+
+		if !stepOK && s.hasHostConn() && s.Router.VisualReady() {
+			if rx, hasX := extractFloat(act["x"]); hasX {
+				if ry, hasY := extractFloat(act["y"]); hasY {
+					if roiResp, rErr := s.HostRPC(ctx, map[string]any{
+						"type":               "observe_request",
+						"epoch":              epoch,
+						"som_mode":           "clean",
+						"region_union_popup": true,
+						"roi_focus":          []float64{rx, ry},
+					}, 4*time.Second); rErr == nil {
+						var roiObs protocol.ObservationResponse
+						if b, mErr := json.Marshal(roiResp); mErr == nil {
+							_ = json.Unmarshal(b, &roiObs)
+						}
+						if roiObs.FrontmostApp == "" {
+							roiObs.FrontmostApp = obs.FrontmostApp
+						}
+						if roiObs.FrontmostPID == 0 {
+							roiObs.FrontmostPID = obs.FrontmostPID
+						}
+						if roiObs.ObservationEpoch == 0 {
+							roiObs.ObservationEpoch = obs.ObservationEpoch
+						}
+						roiB64 := roiObs.ROIB64
+						if roiB64 == "" {
+							roiB64 = roiObs.ScreenshotB64
+						}
+						roiEls, _ := json.Marshal(roiObs.UIElements)
+						if retryAct, rvms, rerr := s.Router.StreamVisualAction(ctx, modelclient.VisualRequest{
+							Goal:          goal + " (2x Retina ROI retry)",
+							ScreenshotB64: roiB64,
+							ElementsJSON:  string(roiEls),
+							GuideOnly:     false,
+						}, nil); rerr == nil && retryAct != nil {
+							totalMs += rvms
+							retryOut := s.guardAndExecuteGUIStep(ctx, epoch, goal, roiObs, retryAct, step, maxSteps)
+							if retryOut.highRiskArmed {
+								lastWasHighRisk = true
+							}
+							if retryOut.repeatTripped {
+								return "repeat_breaker_tripped: " + retryOut.repeatSig, totalMs, modelUsed, nil
+							}
+							if retryOut.dryRunPreviewed {
+								return fmt.Sprintf("dry_run_preview(%v): %s", retryAct["action"], retryOut.repeatSig), totalMs, modelUsed, nil
+							}
+							if retryOut.highRiskCancelled {
+								return "cancelled_high_risk", totalMs, modelUsed, nil
+							}
+							act = retryAct
+							actName, _ = act["action"].(string)
+							stepOK = retryOut.stepOK
+							stepDetail = retryOut.stepDetail
+						}
+					}
+				}
+			}
+		}
+
+		executedSteps++
+		lastSingleAction = act
+		stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=%s id=%v text=%v op=%v ok=%v detail=%s",
+			step, actName, act["id"], act["text"], act["op"], stepOK, stepDetail))
+	}
+
+	if executedSteps == 1 && !snap.Working.DryRun && !lastWasHighRisk && !guideOnly && lastSingleAction != nil {
+		s.saveSingleStepSkill(osCtx.FrontmostApp, goal, lastSingleAction, osCtx.IsSecure, snap.Working.DryRun)
+	}
+	if len(stepHistory) > 0 {
+		return stepHistory[len(stepHistory)-1], totalMs, modelUsed, nil
+	}
+	return "max_steps_reached", totalMs, modelUsed, nil
+}
+
+type guardedStepOutcome struct {
+	stepOK            bool
+	stepDetail        string
+	repeatTripped     bool
+	repeatSig         string
+	dryRunPreviewed   bool
+	highRiskArmed     bool
+	highRiskCancelled bool
+}
+
+func (s *Server) saveSingleStepSkill(app, goal string, act map[string]any, osSecure, dryRun bool) {
+	allowSec, _ := act["allow_secure"].(bool)
+	s.Fastpath.SaveSkill(app, goal, act, osSecure || allowSec, dryRun)
+}
+
+func (s *Server) guardAndExecuteGUIStep(
+	ctx context.Context,
+	sessionEpoch uint64,
+	goal string,
+	obs protocol.ObservationResponse,
+	act map[string]any,
+	step, maxSteps int,
+) guardedStepOutcome {
+	actName, _ := act["action"].(string)
+	sig := buildActionSignature(act)
+	if tripped, cnt := s.Guard.CheckRepeatBreaker(sig); tripped {
+		s.RecordTrace("repeat_breaker", fmt.Sprintf("tripped after %d repeats: %s", cnt, sig), nil)
+		return guardedStepOutcome{repeatTripped: true, repeatSig: sig}
+	}
+
+	snap := s.Kernel.Snapshot()
+	allEls := make([]protocol.UIElement, 0, len(obs.UIElements)+len(obs.OCRElements))
+	allEls = append(allEls, obs.UIElements...)
+	allEls = append(allEls, obs.OCRElements...)
+
+	if snap.Working.DryRun {
+		s.sendDryRunPreview(ctx, sessionEpoch, act, allEls)
+		return guardedStepOutcome{dryRunPreviewed: true, repeatSig: sig}
+	}
+
+	out := guardedStepOutcome{stepOK: true, stepDetail: actName}
+	if isHighRisk, riskReason := guard.ClassifyHighRiskAction(act, allEls, goal); isHighRisk {
+		out.highRiskArmed = true
+		confirmID := s.nextReqID("confirm")
+		desc := fmt.Sprintf("高危操作确认: %s (%s)", goal, riskReason)
+		ch := s.Guard.ArmConfirmation(confirmID, desc, obs.FrontmostPID, obs.ObservationEpoch, sessionEpoch)
+		_ = s.sendWS(map[string]any{"type": "feedback_sound", "kind": "confirm"})
+		_ = s.sendWS(map[string]any{"type": "voice_say", "text": "请确认是否执行：" + riskReason})
+		if elMap := findPreviewElementMap(act, allEls); elMap != nil {
+			_ = s.sendWS(map[string]any{
+				"type":     "preview_box",
+				"color":    "red",
+				"duration": 10.0,
+				"element":  elMap,
+			})
+		}
+		s.PushSessionAndHUD()
+
+		confirmTO := s.ConfirmTimeout
+		if confirmTO <= 0 {
+			confirmTO = 15 * time.Second
+		}
+		approved, awaitErr := s.Guard.WaitConfirmation(ctx, confirmID, ch, confirmTO)
+		s.PushSessionAndHUD()
+		if awaitErr != nil || !approved {
+			s.RecordTrace("high_risk_cancelled", riskReason, map[string]any{"approved": approved, "err": fmt.Sprint(awaitErr)})
+			out.highRiskCancelled = true
+			out.stepOK = false
+			return out
+		}
+	}
+
+	s.setRunning(&goal, strPtr(fmt.Sprintf("step %d/%d: %s", step, maxSteps, actName)))
+	s.PushSessionAndHUD()
+
+	if actName == "browser_control" {
+		if s.hasHostConn() {
+			bcResp, bcErr := s.HostRPC(ctx, map[string]any{
+				"type":       "browser_control",
+				"request_id": s.nextReqID("bc"),
+				"op":         act["op"],
+				"app":        obs.FrontmostApp,
+				"pid":        obs.FrontmostPID,
+				"url":        act["url"],
+				"js":         act["js"],
+			}, 5*time.Second)
+			if bcErr != nil {
+				out.stepOK = false
+				out.stepDetail = bcErr.Error()
+			} else if res, ok := bcResp["result"].(map[string]any); ok {
+				if okFlag, has := res["ok"].(bool); has {
+					out.stepOK = okFlag
+				}
+				out.stepDetail = formatBrowserControlDetail(res, actName)
+			}
+		}
+		return out
+	}
+
+	if s.hasHostConn() {
+		execResp := s.dispatchExecute(ctx, sessionEpoch, "", duplex.ClassifySpeculativeTier(act), act)
+		if execResp == nil {
+			out.stepOK = false
+			out.stepDetail = "rpc_nil"
+		} else if res, ok := execResp["result"].(map[string]any); ok {
+			if okFlag, has := res["ok"].(bool); has {
+				out.stepOK = okFlag
+			}
+			if d, _ := res["detail"].(string); d != "" {
+				out.stepDetail = d
+			} else if eStr, _ := res["error"].(string); eStr != "" {
+				out.stepDetail = eStr
+			}
+		}
+	}
+	return out
+}
+
+func formatBrowserControlDetail(res map[string]any, fallback string) string {
+	var parts []string
+	if d, _ := res["detail"].(string); strings.TrimSpace(d) != "" {
+		parts = append(parts, "detail="+d)
+	}
+	if eStr, _ := res["error"].(string); strings.TrimSpace(eStr) != "" {
+		parts = append(parts, "error="+eStr)
+	}
+	if u, _ := res["url"].(string); strings.TrimSpace(u) != "" {
+		parts = append(parts, "url="+u)
+	}
+	if rVal, exists := res["result"]; exists && rVal != nil {
+		if rs := compactValue(rVal, 300); rs != "" {
+			parts = append(parts, "result="+rs)
+		}
+	}
+	if domVal, exists := res["dom"]; exists && domVal != nil {
+		if ds := compactValue(domVal, 600); ds != "" {
+			parts = append(parts, "dom="+ds)
+		}
+	}
+	if len(parts) == 0 {
+		return fallback
+	}
+	return strings.Join(parts, "; ")
+}
+
+func compactValue(v any, maxRunes int) string {
+	var s string
+	switch tv := v.(type) {
+	case string:
+		s = strings.TrimSpace(tv)
+	default:
+		if b, err := json.Marshal(tv); err == nil {
+			s = string(b)
+		}
+	}
+	if s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes]) + "..."
+	}
+	return s
+}
+
+func (s *Server) sendDryRunPreview(ctx context.Context, epoch uint64, act map[string]any, elements []protocol.UIElement) {
+	actName, _ := act["action"].(string)
+	elMap := findPreviewElementMap(act, elements)
+	if s.hasHostConn() {
+		if elMap != nil {
+			_ = s.sendWS(map[string]any{
+				"type":     "preview_box",
+				"color":    "cyan",
+				"duration": 2.5,
+				"element":  elMap,
+			})
+		}
+		ann := map[string]any{
+			"action":   "annotate",
+			"label":    fmt.Sprintf("[Dry-Run] %s", actName),
+			"style":    "box",
+			"duration": 2.5,
+		}
+		if idVal, ok := act["id"]; ok {
+			ann["id"] = idVal
+		}
+		if xVal, ok := act["x"]; ok {
+			ann["x"] = xVal
+		}
+		if yVal, ok := act["y"]; ok {
+			ann["y"] = yVal
+		}
+		s.dispatchExecute(ctx, epoch, "", duplex.TierS0, ann)
+	}
+	s.RecordTrace("dry_run_preview", actName, map[string]any{"action": act})
+}
+
+func findPreviewElementMap(act map[string]any, elements []protocol.UIElement) map[string]any {
+	if targetID, ok := extractFloat(act["id"]); ok && int(targetID) > 0 {
+		for _, el := range elements {
+			if el.ID == int(targetID) {
+				return map[string]any{
+					"id":     el.ID,
+					"source": el.Source,
+					"role":   el.Role,
+					"text":   el.Text,
+					"x":      el.X,
+					"y":      el.Y,
+					"w":      el.W,
+					"h":      el.H,
+				}
+			}
+		}
+	}
+	if rx, okX := extractFloat(act["x"]); okX {
+		if ry, okY := extractFloat(act["y"]); okY {
+			lbl, _ := act["text"].(string)
+			return map[string]any{
+				"id":     0,
+				"source": "semantic",
+				"role":   "button",
+				"text":   lbl,
+				"x":      int(rx),
+				"y":      int(ry),
+				"w":      80,
+				"h":      36,
+			}
+		}
+	}
+	return nil
+}
+
+func extractFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func buildActionSignature(act map[string]any) string {
+	return fmt.Sprintf("%v|id=%v|x=%v|y=%v|text=%v|keys=%v|op=%v|url=%v|q=%v",
+		act["action"], act["id"], act["x"], act["y"], act["text"], act["keys"], act["op"], act["url"], act["query"])
 }
 
 func (s *Server) dispatchExecute(ctx context.Context, epoch uint64, txID, tier string, action map[string]any) map[string]any {
@@ -862,7 +1581,7 @@ func (s *Server) RecheckConfirmTarget(ctx context.Context, expectedPID int32, ex
 		"expected_epoch": expectedEpoch,
 	}, 2*time.Second)
 	if err != nil {
-		return true, "unavailable: " + err.Error()
+		return false, "recheck_failed: " + err.Error()
 	}
 	valid, reason := guard.ParseValidateTargetResult(resp)
 	if valid {
@@ -886,6 +1605,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	copy(hist, s.tasks)
 	rt := s.runningTask
 	s.stateMu.RUnlock()
+	visualStatus := "ax_ocr_semantic_standby"
+	visualEnabled := "auto"
+	blockedModels := modelclient.BlockedModels()
+	if s.Router != nil {
+		cfg := s.Router.GetConfig()
+		visualStatus = s.Router.VisualModuleStatus()
+		visualEnabled = cfg.VisualEnabled
+		blockedModels = s.Router.BlockedModels()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
 		"host_connected":       s.hasHostConn(),
@@ -902,6 +1630,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"continuous_execution": snap.Working.ContinuousExecution,
 		"speed_profile":        snap.Working.SpeedProfile,
 		"voice_engine":         snap.Working.VoiceEngine,
+		"visual_module_status": visualStatus,
+		"visual_enabled":       visualEnabled,
+		"blocked_models":       blockedModels,
 	})
 }
 
@@ -958,21 +1689,35 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 		Approved bool `json:"approved"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	id, _, pid, ep := s.Guard.PendingConfirm()
+	id, _, pid, obsEpoch, sessEpoch := s.Guard.PendingConfirmFull()
 	if id == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "detail": "no_pending_confirmation"})
 		return
 	}
-	defer s.Guard.ClearPendingConfirm()
 	if !body.Approved {
+		_ = s.Guard.ResolveConfirmation(id, false)
+		s.PushSessionAndHUD()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "approved": false})
 		return
 	}
-	ok, reason := s.RecheckConfirmTarget(r.Context(), pid, ep)
+	if sessEpoch != 0 && s.Kernel.Epoch() != sessEpoch {
+		_ = s.Guard.ResolveConfirmation(id, false)
+		s.PushSessionAndHUD()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "target_drifted: session_epoch_drifted"})
+		return
+	}
+	ok, reason := s.RecheckConfirmTarget(r.Context(), pid, obsEpoch)
 	if !ok {
+		_ = s.Guard.ResolveConfirmation(id, false)
+		s.PushSessionAndHUD()
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "target_drifted: " + reason})
 		return
 	}
+	if !s.Guard.ResolveConfirmation(id, true) {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "confirmation_already_resolved"})
+		return
+	}
+	s.PushSessionAndHUD()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "approved": true, "recheck": reason})
 }
 
@@ -1154,39 +1899,53 @@ func (s *Server) handleVLMConfig(w http.ResponseWriter, r *http.Request) {
 		cfg := s.Router.GetConfig()
 		profiles, activeID := s.Router.Profiles()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":                true,
-			"backend":           cfg.Backend,
-			"url":               cfg.DirectorURL,
-			"director_url":      cfg.DirectorURL,
-			"director_model":    cfg.DirectorModel,
-			"composer_url":      cfg.ComposerURL,
-			"composer_model":    cfg.ComposerModel,
-			"visual_url":        cfg.VisualURL,
-			"visual_model":      cfg.VisualModel,
-			"has_api_key":       cfg.HasAPIKey,
-			"api_key_masked":    cfg.APIKeyMasked,
-			"active_profile_id": activeID,
-			"profiles":          profiles,
+			"ok":                   true,
+			"backend":              cfg.Backend,
+			"url":                  cfg.DirectorURL,
+			"director_url":         cfg.DirectorURL,
+			"director_model":       cfg.DirectorModel,
+			"composer_url":         cfg.ComposerURL,
+			"composer_model":       cfg.ComposerModel,
+			"visual_url":           cfg.VisualURL,
+			"visual_model":         cfg.VisualModel,
+			"visual_enabled":       cfg.VisualEnabled,
+			"visual_explicit_url":  cfg.VisualExplicitURL,
+			"visual_module_status": s.Router.VisualModuleStatus(),
+			"visual_ready":         s.Router.VisualReady(),
+			"blocked_models":       s.Router.BlockedModels(),
+			"has_api_key":          cfg.HasAPIKey,
+			"api_key_masked":       cfg.APIKeyMasked,
+			"active_profile_id":    activeID,
+			"profiles":             profiles,
 		})
 	case http.MethodPost:
 		var body struct {
-			Backend       string `json:"backend"`
-			URL           string `json:"url"`
-			DirectorURL   string `json:"director_url"`
-			DirectorModel string `json:"director_model"`
-			ComposerURL   string `json:"composer_url"`
-			ComposerModel string `json:"composer_model"`
-			VisualURL     string `json:"visual_url"`
-			VisualModel   string `json:"visual_model"`
-			APIKey        string `json:"api_key"`
+			Backend       string  `json:"backend"`
+			URL           string  `json:"url"`
+			DirectorURL   string  `json:"director_url"`
+			DirectorModel string  `json:"director_model"`
+			ComposerURL   string  `json:"composer_url"`
+			ComposerModel string  `json:"composer_model"`
+			VisualURL     *string `json:"visual_url"`
+			VisualModel   string  `json:"visual_model"`
+			VisualEnabled string  `json:"visual_enabled"`
+			APIKey        string  `json:"api_key"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
+		if !modelclient.IsValidVisualEnabled(body.VisualEnabled) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid visual_enabled: must be auto, enabled, or disabled"})
+			return
+		}
 		dURL := body.DirectorURL
 		if dURL == "" {
 			dURL = body.URL
+		}
+		vURL := ""
+		if body.VisualURL != nil {
+			vURL = strings.TrimSpace(*body.VisualURL)
 		}
 		next := modelclient.Config{
 			Backend:       body.Backend,
@@ -1194,13 +1953,21 @@ func (s *Server) handleVLMConfig(w http.ResponseWriter, r *http.Request) {
 			DirectorModel: body.DirectorModel,
 			ComposerURL:   body.ComposerURL,
 			ComposerModel: body.ComposerModel,
-			VisualURL:     body.VisualURL,
+			VisualURL:     vURL,
 			VisualModel:   body.VisualModel,
+			VisualEnabled: body.VisualEnabled,
 			APIKey:        body.APIKey,
 		}
 		if err := s.Router.UpdateConfig(next); err != nil {
-			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+			code := http.StatusBadRequest
+			if errors.Is(err, modelclient.ErrOpenAIOfficialBlocked) {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]any{"ok": false, "error": redact.Text(err.Error())})
 			return
+		}
+		if body.VisualURL != nil && strings.TrimSpace(*body.VisualURL) == "" {
+			s.Router.ClearExternalVisualURL()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": s.Router.GetConfig()})
 	default:
@@ -1230,6 +1997,8 @@ func (s *Server) handleVLMConfigTest(w http.ResponseWriter, r *http.Request) {
 		code := http.StatusBadGateway
 		if errors.Is(err, modelclient.ErrOpenAIOfficialBlocked) {
 			code = http.StatusForbidden
+		} else if errors.Is(err, modelclient.ErrUnusableVisualModel) {
+			code = http.StatusBadRequest
 		}
 		writeJSON(w, code, map[string]any{"ok": false, "error": redact.Text(err.Error())})
 		return

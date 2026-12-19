@@ -1,14 +1,24 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -327,5 +337,1057 @@ func TestRESTCompatibilityEndpoints(t *testing.T) {
 	_ = resp.Body.Close()
 	if strings.Contains(buf.String(), "UltraSecret99") {
 		t.Fatalf("spoken password leaked in /traces: %s", buf.String())
+	}
+}
+
+// --- Minimal stdlib RFC 6455 WebSocket test client (zero external dependencies) ---
+
+type testWSClient struct {
+	conn net.Conn
+	br   *bufio.Reader
+	wmu  sync.Mutex
+}
+
+func dialTestWS(t *testing.T, wsURL string) *testWSClient {
+	t.Helper()
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyBytes [16]byte
+	_, _ = rand.Read(keyBytes[:])
+	wsKey := base64.StdEncoding.EncodeToString(keyBytes[:])
+	path := u.RequestURI()
+	if path == "" {
+		path = "/"
+	}
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		path, u.Host, wsKey)
+	if _, err := conn.Write([]byte(req)); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = conn.Close()
+		t.Fatalf("expected 101 Switching Protocols, got %d", resp.StatusCode)
+	}
+	h := sha1.New()
+	h.Write([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	expectedAccept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+	if resp.Header.Get("Sec-WebSocket-Accept") != expectedAccept {
+		_ = conn.Close()
+		t.Fatalf("invalid Sec-WebSocket-Accept")
+	}
+	return &testWSClient{conn: conn, br: br}
+}
+
+func (c *testWSClient) Close() {
+	_ = c.conn.Close()
+}
+
+func (c *testWSClient) WriteJSON(v any) error {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	var hdr [14]byte
+	hdr[0] = 0x81 // FIN + Text
+	n := len(payload)
+	hn := 2
+	switch {
+	case n < 126:
+		hdr[1] = 0x80 | byte(n)
+	case n <= 65535:
+		hdr[1] = 0x80 | 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		hn = 4
+	default:
+		hdr[1] = 0x80 | 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+		hn = 10
+	}
+	var mask [4]byte
+	_, _ = rand.Read(mask[:])
+	copy(hdr[hn:hn+4], mask[:])
+	hn += 4
+	if _, err := c.conn.Write(hdr[:hn]); err != nil {
+		return err
+	}
+	masked := make([]byte, n)
+	for i := 0; i < n; i++ {
+		masked[i] = payload[i] ^ mask[i%4]
+	}
+	if n > 0 {
+		_, err = c.conn.Write(masked)
+	}
+	return err
+}
+
+func (c *testWSClient) ReadJSON(timeout time.Duration) (map[string]any, error) {
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+			return nil, err
+		}
+		op := hdr[0] & 0x0F
+		masked := (hdr[1] & 0x80) != 0
+		length := uint64(hdr[1] & 0x7F)
+		switch length {
+		case 126:
+			var ext [2]byte
+			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+				return nil, err
+			}
+			length = uint64(binary.BigEndian.Uint16(ext[:]))
+		case 127:
+			var ext [8]byte
+			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+				return nil, err
+			}
+			length = binary.BigEndian.Uint64(ext[:])
+		}
+		var mask [4]byte
+		if masked {
+			if _, err := io.ReadFull(c.br, mask[:]); err != nil {
+				return nil, err
+			}
+		}
+		payload := make([]byte, int(length))
+		if length > 0 {
+			if _, err := io.ReadFull(c.br, payload); err != nil {
+				return nil, err
+			}
+			if masked {
+				for i := range payload {
+					payload[i] ^= mask[i%4]
+				}
+			}
+		}
+		if op == 0x8 {
+			return nil, io.EOF
+		}
+		if op == 0x9 || op == 0xA {
+			continue
+		}
+		var msg map[string]any
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			return nil, err
+		}
+		return msg, nil
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func TestQwen3VLQuarantineAndPluggableVisualSlot(t *testing.T) {
+	// 1. ValidateVisualModel rejects case-insensitive *qwen3-vl* including org prefixes (L1)
+	for _, bad := range []string{"qwen3-vl", "Qwen3-VL-Plus", "QWEN3-VL-72B-Instruct", "Qwen/Qwen3-VL-72B", "ft:qwen3-vl-8b"} {
+		if err := modelclient.ValidateVisualModel(bad); !errors.Is(err, modelclient.ErrUnusableVisualModel) {
+			t.Fatalf("expected ErrUnusableVisualModel for %q, got %v", bad, err)
+		}
+	}
+	if err := modelclient.ValidateVisualModel("holo4-27b-nvfp4"); err != nil {
+		t.Fatalf("expected holo4-27b-nvfp4 allowed, got %v", err)
+	}
+	if err := modelclient.ValidateVisualModel(""); err != nil {
+		t.Fatalf("expected empty model allowed, got %v", err)
+	}
+
+	// 2. NewRouter & SaveProfile reject qwen3-vl
+	if _, err := modelclient.NewRouter(modelclient.Config{
+		DirectorURL: "https://next-api.fazhiplus.com/v1",
+		VisualModel: "qwen3-vl",
+	}); !errors.Is(err, modelclient.ErrUnusableVisualModel) {
+		t.Fatalf("expected NewRouter to reject qwen3-vl, got %v", err)
+	}
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:      "openai",
+		DirectorURL:  "https://next-api.fazhiplus.com/v1",
+		APIKey:       "dummy-key",
+		ProfilesPath: filepath.Join(t.TempDir(), ".vlm_profiles.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := router.SaveProfile(modelclient.Profile{
+		Name:  "broken-vl",
+		URL:   "https://next-api.fazhiplus.com/v1",
+		Model: "Qwen3-VL-Plus",
+	}); !errors.Is(err, modelclient.ErrUnusableVisualModel) {
+		t.Fatalf("expected SaveProfile to reject Qwen3-VL-Plus, got %v", err)
+	}
+
+	// 3. Default standby status without explicit visual_url
+	if router.VisualReady() {
+		t.Fatalf("expected VisualReady()=false by default")
+	}
+	if got := router.VisualModuleStatus(); got != "ax_ocr_semantic_standby" {
+		t.Fatalf("expected ax_ocr_semantic_standby, got %q", got)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+
+	// Check GET /status & GET /vlm-config
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/status", nil))
+	var st map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &st)
+	if st["visual_module_status"] != "ax_ocr_semantic_standby" || st["visual_enabled"] != "auto" {
+		t.Fatalf("unexpected /status visual fields: %v", st)
+	}
+
+	// POST /vlm-config rejects qwen3-vl*
+	w = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/vlm-config", strings.NewReader(`{"visual_model":"Qwen3-VL-Plus"}`)))
+	if w.Code != http.StatusBadRequest && w.Code != http.StatusForbidden {
+		t.Fatalf("expected 400/403 rejecting Qwen3-VL-Plus, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// POST /vlm-config with explicit independent visual_url switches to external_pixel_vlm_ready
+	w = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/vlm-config", strings.NewReader(`{"visual_url":"http://127.0.0.1:9009/v1","visual_model":"holo4-27b-nvfp4"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating external visual_url, got %d (%s)", w.Code, w.Body.String())
+	}
+	if !router.VisualReady() || router.VisualModuleStatus() != "external_pixel_vlm_ready" {
+		t.Fatalf("expected external_pixel_vlm_ready after explicit visual_url, got ready=%v status=%s", router.VisualReady(), router.VisualModuleStatus())
+	}
+
+	// POST /vlm-config with visual_enabled="disabled" returns to standby
+	w = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/vlm-config", strings.NewReader(`{"visual_enabled":"disabled"}`)))
+	if w.Code != http.StatusOK || router.VisualReady() || router.VisualModuleStatus() != "ax_ocr_semantic_standby" {
+		t.Fatalf("expected standby when disabled, code=%d ready=%v status=%s", w.Code, router.VisualReady(), router.VisualModuleStatus())
+	}
+
+	// M1: Setting visual_url equal to director_url resets VisualExplicitURL=false; changing director_url refreshes VisualURL when !VisualExplicitURL
+	if err := router.UpdateConfig(modelclient.Config{
+		VisualEnabled: "auto",
+		VisualURL:     "https://next-api.fazhiplus.com/v1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfgM1 := router.GetConfig()
+	if cfgM1.VisualExplicitURL || router.VisualReady() || router.VisualModuleStatus() != "ax_ocr_semantic_standby" {
+		t.Fatalf("expected VisualExplicitURL reset when matching director_url, got %+v", cfgM1)
+	}
+	if err := router.UpdateConfig(modelclient.Config{
+		DirectorURL: "https://alt-gateway.example.local/v1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfgM1b := router.GetConfig()
+	if cfgM1b.VisualURL != "https://alt-gateway.example.local/v1" || cfgM1b.VisualExplicitURL {
+		t.Fatalf("expected VisualURL synced to DirectorURL when !VisualExplicitURL, got %+v", cfgM1b)
+	}
+}
+
+func TestMultiStepGUILoopReActRepeatBreakerAndDryRun(t *testing.T) {
+	var stepSeq atomic.Int32
+	var mode atomic.Value
+	mode.Store("three_step")
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		var out string
+		switch mode.Load().(string) {
+		case "three_step":
+			switch stepSeq.Add(1) {
+			case 1:
+				out = `{"action":"click_id","id":12,"high_risk":false}`
+			case 2:
+				out = `{"action":"browser_control","op":"set_url","url":"https://example.com/docs","high_risk":false}`
+			default:
+				out = `{"action":"done","summary":"opened_target_page"}`
+			}
+		case "repeat":
+			out = `{"action":"click_id","id":99,"high_risk":false}`
+		case "dry_run":
+			out = `{"action":"click_id","id":12,"high_risk":false}`
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockLLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockLLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/live/v1"
+	client := dialTestWS(t, wsURL)
+	defer client.Close()
+
+	var mu sync.Mutex
+	var actions []string
+	var previews []string
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":          "observe_response",
+					"request_id":    reqID,
+					"frontmost_app": "Google Chrome",
+					"frontmost_pid": 555,
+					"ui_elements": []map[string]any{
+						{"id": 12, "source": "ax", "role": "AXButton", "text": "打开文档", "x": 100, "y": 200, "w": 80, "h": 30},
+					},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				actName, _ := act["action"].(string)
+				mu.Lock()
+				actions = append(actions, actName)
+				mu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true, "detail": "ok"},
+				})
+			case "browser_control":
+				op, _ := msg["op"].(string)
+				mu.Lock()
+				actions = append(actions, "browser_control:"+op)
+				mu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":       "browser_control_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true, "detail": "navigated"},
+				})
+			case "preview_box":
+				color, _ := msg["color"].(string)
+				mu.Lock()
+				previews = append(previews, color)
+				mu.Unlock()
+			}
+		}
+	}()
+
+	// Wait briefly for WS host connection registration
+	deadline := time.Now().Add(time.Second)
+	for !srv.hasHostConn() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Subtest 1: 3-step ReAct loop
+	detail, _, _, err := srv.runMultiStepGUILoop(context.Background(), 1, "打开目标网页", false, 8)
+	if err != nil {
+		t.Fatalf("3-step ReAct failed: %v", err)
+	}
+	if detail != "opened_target_page" {
+		t.Fatalf("expected opened_target_page, got %q", detail)
+	}
+	mu.Lock()
+	gotActs := append([]string(nil), actions...)
+	actions = nil
+	mu.Unlock()
+	if len(gotActs) != 2 || gotActs[0] != "click_id" || gotActs[1] != "browser_control:set_url" {
+		t.Fatalf("unexpected 3-step sequence: %v", gotActs)
+	}
+	if _, cached := srv.Fastpath.LookupSkill("Google Chrome", "打开目标网页"); cached {
+		t.Fatalf("multi-step task must not be cached as single-step SkillCache")
+	}
+
+	// Subtest 2: repeat_breaker trips on 3rd identical action
+	mode.Store("repeat")
+	detail, _, _, err = srv.runMultiStepGUILoop(context.Background(), 1, "重复测试", false, 8)
+	if err != nil || !strings.HasPrefix(detail, "repeat_breaker_tripped:") {
+		t.Fatalf("expected repeat_breaker_tripped, got detail=%q err=%v", detail, err)
+	}
+	mu.Lock()
+	repeatActs := len(actions)
+	actions = nil
+	mu.Unlock()
+	if repeatActs != 2 {
+		t.Fatalf("expected only 2 executions before 3rd tripped breaker, got %d", repeatActs)
+	}
+
+	// Subtest 3: Dry-Run converts mutating action to preview_box/annotate without clicking
+	mode.Store("dry_run")
+	srv.Kernel.SetToggles(nil, boolPtr(true), nil, "")
+	detail, _, _, err = srv.runMultiStepGUILoop(context.Background(), 1, "预览点击", false, 8)
+	if err != nil || !strings.HasPrefix(detail, "dry_run_preview(") {
+		t.Fatalf("expected dry_run_preview, got detail=%q err=%v", detail, err)
+	}
+	mu.Lock()
+	dryActs := append([]string(nil), actions...)
+	dryPrev := append([]string(nil), previews...)
+	mu.Unlock()
+	for _, a := range dryActs {
+		if a == "click_id" {
+			t.Fatalf("dry_run must NEVER dispatch click_id, got %v", dryActs)
+		}
+	}
+	if len(dryPrev) == 0 {
+		t.Fatalf("expected preview_box in dry_run")
+	}
+	client.Close()
+	<-doneCh
+}
+
+func TestIntentGUIFastEmptyHotkeyFallback(t *testing.T) {
+	var directorPayload atomic.Value
+	directorPayload.Store(`{"intent":"gui_fast","goal":"打开备忘录","hotkey":[],"next_mode":"command"}`)
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		sysPrompt := ""
+		if len(msgs) > 0 {
+			if m0, ok := msgs[0].(map[string]any); ok {
+				sysPrompt, _ = m0["content"].(string)
+			}
+		}
+		out := directorPayload.Load().(string)
+		if strings.Contains(sysPrompt, "Semantic Grounder") {
+			userMsg := ""
+			if len(msgs) > 1 {
+				if m1, ok := msgs[len(msgs)-1].(map[string]any); ok {
+					userMsg, _ = m1["content"].(string)
+				}
+			}
+			// Alternate click_id then done
+			if strings.Contains(userMsg, "action=click_id") {
+				out = `{"action":"done","summary":"clicked_submit"}`
+			} else {
+				out = `{"action":"click_id","id":7}`
+			}
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	router, _ := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockLLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockLLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/live/v1"
+	client := dialTestWS(t, wsURL)
+	defer client.Close()
+
+	var mu sync.Mutex
+	var executed []map[string]any
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":          "observe_response",
+					"request_id":    reqID,
+					"frontmost_app": "Safari",
+					"ui_elements": []map[string]any{
+						{"id": 7, "role": "AXButton", "text": "提交表单", "x": 300, "y": 400, "w": 80, "h": 32},
+					},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				mu.Lock()
+				executed = append(executed, act)
+				mu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Case 1: gui_fast empty hotkey falls back to Fastpath ("打开备忘录" -> Notes)
+	task1, err := srv.ProcessUtterance(context.Background(), "请帮我切换到笔记软件", "test", true)
+	if err != nil || !strings.Contains(task1.Detail, "gui_fast->fastpath") {
+		t.Fatalf("expected gui_fast->fastpath, got detail=%q err=%v", task1.Detail, err)
+	}
+	mu.Lock()
+	if len(executed) != 1 || executed[0]["action"] != "open_app" || executed[0]["name"] != "Notes" {
+		t.Fatalf("expected open_app Notes, got %v", executed)
+	}
+	executed = nil
+	mu.Unlock()
+
+	// Case 2: gui_fast empty hotkey falls back to runMultiStepGUILoop
+	directorPayload.Store(`{"intent":"gui_fast","goal":"点击提交表单","hotkey":[],"next_mode":"command"}`)
+	task2, err := srv.ProcessUtterance(context.Background(), "帮我点那个表单按钮", "test", true)
+	if err != nil || !strings.Contains(task2.Detail, "gui_fast->react: clicked_submit") {
+		t.Fatalf("expected gui_fast->react: clicked_submit, got detail=%q err=%v", task2.Detail, err)
+	}
+	mu.Lock()
+	if len(executed) != 1 || executed[0]["action"] != "click_id" {
+		t.Fatalf("expected click_id via ReAct fallback, got %v", executed)
+	}
+	mu.Unlock()
+}
+
+func TestHighRiskConfirmationGate(t *testing.T) {
+	// 1. Unit check ClassifyHighRiskAction (including non-false-positive export button)
+	if hr, _ := guard.ClassifyHighRiskAction(
+		map[string]any{"action": "click_id", "id": 3},
+		[]protocol.UIElement{{ID: 3, Text: "导出"}},
+		"点击打开导出按钮",
+	); hr {
+		t.Fatalf("harmless export button must NOT be flagged high-risk")
+	}
+	if hr, _ := guard.ClassifyHighRiskAction(
+		map[string]any{"action": "hotkey", "keys": []string{"cmd", "q"}},
+		nil,
+		"退出应用",
+	); !hr {
+		t.Fatalf("Cmd+Q must be flagged high-risk")
+	}
+	if hr, _ := guard.ClassifyHighRiskAction(
+		map[string]any{"action": "click_id", "id": 9},
+		[]protocol.UIElement{{ID: 9, Text: "删除项目"}},
+		"确认清理",
+	); !hr {
+		t.Fatalf("delete button must be flagged high-risk")
+	}
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		userMsg := ""
+		if len(msgs) > 1 {
+			if m1, ok := msgs[len(msgs)-1].(map[string]any); ok {
+				userMsg, _ = m1["content"].(string)
+			}
+		}
+		out := `{"action":"click_id","id":9,"high_risk":true,"risk_reason":"删除重要文件"}`
+		if strings.Contains(userMsg, "action=click_id") {
+			out = `{"action":"done","summary":"deleted_confirmed"}`
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	router, _ := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockLLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockLLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+
+	runCase := func(name string, confirmTimeout time.Duration, validTarget bool, actionReply string) (string, int, uint64) {
+		t.Helper()
+		srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: confirmTimeout})
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+		defer client.Close()
+
+		var clickCount atomic.Int32
+		var sawConfirmCue atomic.Bool
+		var gotValidateEpoch atomic.Uint64
+		const obsEpoch uint64 = 42
+		go func() {
+			for {
+				msg, err := client.ReadJSON(2 * time.Second)
+				if err != nil {
+					return
+				}
+				typ, _ := msg["type"].(string)
+				reqID, _ := msg["request_id"].(string)
+				switch typ {
+				case "observe_request":
+					_ = client.WriteJSON(map[string]any{
+						"type":              "observe_response",
+						"request_id":        reqID,
+						"observation_epoch": obsEpoch,
+						"frontmost_app":     "Notes",
+						"frontmost_pid":     888,
+						"ui_elements": []map[string]any{
+							{"id": 9, "role": "AXButton", "text": "删除项目", "x": 200, "y": 200, "w": 80, "h": 30},
+						},
+					})
+				case "hud_state":
+					if pc, ok := msg["pending_confirmation"].(string); ok && pc != "" && !sawConfirmCue.Swap(true) {
+						if actionReply != "" {
+							go func() {
+								time.Sleep(15 * time.Millisecond)
+								_ = client.WriteJSON(map[string]any{"type": "asr", "text": actionReply, "is_final": true})
+							}()
+						}
+					}
+				case "validate_target":
+					if epF, ok := msg["expected_epoch"].(float64); ok {
+						gotValidateEpoch.Store(uint64(epF))
+					}
+					_ = client.WriteJSON(map[string]any{
+						"type":       "rpc_response",
+						"request_id": reqID,
+						"result":     map[string]any{"valid": validTarget, "reason": "test_check"},
+					})
+				case "execute_action":
+					clickCount.Add(1)
+					_ = client.WriteJSON(map[string]any{
+						"type":       "execute_result",
+						"request_id": reqID,
+						"result":     map[string]any{"ok": true},
+					})
+				}
+			}
+		}()
+		for !srv.hasHostConn() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Session epoch is 1, while observation_epoch is 42 (C1 verifies validate_target receives 42, not 1)
+		detail, _, _, err := srv.runMultiStepGUILoop(context.Background(), srv.Kernel.Epoch(), "删除当前项目", false, 6)
+		if err != nil {
+			t.Fatalf("%s unexpected err: %v", name, err)
+		}
+		return detail, int(clickCount.Load()), gotValidateEpoch.Load()
+	}
+
+	if d, clicks, ep := runCase("approve_valid", 2*time.Second, true, "确认"); d != "deleted_confirmed" || clicks != 1 || ep != 42 {
+		t.Fatalf("approve_valid failed: detail=%q clicks=%d validate_epoch=%d (want 42)", d, clicks, ep)
+	}
+	if d, clicks, ep := runCase("approve_exact_punct", 2*time.Second, true, "好的，确认！"); d != "deleted_confirmed" || clicks != 1 || ep != 42 {
+		t.Fatalf("approve_exact_punct failed: detail=%q clicks=%d validate_epoch=%d", d, clicks, ep)
+	}
+	if d, clicks, _ := runCase("approve_drifted", 2*time.Second, false, "确认"); d != "cancelled_high_risk" || clicks != 0 {
+		t.Fatalf("approve_drifted failed: detail=%q clicks=%d", d, clicks)
+	}
+	// H3: Negative prefixes containing positive substrings MUST reject, never approve!
+	for _, negPhrase := range []string{"取消", "不确定", "不确认", "别执行", "不可以", "别发吧", "等等"} {
+		if d, clicks, _ := runCase("neg_"+negPhrase, 2*time.Second, true, negPhrase); d != "cancelled_high_risk" || clicks != 0 {
+			t.Fatalf("neg phrase %q MUST cancel without clicking, got detail=%q clicks=%d", negPhrase, d, clicks)
+		}
+	}
+	if d, clicks, _ := runCase("timeout", 80*time.Millisecond, true, ""); d != "cancelled_high_risk" || clicks != 0 {
+		t.Fatalf("timeout failed: detail=%q clicks=%d", d, clicks)
+	}
+}
+
+func TestGuardrailArmWaitNoSignalLossAndFailClosedRecheck(t *testing.T) {
+	// H1: Resolve arriving BEFORE WaitConfirmation starts must NOT lose the signal
+	g := guard.New()
+	ch := g.ArmConfirmation("c1", "delete file", 100, 7, 1)
+	if g.ResolveConfirmation("wrong-id", true) {
+		t.Fatalf("ResolveConfirmation must reject mismatched id")
+	}
+	if !g.ResolveConfirmation("c1", true) {
+		t.Fatalf("ResolveConfirmation with matching id must succeed before WaitConfirmation")
+	}
+	approved, err := g.WaitConfirmation(context.Background(), "c1", ch, time.Second)
+	if err != nil || !approved {
+		t.Fatalf("WaitConfirmation missed early buffered signal: approved=%v err=%v", approved, err)
+	}
+
+	// M2: RecheckConfirmTarget must fail-closed when host is connected and RPC fails/times out
+	srv := NewServer(Options{DataDir: t.TempDir()})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	ok, reason := srv.RecheckConfirmTarget(shortCtx, 100, 7)
+	if ok || !strings.HasPrefix(reason, "recheck_failed:") {
+		t.Fatalf("expected fail-closed recheck_failed when host times out, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestRetinaROIRetryPassesHighRiskGateAndBrowserDetail(t *testing.T) {
+	// H2 + M3: 2x Retina ROI retry action passes through CheckRepeatBreaker & ClassifyHighRiskAction,
+	// and browser_control preserves url/result/dom (truncated <=600 chars) in stepDetail.
+	var callNum atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		var out string
+		switch callNum.Add(1) {
+		case 1:
+			// Initial visual click fails -> triggers roi_focus
+			out = `{"action":"click","x":150,"y":250}`
+		case 2:
+			// 2x Retina ROI retry proposes high-risk delete click -> MUST be gated & cancelled
+			out = `{"action":"click_id","id":77,"high_risk":true,"risk_reason":"删除账户"}`
+		case 3:
+			// For browser_control M3 check
+			out = `{"action":"browser_control","op":"get_dom"}`
+		default:
+			out = `{"action":"done","summary":"dom_checked"}`
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockLLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockLLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		VisualURL:     mockLLM.URL,
+		VisualModel:   "holo4-27b-nvfp4",
+		VisualEnabled: "enabled",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 80 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	var roiClickDispatched atomic.Bool
+	longDOM := strings.Repeat("<div>hello</div>", 60) // > 600 chars
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 5,
+					"frontmost_app":     "Google Chrome",
+					"frontmost_pid":     303,
+					"ui_elements": []map[string]any{
+						{"id": 77, "role": "AXButton", "text": "删除账户", "x": 150, "y": 250, "w": 80, "h": 30},
+					},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				if act["action"] == "click_id" {
+					roiClickDispatched.Store(true)
+				}
+				// First click fails (ok: false) to trigger roi_focus retry
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": false, "error": "missed_target"},
+				})
+			case "browser_control":
+				_ = client.WriteJSON(map[string]any{
+					"type":       "browser_control_result",
+					"request_id": reqID,
+					"result": map[string]any{
+						"ok":     true,
+						"url":    "https://example.local/app",
+						"result": "ok_eval",
+						"dom":    longDOM,
+					},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// H2: ROI retry returns high-risk click_id -> ConfirmTimeout expires -> must cancel without dispatching click_id
+	detail, _, _, err := srv.runMultiStepGUILoop(context.Background(), 1, "点击目标", false, 4)
+	if err != nil || detail != "cancelled_high_risk" || roiClickDispatched.Load() {
+		t.Fatalf("expected ROI retry cancelled_high_risk without dispatching click_id, got detail=%q err=%v dispatched=%v",
+			detail, err, roiClickDispatched.Load())
+	}
+
+	// M3: browser_control stepDetail preserves url, result, and truncated dom (<=600 chars) in stepHistory
+	out := srv.guardAndExecuteGUIStep(context.Background(), 1, "读取页面", protocol.ObservationResponse{
+		FrontmostApp: "Google Chrome",
+		FrontmostPID: 303,
+	}, map[string]any{"action": "browser_control", "op": "get_dom"}, 1, 4)
+	if !out.stepOK || !strings.Contains(out.stepDetail, "url=https://example.local/app") || !strings.Contains(out.stepDetail, "result=ok_eval") || !strings.Contains(out.stepDetail, "dom=") {
+		t.Fatalf("browser_control detail missing fields: %q", out.stepDetail)
+	}
+	if len([]rune(out.stepDetail)) > 720 {
+		t.Fatalf("expected dom truncated around 600 chars, got total len %d", len([]rune(out.stepDetail)))
+	}
+}
+
+func TestPartialASRSpeculationS0HoverS1DedupAndDivergeRollback(t *testing.T) {
+	srv := NewServer(Options{DataDir: t.TempDir()})
+	srv.stateMu.Lock()
+	srv.lastObs = &protocol.ObservationResponse{
+		FrontmostApp: "Finder",
+		UIElements: []protocol.UIElement{
+			{ID: 42, Role: "AXButton", Text: "导出报告", X: 400, Y: 100, W: 90, H: 30},
+		},
+	}
+	srv.stateMu.Unlock()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	var mu sync.Mutex
+	var events []map[string]any
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			if typ == "execute_action" || typ == "rollback_speculative" {
+				mu.Lock()
+				events = append(events, msg)
+				mu.Unlock()
+				if typ == "execute_action" {
+					reqID, _ := msg["request_id"].(string)
+					_ = client.WriteJSON(map[string]any{
+						"type":       "execute_result",
+						"request_id": reqID,
+						"result":     map[string]any{"ok": true},
+					})
+				}
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Hello reports installed apps
+	_ = client.WriteJSON(map[string]any{
+		"type":           "hello",
+		"installed_apps": []string{"Safari", "Notes", "WeChat"},
+	})
+	time.Sleep(30 * time.Millisecond)
+
+	// 1. S0 hover + 400ms debounce
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "点击导出", "is_final": false})
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "点击导出报告", "is_final": false})
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	hoverCount := 0
+	for _, ev := range events {
+		if ev["type"] == "execute_action" {
+			act, _ := ev["action"].(map[string]any)
+			if act["action"] == "hover" && ev["spec_tier"] == duplex.TierS0 {
+				hoverCount++
+			}
+		}
+	}
+	events = nil
+	mu.Unlock()
+	if hoverCount != 1 {
+		t.Fatalf("expected exactly 1 debounced S0 hover, got %d", hoverCount)
+	}
+
+	// 2. Incomplete "打开微" must NOT trigger S1
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微", "is_final": false})
+	time.Sleep(40 * time.Millisecond)
+	mu.Lock()
+	if len(events) != 0 {
+		t.Fatalf("incomplete '打开微' must not trigger S1, got %v", events)
+	}
+	mu.Unlock()
+
+	// 3. Partial S1 "打开微信" -> launches WeChat once, final "打开微信" dedups (no duplicate open_app)
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微信", "is_final": false})
+	time.Sleep(40 * time.Millisecond)
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微信", "is_final": true})
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	openCount := 0
+	for _, ev := range events {
+		if ev["type"] == "execute_action" {
+			act, _ := ev["action"].(map[string]any)
+			if act["action"] == "open_app" && act["name"] == "WeChat" {
+				openCount++
+			}
+		}
+	}
+	events = nil
+	mu.Unlock()
+	if openCount != 1 {
+		t.Fatalf("expected exactly 1 WeChat open_app (speculative + final dedup), got %d", openCount)
+	}
+
+	// 4. Partial S1 "打开微信" -> final diverges to "打开备忘录" -> emits rollback_speculative for WeChat tx_id, then opens Notes
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微信", "is_final": false})
+	time.Sleep(40 * time.Millisecond)
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开备忘录", "is_final": true})
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	var wechatTxID, rolledBackTxID string
+	var openedNotes bool
+	for _, ev := range events {
+		switch ev["type"] {
+		case "execute_action":
+			act, _ := ev["action"].(map[string]any)
+			if act["action"] == "open_app" && act["name"] == "WeChat" {
+				wechatTxID, _ = ev["tx_id"].(string)
+			}
+			if act["action"] == "open_app" && act["name"] == "Notes" {
+				openedNotes = true
+			}
+		case "rollback_speculative":
+			rolledBackTxID, _ = ev["tx_id"].(string)
+		}
+	}
+	mu.Unlock()
+	if wechatTxID == "" || rolledBackTxID != wechatTxID || !openedNotes {
+		t.Fatalf("divergence rollback mismatch: wechatTx=%q rolledBack=%q openedNotes=%v", wechatTxID, rolledBackTxID, openedNotes)
+	}
+
+	// 5. M5: S0 hover on OCR elements (ID == 0) sends x/y (not id: 0) and distinct OCR items aren't falsely debounced
+	srv.stateMu.Lock()
+	srv.lastObs = &protocol.ObservationResponse{
+		FrontmostApp: "Finder",
+		OCRElements: []protocol.UIElement{
+			{ID: 0, Source: "ocr", Role: "AXStaticText", Text: "保存草稿", X: 333, Y: 444, W: 60, H: 20},
+			{ID: 0, Source: "ocr", Role: "AXStaticText", Text: "取消发布", X: 555, Y: 666, W: 60, H: 20},
+		},
+	}
+	srv.stateMu.Unlock()
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "点击保存草稿", "is_final": false})
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "点击取消发布", "is_final": false})
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	var ocrHovers []map[string]any
+	for _, ev := range events {
+		if ev["type"] == "execute_action" {
+			act, _ := ev["action"].(map[string]any)
+			if act["action"] == "hover" {
+				ocrHovers = append(ocrHovers, act)
+			}
+		}
+	}
+	events = nil
+	mu.Unlock()
+	if len(ocrHovers) != 2 {
+		t.Fatalf("expected 2 distinct OCR S0 hovers, got %d (%v)", len(ocrHovers), ocrHovers)
+	}
+	if _, hasID := ocrHovers[0]["id"]; hasID || ocrHovers[0]["x"] != float64(333) || ocrHovers[0]["y"] != float64(444) {
+		t.Fatalf("expected OCR hover with x=333 y=444 and no id, got %v", ocrHovers[0])
+	}
+
+	// 6. M4: emergency_stop clears activePartialS1 + emits rollback, human_yield_start clears activePartialS1,
+	//    and 12s TTL expires stale partial S1.
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微信", "is_final": false})
+	time.Sleep(30 * time.Millisecond)
+	_ = client.WriteJSON(map[string]any{"type": "emergency_stop", "reason": "test_stop"})
+	time.Sleep(40 * time.Millisecond)
+	if _, active := srv.Duplex.ActivePartialApp(); active {
+		t.Fatalf("expected activePartialS1 cleared on emergency_stop")
+	}
+	mu.Lock()
+	sawStopRB := false
+	for _, ev := range events {
+		if ev["type"] == "rollback_speculative" {
+			sawStopRB = true
+		}
+	}
+	events = nil
+	mu.Unlock()
+	if !sawStopRB {
+		t.Fatalf("expected rollback_speculative on emergency_stop")
+	}
+
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微信", "is_final": false})
+	time.Sleep(30 * time.Millisecond)
+	_ = client.WriteJSON(map[string]any{"type": "human_yield_start", "reason": "mouse_move"})
+	time.Sleep(30 * time.Millisecond)
+	if _, active := srv.Duplex.ActivePartialApp(); active {
+		t.Fatalf("expected activePartialS1 cleared on human_yield_start")
+	}
+
+	// 12s TTL expiry check
+	fakeNow := time.Now()
+	srv.Duplex.SetNowFunc(func() time.Time { return fakeNow })
+	srv.Duplex.SetActivePartialS1(duplex.SpeculativeJournalEntry{
+		TxID:      "tx_ttl",
+		Tier:      duplex.TierS1,
+		Action:    "open_app",
+		TargetApp: "WeChat",
+		CreatedAt: fakeNow.Unix(),
+	})
+	fakeNow = fakeNow.Add(13 * time.Second)
+	if _, deduped := srv.Duplex.ConsumeMatchingPartialS1("WeChat"); deduped {
+		t.Fatalf("expired partial S1 (>12s) must not dedup")
+	}
+	if app, ok := srv.Duplex.MatchS1PartialOpenApp("打开微信", protocol.ModeCommand, []string{"WeChat"}); !ok || app != "WeChat" {
+		t.Fatalf("after 12s expiry, MatchS1PartialOpenApp should be unlocked, got ok=%v app=%q", ok, app)
 	}
 }

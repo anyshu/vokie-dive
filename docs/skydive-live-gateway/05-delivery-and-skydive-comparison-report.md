@@ -1,8 +1,8 @@
-# 05 · Vokie Dive v3.0 交付总结与 OpenAI Skydive 对标报告
+# 05 · Vokie Dive v3.1 深度补强交付总结与 OpenAI Skydive 对标报告
 
-> **分支**：`feat/skydive-live-gateway`（基线 `c7aac4c` Round 7 + 设计文档 `0d56e6d`）  
+> **分支**：`fix/v31-deep-hardening`（基于 `feat/skydive-live-gateway` `8a5128d`）  
 > **日期**：2026-12-19  
-> **核心原则**：零 OpenAI 官方 API 调用（配置层 + HTTP `RoundTripper` 双层硬拦截 `openai.com` / `*.openai.com`）、非模型推理零多余 Python（Swift + Go 1.24 原生静态二进制）、自主多门禁验收。
+> **核心原则**：零 OpenAI 官方 API 调用（配置层 + HTTP `RoundTripper` 双层硬拦截 `openai.com` / `*.openai.com`）、硬性隔离 `qwen3-vl*`、可插拔外部视觉模块槽位 + `AX+OCR` 语义兜底、非模型推理零多余 Python（Swift + Go 1.24 原生静态二进制）、自主多门禁验收。
 
 ---
 
@@ -27,9 +27,9 @@ flowchart LR
   end
 
   subgraph MODELS["非 OpenAI 模型集群 (next-api.fazhiplus.com/v1)"]
-    M1["LiveDirector: qwen4-35b-a3b<br/>(enable_thinking:false, JSON Mode, Prefix Cache)"]
+    M1["LiveDirector & AX+OCR Semantic Grounder: qwen4-35b-a3b<br/>(enable_thinking:false, JSON Mode, Prefix Cache)"]
     M2["Composer / 热备: Qwen3.8-27B<br/>(划词改写 / 长文共创 / 自动容灾)"]
-    M3["Visual Actor: holo4-27b-nvfp4<br/>(Clean 图 + AX 表 + 2x Retina ROI 重试)"]
+    M3["Visual Actor 可插拔槽位: holo4-27b-nvfp4<br/>(默认 ax_ocr_semantic_standby；硬禁 qwen3-vl*)"]
   end
 
   subgraph MLX["可选本机 MLX 协处理器 (:18761)"]
@@ -66,38 +66,43 @@ flowchart LR
 
 ### Gate 1：Swift 原生构建与 29 项自检（PASS）
 - 命令：`./build.sh --release --test`
-- 结果：Go `CGO_ENABLED=0` 三件套编译成功、Swift Release 构建 **0 错误 0 警告**、Apple Development 证书签名完成、**29/29 自检门全部 `true`**（含原有 23 项 Round 7 门禁 + 新增 `osFocusContextPassed`、`anchorMutationPassed`、`pasteboardVaultPassed`、`multiDisplayAndPopupPassed`、`softYieldAndOptionDPassed`、`secureFieldPostHealPassed`）。
+- 结果：Go `CGO_ENABLED=0` 三件套编译成功、Swift Release 构建 **0 错误 0 警告**、Apple Development 证书签名完成、**29/29 自检门全部 `true`**（含原有 23 项 Round 7 门禁 + 新增 6 项 v3 门禁）。
 - 权限实测：`accessibility: true`、`microphone: true`、`screenCapture: true`。
 
-### Gate 2：Go 1.24 并发、安全与契约测试（PASS）
-- 命令：`cd go-gateway && go test -race -v ./...`
-- 覆盖项：
-  - `TestRedactTokensAndSpokenPasswords`（`Bearer`/`Basic`/URL 鉴权/查询参数/`sk-*`/中英文口述密码 + 64KB 线性时间界限）
-  - `TestAppNotesLimitsAndPromptHeader`（去重、5 条上限报错、精确 Prompt 头、按索引删除、清空）
-  - `TestSessionTTLAndMutePreservesSession`（30m TTL、`Option+Space` 静音保活、`[+3m05s idle]` 标记）
-  - `TestSoftHoldAndS1RollbackAndEpochCancel`（两阶段 `SoftHold`、`S1` 日志弹出回滚、`<1ms` epoch context 断流）
-  - `TestModeAwareEndpointingAndEchoSuppression`（写作/可编辑区免过滤长文口述、蓝牙 TTS 自回声过滤且放行 `"停"`）
-  - `TestOpenAIOfficialBanDualLayer`（配置层 + `RoundTripper` 硬禁 `openai.com` / `*.openai.com`，`/vlm-config` 返回 HTTP `403`）
-  - `TestDirectorHAFailoverAndCaseNormalization`（`qwen3.8-27b` → `Qwen3.8-27B` 归一化及主模型 503 自动热备切换）
-  - `TestGuardsAndFastpathAndIncrementalJSON`（`dictate_append` 禁解锁密码框、`rpc_response` `result.valid`、弹窗 1 格即中止微批次、`SkillCache` 排除 `secure_input`/`dry_run`、流式 JSON 增量解析）
-  - `TestRESTCompatibilityEndpoints` + `TestAllSevenMCPTools`（全量 REST 路由 + 7 个 MCP 工具 `2024-11-05`）
+### Gate 2：Go 1.24 并发、安全与契约测试（16/16 + MCP 7/7 = PASS）
+- 命令：`cd go-gateway && go test -count=1 -race -v ./...`
+- 覆盖项（v3.0 原有 9 项 + v3.1 新增 7 项，全量 `-race` 零竞态）：
+  - `TestRedactTokensAndSpokenPasswords`、`TestAppNotesLimitsAndPromptHeader`、`TestSessionTTLAndMutePreservesSession`、`TestSoftHoldAndS1RollbackAndEpochCancel`、`TestModeAwareEndpointingAndEchoSuppression`、`TestOpenAIOfficialBanDualLayer`、`TestDirectorHAFailoverAndCaseNormalization`、`TestGuardsAndFastpathAndIncrementalJSON`、`TestRESTCompatibilityEndpoints` + `TestAllSevenMCPTools`
+  - **`TestQwen3VLQuarantineAndPluggableVisualSlot`**：校验 `ValidateVisualModel`（含 `Qwen/Qwen3-VL-72B` 等带前缀变体）、`NewRouter`、`SaveProfile`、`POST /vlm-config` 对 `qwen3-vl` 的拦截；默认 `ax_ocr_semantic_standby` 状态；接入独立 `visual_url` 后切换 `external_pixel_vlm_ready`，设回与 `director_url` 相同或 `visual_enabled=disabled` 自动退回待命；变更 `director_url` 同步刷新非显式 `visual_url`。
+  - **`TestMultiStepGUILoopReActRepeatBreakerAndDryRun`**：真实 RFC 6455 WS 联调验证 3 步 ReAct（`click_id` → `browser_control` → `done`）、连续 3 次重复动作 `repeat_breaker` 熔断、`Dry-Run` 仅发 `preview_box` / `annotate` 不真点击。
+  - **`TestIntentGUIFastEmptyHotkeyFallback`**：验证 `gui_fast` 空 `hotkey` 时先试 `Fastpath.Match` 再自动降级 `runMultiStepGUILoop`。
+  - **`TestHighRiskConfirmationGate`**：验证不可逆动作判定（且不误伤“点击打开导出按钮”）、`validate_target` 准确接收 `obs.ObservationEpoch`（非 `Kernel.Epoch()`）、`"确认"`/`"好的，确认！"` + `valid=true` 放行、`"确认"` + `valid=false` 漂移中止、`"不确定"`/`"不确认"`/`"别执行"`/`"不可以"`/`"别发吧"`/`"等等"`/`"取消"` 均安全拒绝不批准、以及短超时中止。
+  - **`TestGuardrailArmWaitNoSignalLossAndFailClosedRecheck`**：验证 `ArmConfirmation` 在 `WaitConfirmation` 前收到 `ResolveConfirmation` 不丢信号、`ResolveConfirmation` 严格按 ID 匹配防串话、以及已连接宿主 `RecheckConfirmTarget` 超时时 fail-closed 返回 `recheck_failed`。
+  - **`TestRetinaROIRetryPassesHighRiskGateAndBrowserDetail`**：验证 `2× Retina roi_focus` 重试通过同一套 `CheckRepeatBreaker`/`DryRun`/`ClassifyHighRiskAction` 安全闸门，且 `browser_control` 返回的 `url`/`result`/截断 `dom` 保留在 `stepDetail`。
+  - **`TestPartialASRSpeculationS0HoverS1DedupAndDivergeRollback`**：验证 Partial ASR `S0` 悬停预移鼠（含 `400ms` 去抖及 OCR `ID==0` 传 `x/y` 坐标且不同 OCR 元素不误去抖）、不完整短语 `"打开微"` 不误触、`S1` 投机打开 + 定稿去重、`S1` 分歧/`emergency_stop`/`human_yield_start` 清理与 `12s` TTL 过期判定。
 
-### Gate 3：在线 9 轮真实模型 E2E 压测（9/9 = 100% PASS，总耗时 `3.92s`）
-直连非 OpenAI 网关 `https://next-api.fazhiplus.com/v1`（`skydive-doctor --live-model` 探针 `qwen4-35b-a3b` **TTFT `305ms` / Total `322ms`**，`non_openai_ok: true`）：
+### Gate 3：在线真实模型 E2E 压测（9/9 轮 + 全栈 WS ReAct 4 场景 = 100% PASS）
+直连非 OpenAI 网关 `https://next-api.fazhiplus.com/v1`（`skydive-doctor --live-model` 探针 `qwen4-35b-a3b` **TTFT `252ms` / Total `270ms`**，`non_openai_ok: true`，`visual_module_status: ax_ocr_semantic_standby`，`blocked_models: ["qwen3-vl"]`）：
 
 | 轮次 | 输入场景 | 判定意图 | 路由模型 | 耗时 | 结果 |
 | :---: | :--- | :--- | :--- | :---: | :---: |
 | 1 | 帮我打开 Word | `gui_fast` | `fastpath-l0` | `0ms` | PASS |
 | 2 | 帮我新建一个文档 | `gui_fast` (`Cmd+N`) | `fastpath-l0` | `0ms` | PASS |
-| 3 | *185s 停顿后* 帮我写一个标题为《我的生活》的 Word 文档 | `ai_compose` (`我的生活`) | `qwen4-35b-a3b` | `1212ms` *(冷建连)* | PASS |
-| 4 | *42s 停顿无动词* 嗯那个今年我是第一次尝试…… | `dictate_append` *(去口癖加标点)* | `qwen4-35b-a3b` | `502ms` | PASS |
-| 5 | 哎呀嗓子有点干我先喝口水啊 | `ambient_ignore` | `qwen4-35b-a3b` | `351ms` | PASS |
-| 6 | 把刚才那句里面的跨端产品项目改成桌面语音智能体项目 | `edit_text` | `qwen4-35b-a3b` | `446ms` | PASS |
-| 7 | *划词选中* 把这段话改得更正式一些 | `rewrite_selection` | `qwen4-35b-a3b+Qwen3.8-27B` | `976ms` | PASS |
-| 8 | 打开访达……算了别开访达打开备忘录 | `gui_fast` (`S1` 回滚→Notes) | `fastpath-l0` | `0ms` | PASS |
-| 9 | 导出按钮在哪 | `screen_guide_or_qa` | `qwen4-35b-a3b` | `413ms` | PASS |
+| 3 | *185s 停顿后* 帮我写一个标题为《我的生活》的 Word 文档 | `ai_compose` (`我的生活`) | `qwen4-35b-a3b` | `422ms` | PASS |
+| 4 | *42s 停顿无动词* 嗯那个今年我是第一次尝试…… | `dictate_append` *(去口癖加标点)* | `qwen4-35b-a3b` | `483ms` | PASS |
+| 5 | 哎呀嗓子有点干我先喝口水啊 | `ambient_ignore` | `qwen4-35b-a3b` | `379ms` | PASS |
+| 6 | 把刚才那句里面的跨端产品项目改成桌面语音智能体项目 | `edit_text` | `qwen4-35b-a3b` | `463ms` | PASS |
+| 7 | *划词选中* 把这段话改得更正式一些 | `rewrite_selection` | `qwen4-35b-a3b+Qwen3.8-27B` | `1030ms` | PASS |
+| 8 | 打开访达……算了别开访达打开备忘录 | `gui_fast` (`S1` 回滚→Notes) | `fastpath-l0` | `2ms` | PASS |
+| 9 | 导出按钮在哪 | `screen_guide_or_qa` | `qwen4-35b-a3b` | `449ms` | PASS |
 
-- **汇总 SLA**：意图准确率 **`9/9`（100%）**；`LiveDirector` 热态 P50 **`446ms`**（冷建连后稳定 `351–502ms`）；L0 快路径 **`0ms`**；`openai.com` 调用 **`0 次`**；明文密钥泄漏 **`0 次`**。
+**新增 `TestFullStackLiveWebSocketAndReActE2E`（真实 RFC 6455 WebSocket `/live/v1` + 真实 `qwen4-35b-a3b` / `Qwen3.8-27B`，总耗时 `3.27s`）**：
+- **Scenario 1**：`ax_ocr_semantic_standby` 模式下，真实 `qwen4-35b-a3b` 通过 `AX+OCR` 语义规划完成 `click_id` 点击“新建页面”并观察结果 `done`。
+- **Scenario 1b**：多轮工作台操作与 `/status` 验证 `visual_module_status=ax_ocr_semantic_standby`（零 `qwen3-vl` / 零 `openai.com` 调用）。
+- **Scenario 2**：Partial ASR `S0` 悬停 `"导出报表"` + `S1` 投机打开 `WeChat` + 定稿改为 `"打开备忘录"` 后自动 `rollback_speculative(tx_id)` 并打开 `Notes`。
+- **Scenario 3**：高危指令 `"帮我点击删除全部历史按钮"` 触发 `feedback_sound("confirm")` + `voice_say` + 红色 `preview_box` + `hud_state.pending_confirmation`，收到语音 `"确认"` 后经 `validate_target` `rpc_response(valid=true)` 放行执行。
+
+- **汇总 SLA**：9 轮意图准确率 **`9/9`（100%）** + 全栈 WS E2E **`4/4` 场景全绿**；`LiveDirector` 热态 P50 **`449ms`**（`379–483ms`）；L0 快路径 **`0–2ms`**；`openai.com` 调用 **`0 次`**；`qwen3-vl` 调用 **`0 次`**；明文密钥泄漏 **`0 次`**。
 
 ---
 
@@ -123,3 +128,30 @@ flowchart LR
 4. **[MED] `Option+D` 超过 `1.2s` 导致 `SoftHold` 提前过期**：在 `ActionExecutor` 增加 `setHUDTypingHeld` 与 `isUserTypingInHUD` 绑定保活。
 5. **[MED] 非流式 `waitForScreenSettle` 兜底残留主屏与单帧误判**：改为动态解析焦点窗口 `displayID`，统一要求变化后 `160ms` 静默或 `320ms` 静止。
 6. **[MED] `dispatchExecute` 丢弃回执与缺少 ROI 重试**：回传并同步 `result.anchor`、记录执行错误，并在 `IntentGUIGrounding` 首击失败时执行 `2× Retina roi_focus` 重试。
+
+---
+
+## 六、v3.1 深度补强：四大工程短板根因与架构升级
+
+| 问题域 | v3.0 短板根因 | v3.1 深度补强方案与设计原因 |
+| :--- | :--- | :--- |
+| **1. `qwen3-vl` 不可用与视觉模块耦合** | `qwen3-vl` 在上游目录可见但实际已坏/不可用，且默认 `VisualURL` 回退到 `DirectorURL` 导致未插外部 5090 视觉服务时仍走失效像素路径。 | 新增 `ValidateVisualModel`（大小写不敏感硬拦截 `qwen3-vl*`），在 `NewRouter`/`UpdateConfig`/`SaveProfile`/`StreamVisualAction`/`TestConnection`/`POST /vlm-config` 全链路隔离；新增 `VisualEnabled`（`auto\|enabled\|disabled`）与 `VisualExplicitURL` 槽位机制，未显式挂载外部视觉网关时默认处于 `ax_ocr_semantic_standby`，直接由高稳定 `qwen4-35b-a3b`（`Qwen3.8-27B` 容灾）执行 `RouteSemanticGUIAction` 基于 `AX+OCR` 结构化语义操控屏幕；外部 5090 `holo4-27b-nvfp4` 可随时在 `/settings` 或 `/vlm-config` 热插拔启用，且失败时自动回退 `AX+OCR`。 |
+| **2. 单步开环视觉与高危确认缺失** | `IntentGUIGrounding` 仅执行单次 `StreamVisualAction`，无多步 `observe → plan → execute` 闭环、`BrowserBridge` RPC 联动和 `repeat_breaker`；`Guardrail` 仅记录 `pendingConfirm*` 却未阻塞等待语音/HTTP 确认。 | 实现 `runMultiStepGUILoop`（默认 8 步闭环、单步才写 `SkillCache`、连续 3 次同动作熔断、`Dry-Run` 转 `preview_box`/`annotate`、`browser_control` RPC 联动）；在 `Guardrail` 新增 `ClassifyHighRiskAction`（覆盖删除/支付/发送/`Cmd+Q`/`Cmd+Shift+Delete` 及模型 `high_risk` 标记，同时免误伤“导出”等普通按钮）与真实异步通道 `AwaitConfirmation`/`ResolveConfirmation`，并在 `asr`/`user_text_turn`/`/confirm` 拦截 `"确认"/"取消"` 配合 `validate_target` 目标校验后放行或中止。 |
+| **3. `IntentGUIFast` 空快捷键空转** | 当 `LiveDirector` 输出 `gui_fast` 但 `hotkey` 为空且有 `goal` 时，仅记录 `task.Detail` 而未执行任何动作。 | 在 `server.go` 对 `IntentGUIFast` 空 `hotkey` 分支先查 `Fastpath.Match`（命中即执行并记 `S1`），未命中则自动降级进入 `runMultiStepGUILoop(..., 6)` 完成真实语义执行。 |
+| **4. Partial ASR 未利用 `S0/S1` 投机与 `ProcessUtterance` 竞态** | `is_final=false` 仅做 `SoftHold` 与 `preindex_screen`，未提前预移鼠或投机打开应用；另 `-race` 下发现 `ProcessUtterance` 中段句内自纠偏在启动 `epochCtx` 监听协程后重写 `epochCtx` 存在竞态。 | 在 `duplex.Scheduler` 新增 `MatchS0HoverTarget`（`400ms` 去抖，支持 `id` 与 OCR `x/y` 坐标）、`MatchS1PartialOpenApp`（严格匹配别名表或 `installed_apps` 防“打开微”误触发）、`SetActivePartialS1`/`ConsumeMatchingPartialS1`/`ClearActivePartialS1`（含 `12s` TTL），实现 `S0` 悬停预移鼠、`S1` 投机启动、定稿匹配去重（`deduped_partial_s1`）及分歧/急停/让权/回声/过滤清理回滚；并将句内自纠偏提前到 `BeginEpochContext` 之前消除数据竞态。 |
+
+---
+
+## 七、v3.1 Review 修复闭环（`v31-reviewer` → 全量复测通过）
+
+针对独立审查员指出的 **1 CRITICAL / 3 HIGH / 5 MED / 5 LOW**，已逐项修正并新增精准回归测试验证：
+1. **[C1] 高危确认 `expected_epoch` 双校验**：`SetPendingConfirm`/`ArmConfirmation` 传 `obs.ObservationEpoch` 供 Swift `validate_target` 核对 `_latestObservationEpoch`，并在 Go 侧独立核对 `sessionEpoch == Kernel.Epoch()`。
+2. **[H1] 确认通道原子绑定**：`ArmConfirmation` 原子返回绑定 `<-chan bool`，`WaitConfirmation` 直接阻塞读取而不再重 arm；`ResolveConfirmation(id, approved)` 校验 `id` 匹配与 channel 非空，杜绝早期应答丢信号或跨确认串话。
+3. **[H2] `2× Retina roi_focus` 共用安全守卫**：提取 `guardAndExecuteGUIStep`，`roi_focus` 重试与首次动作共用 `CheckRepeatBreaker`、`DryRun`、`ClassifyHighRiskAction` 与结果回传。
+4. **[H3] 否定前缀防误批准**：`tryResolvePendingConfirm` 优先拦截 `"不"/"别"/"否"/"等等"/"稍等"/"暂不"/"取消"/"算了"/"不要"/"停"`，肯定词改为去标点后精确集合匹配，彻底杜绝 `"不确定"`/`"不确认"`/`"别执行"`/`"不可以"` 误批准。
+5. **[M1] `UpdateConfig` `VisualExplicitURL` 复位与同步**：`VisualURL == DirectorURL`（未显式设 `VisualExplicitURL=true`）复位 `VisualExplicitURL=false`；非显式模式下变更 `DirectorURL` 同步刷新 `VisualURL`。
+6. **[M2] `RecheckConfirmTarget` Fail-Closed**：仅 `!s.hasHostConn()` 返回跳过；已连接宿主时 RPC 报错或超时一律 fail-closed 返回 `(false, "recheck_failed: ...")`。
+7. **[M3] `browser_control` 返回保留**：提取 `detail`/`error`/`url`/`result` 与截断 `dom`（≤600 字符）写入 `stepDetail`。
+8. **[M4] `activePartialS1` 全路径清理与 `12s` TTL**：覆盖 `emergency_stop`、`human_yield_start`、`echo_suppressed`、`ShouldProcessUtterance == false` 路径，并在 `MatchS1PartialOpenApp`/`ConsumeMatchingPartialS1`/`ActivePartialApp` 执行 `12s` TTL 过期清理。
+9. **[M5] OCR `S0` Hover 传坐标**：`el.ID == 0` 传 `x/y` 坐标而非 `id: 0`，且去抖键改用坐标/文本区分不同 OCR 元素。
+10. **[L1–L5] 细节加固**：`ValidateVisualModel` 改为 `strings.Contains(lower, "qwen3-vl")` 拦截带前缀模型；`SaveSkill` 传入真实 `osCtx.IsSecure || allow_secure`；`POST /vlm-config` 错误统一经 `redact.Text` 脱敏；仅在 `ResolveConfirmation` 返回 `true` 时记 `confirm_approved` 并精确记录容灾 `modelUsed`；`skydive-doctor` 校验全部三路 URL 与模型配置。
