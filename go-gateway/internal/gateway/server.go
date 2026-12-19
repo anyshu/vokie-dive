@@ -150,6 +150,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/session/reset", s.handleSessionReset)
 	mux.HandleFunc("/session/mode", s.handleSessionMode)
 	mux.HandleFunc("/preferences", s.handlePreferences)
+	mux.HandleFunc("/debug/ax", s.handleDebugAX)
 	return mux
 }
 
@@ -1887,6 +1888,42 @@ func (s *Server) handleObserve(w http.ResponseWriter, r *http.Request) {
 		cp.ROIB64 = ""
 	}
 	writeJSON(w, http.StatusOK, cp)
+}
+
+func (s *Server) handleDebugAX(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var body map[string]any
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	act, _ := body["action"].(string)
+	if act != "ax_read_value" && act != "ax_select_range" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "only ax_read_value and ax_select_range are allowed"})
+		return
+	}
+	if !s.hasHostConn() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "host_not_connected"})
+		return
+	}
+	resp, err := s.HostRPC(r.Context(), map[string]any{
+		"type":       "execute_action",
+		"request_id": s.nextReqID("ax"),
+		"epoch":      s.Kernel.Epoch(),
+		"action":     body,
+	}, 4*time.Second)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": redact.Text(err.Error())})
+		return
+	}
+	if res, ok := resp["result"].(map[string]any); ok {
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleVLMConfig(w http.ResponseWriter, r *http.Request) {

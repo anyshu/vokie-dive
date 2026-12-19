@@ -1,0 +1,769 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var reRawSKToken = regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{12,}`)
+
+type stageResult struct {
+	Name       string
+	Status     string
+	DurationMs int64
+	Detail     string
+}
+
+type runner struct {
+	rootDir          string
+	jevURL           string
+	gwURL            string
+	httpClient       *http.Client
+	results          []stageResult
+	cleanupFns       []func()
+	textEditOpened   bool
+	textEditWasUp    bool
+	tempDocPath      string
+}
+
+func (r *runner) addCleanup(fn func()) {
+	r.cleanupFns = append(r.cleanupFns, fn)
+}
+
+func (r *runner) cleanup() {
+	for i := len(r.cleanupFns) - 1; i >= 0; i-- {
+		r.cleanupFns[i]()
+	}
+}
+
+func (r *runner) record(name string, ok bool, start time.Time, detail string) {
+	st := "PASS"
+	if !ok {
+		st = "FAIL"
+	}
+	res := stageResult{
+		Name:       name,
+		Status:     st,
+		DurationMs: time.Since(start).Milliseconds(),
+		Detail:     detail,
+	}
+	r.results = append(r.results, res)
+	fmt.Printf("[%s] %-36s | %5dms | %s\n", res.Status, res.Name, res.DurationMs, res.Detail)
+}
+
+func resolveRepoRoot() string {
+	wd, _ := os.Getwd()
+	for _, cand := range []string{wd, filepath.Dir(wd), filepath.Dir(filepath.Dir(wd))} {
+		if _, err := os.Stat(filepath.Join(cand, "build.sh")); err == nil {
+			return cand
+		}
+	}
+	return wd
+}
+
+func resolvePython(rootDir string) string {
+	if p := strings.TrimSpace(os.Getenv("SKYDIVE_PYTHON")); p != "" {
+		return p
+	}
+	localVenv := filepath.Join(rootDir, ".venv", "bin", "python")
+	if _, err := os.Stat(localVenv); err == nil {
+		return localVenv
+	}
+	return "python3"
+}
+
+func resolveEnvPath(rootDir string) string {
+	if p := strings.TrimSpace(os.Getenv("SKYDIVE_ENV_PATH")); p != "" {
+		return p
+	}
+	return filepath.Join(rootDir, ".env")
+}
+
+func resolveModelsJSON(rootDir string) string {
+	if p := strings.TrimSpace(os.Getenv("SKYDIVE_MODELS_JSON")); p != "" {
+		return p
+	}
+	return filepath.Join(rootDir, ".models.json")
+}
+
+func isProcessRunning(name string) bool {
+	cmd := exec.Command("pgrep", "-x", name)
+	return cmd.Run() == nil
+}
+
+func stopProcessGracefully(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(os.Interrupt)
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+}
+
+func (r *runner) httpJSON(method, endpoint string, body any, timeout time.Duration) (int, map[string]any, string, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, "", err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, endpoint, bodyReader)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, "", err
+	}
+	var parsed map[string]any
+	_ = json.Unmarshal(raw, &parsed)
+	return resp.StatusCode, parsed, string(raw), nil
+}
+
+func (r *runner) pollUntil(timeout time.Duration, interval time.Duration, check func() (bool, string)) (bool, string) {
+	deadline := time.Now().Add(timeout)
+	var lastMsg string
+	for time.Now().Before(deadline) {
+		ok, msg := check()
+		if ok {
+			return true, msg
+		}
+		lastMsg = msg
+		time.Sleep(interval)
+	}
+	return false, lastMsg
+}
+
+func (r *runner) readTextEditAX() (string, bool, string) {
+	code, resp, raw, err := r.httpJSON(http.MethodPost, r.gwURL+"/debug/ax", map[string]any{
+		"action": "ax_read_value",
+	}, 5*time.Second)
+	if err != nil {
+		return "", false, err.Error()
+	}
+	if code != 200 {
+		return "", false, fmt.Sprintf("HTTP %d: %s", code, raw)
+	}
+	if ok, _ := resp["ok"].(bool); !ok {
+		errMsg, _ := resp["error"].(string)
+		return "", false, errMsg
+	}
+	val, _ := resp["value"].(string)
+	return val, true, ""
+}
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	rootDir := resolveRepoRoot()
+	r := &runner{
+		rootDir:    rootDir,
+		jevURL:     "http://127.0.0.1:18761",
+		gwURL:      "http://127.0.0.1:18762",
+		httpClient: &http.Client{Timeout: 30 * time.Second},
+	}
+	defer r.cleanup()
+
+	tempDataDir, err := os.MkdirTemp("", "skydive-e2e-live-data-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create temp data dir: %v\n", err)
+		return 1
+	}
+	r.addCleanup(func() { _ = os.RemoveAll(tempDataDir) })
+
+	r.textEditWasUp = isProcessRunning("TextEdit")
+	r.addCleanup(func() {
+		if r.tempDocPath != "" {
+			_ = os.Remove(r.tempDocPath)
+		}
+		if r.textEditOpened && !r.textEditWasUp {
+			_ = exec.Command("pkill", "-x", "TextEdit").Run()
+		}
+	})
+
+	envPath := resolveEnvPath(rootDir)
+	modelsJSON := resolveModelsJSON(rootDir)
+	pythonBin := resolvePython(rootDir)
+	goBinDir := filepath.Join(rootDir, "go-gateway", "bin")
+	hostBin := filepath.Join(rootDir, "macos-host", ".build", "release", "SkydiveHost.app", "Contents", "MacOS", "SkydiveHost")
+	if _, err := os.Stat(hostBin); err != nil {
+		fmt.Fprintf(os.Stderr, "missing signed SkydiveHost binary at %s: %v\n", hostBin, err)
+		return 1
+	}
+
+	// 1. Process 1: python/jev_worker.py (:18761)
+	s1Start := time.Now()
+	jevLog, _ := os.Create(filepath.Join(tempDataDir, "jev_worker.log"))
+	jevCmd := exec.Command(pythonBin, filepath.Join(rootDir, "python", "jev_worker.py"))
+	jevCmd.Dir = rootDir
+	jevCmd.Env = append(os.Environ(),
+		"SKYDIVE_MODELS_JSON="+modelsJSON,
+		"JEV_PORT=18761",
+		"PYTHONUNBUFFERED=1",
+	)
+	jevCmd.Stdout = jevLog
+	jevCmd.Stderr = jevLog
+	if err := jevCmd.Start(); err != nil {
+		r.record("Process1: jev_worker (:18761)", false, s1Start, "start failed: "+err.Error())
+		return 1
+	}
+	r.addCleanup(func() {
+		stopProcessGracefully(jevCmd)
+		if jevLog != nil {
+			_ = jevLog.Close()
+		}
+	})
+
+	jevOK, jevMsg := r.pollUntil(90*time.Second, 500*time.Millisecond, func() (bool, string) {
+		code, parsed, raw, err := r.httpJSON(http.MethodGet, r.jevURL+"/health", nil, 2*time.Second)
+		if err != nil {
+			return false, err.Error()
+		}
+		if code == 200 && parsed["status"] == "ok" {
+			return true, fmt.Sprintf("checkpoint=%v", parsed["checkpoint"])
+		}
+		return false, fmt.Sprintf("code=%d raw=%s", code, raw)
+	})
+	if jevOK {
+		pcm := make([]byte, 5120)
+		req, _ := http.NewRequest(http.MethodPost, r.jevURL+"/audio/chunk", bytes.NewReader(pcm))
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			jevOK = false
+			jevMsg = "POST /audio/chunk failed: " + err.Error()
+		} else {
+			var chunkRes map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&chunkRes)
+			_ = resp.Body.Close()
+			bufBytes, _ := chunkRes["buffered_bytes"].(float64)
+			okFlag, _ := chunkRes["ok"].(bool)
+			if !okFlag || int(bufBytes) != 5120 {
+				jevOK = false
+				jevMsg = fmt.Sprintf("unexpected /audio/chunk response: %v", chunkRes)
+			} else {
+				jevMsg = fmt.Sprintf("health=ok buffered_bytes=%d (%s)", int(bufBytes), jevMsg)
+			}
+		}
+	}
+	r.record("Process1: jev_worker (:18761)", jevOK, s1Start, jevMsg)
+
+	// 2. Process 2: skydive-gateway (:18762)
+	s2Start := time.Now()
+	gwLog, _ := os.Create(filepath.Join(tempDataDir, "skydive-gateway.log"))
+	gwCmd := exec.Command(filepath.Join(goBinDir, "skydive-gateway"))
+	gwCmd.Dir = rootDir
+	gwCmd.Env = append(os.Environ(),
+		"SKYDIVE_ENV_PATH="+envPath,
+		"SKYDIVE_JEV_URL="+r.jevURL,
+		"SKYDIVE_DATA_DIR="+tempDataDir,
+		"SKYDIVE_GATEWAY_ADDR=127.0.0.1:18762",
+	)
+	gwCmd.Stdout = gwLog
+	gwCmd.Stderr = gwLog
+	if err := gwCmd.Start(); err != nil {
+		r.record("Process2: skydive-gateway (:18762)", false, s2Start, "start failed: "+err.Error())
+		return 1
+	}
+	r.addCleanup(func() {
+		stopProcessGracefully(gwCmd)
+		if gwLog != nil {
+			_ = gwLog.Close()
+		}
+	})
+
+	gwOK, gwMsg := r.pollUntil(15*time.Second, 250*time.Millisecond, func() (bool, string) {
+		code, parsed, raw, err := r.httpJSON(http.MethodGet, r.gwURL+"/status", nil, 2*time.Second)
+		if err != nil {
+			return false, err.Error()
+		}
+		if code == 200 && parsed["ok"] == true {
+			return true, fmt.Sprintf("visual=%v session=%v", parsed["visual_module_status"], parsed["session_id"])
+		}
+		return false, fmt.Sprintf("code=%d raw=%s", code, raw)
+	})
+	r.record("Process2: skydive-gateway (:18762)", gwOK, s2Start, gwMsg)
+
+	// 3. Process 3: signed SkydiveHost.app
+	s3Start := time.Now()
+	hostLog, _ := os.Create(filepath.Join(tempDataDir, "skydive-host.log"))
+	hostCmd := exec.Command(hostBin)
+	hostCmd.Dir = rootDir
+	hostCmd.Env = append(os.Environ(),
+		"SKYDIVE_ORCHESTRATOR_WS=ws://127.0.0.1:18762/live/v1",
+		"SKYDIVE_MUTE_ON_BOOT=1",
+		"SKYDIVE_VOICE_FEEDBACK=0",
+		"SKYDIVE_SOUND_FEEDBACK=0",
+	)
+	hostCmd.Stdout = hostLog
+	hostCmd.Stderr = hostLog
+	if err := hostCmd.Start(); err != nil {
+		r.record("Process3: SkydiveHost.app", false, s3Start, "start failed: "+err.Error())
+		return 1
+	}
+	r.addCleanup(func() {
+		stopProcessGracefully(hostCmd)
+		if hostLog != nil {
+			_ = hostLog.Close()
+		}
+	})
+
+	hostOK, hostMsg := r.pollUntil(20*time.Second, 300*time.Millisecond, func() (bool, string) {
+		code, parsed, raw, err := r.httpJSON(http.MethodGet, r.gwURL+"/status", nil, 2*time.Second)
+		if err != nil {
+			return false, err.Error()
+		}
+		if code == 200 && parsed["host_connected"] == true {
+			return true, fmt.Sprintf("host_connected=true voice_engine=%v", parsed["voice_engine"])
+		}
+		return false, fmt.Sprintf("host_connected=%v raw=%s", parsed["host_connected"], raw)
+	})
+	r.record("Process3: SkydiveHost.app", hostOK, s3Start, hostMsg)
+
+	// 4. Process 4: skydive-doctor --live-model
+	s4Start := time.Now()
+	docCmd := exec.Command(filepath.Join(goBinDir, "skydive-doctor"),
+		"--live-model",
+		"--jev-url", r.jevURL,
+		"--orch-url", r.gwURL,
+	)
+	docCmd.Dir = rootDir
+	docCmd.Env = append(os.Environ(), "SKYDIVE_ENV_PATH="+envPath)
+	docOut, docErr := docCmd.CombinedOutput()
+	docOK := docErr == nil
+	docDetail := ""
+	if docOK {
+		var rep map[string]any
+		if err := json.Unmarshal(docOut, &rep); err != nil {
+			docOK = false
+			docDetail = "invalid JSON: " + err.Error()
+		} else {
+			orch, _ := rep["orchestrator"].(map[string]any)
+			jev, _ := rep["jev_worker"].(map[string]any)
+			live, _ := rep["live_model"].(map[string]any)
+			mcfg, _ := rep["model_config"].(map[string]any)
+			blocked, _ := mcfg["blocked_models"].([]any)
+			hasQwen3VL := false
+			for _, b := range blocked {
+				if s, _ := b.(string); s == "qwen3-vl" {
+					hasQwen3VL = true
+				}
+			}
+			noRawKey := !reRawSKToken.Match(docOut)
+			docOK = orch["ok"] == true &&
+				jev["ok"] == true &&
+				live["ok"] == true &&
+				mcfg["non_openai_ok"] == true &&
+				mcfg["visual_module_status"] == "ax_ocr_semantic_standby" &&
+				hasQwen3VL &&
+				noRawKey
+			docDetail = fmt.Sprintf("live_ok=%v ttft=%vms visual=%v blocked=%v raw_key_leak=%v",
+				live["ok"], live["ttft_ms"], mcfg["visual_module_status"], blocked, !noRawKey)
+		}
+	} else {
+		docDetail = fmt.Sprintf("err=%v out=%s", docErr, string(docOut))
+	}
+	r.record("Process4: skydive-doctor --live-model", docOK, s4Start, docDetail)
+
+	// 5. Process 5: skydive-mcp stdio JSON-RPC 2.0
+	s5Start := time.Now()
+	mcpOK, mcpDetail := r.runMCPChecks(filepath.Join(goBinDir, "skydive-mcp"))
+	r.record("Process5: skydive-mcp (JSON-RPC 2.0)", mcpOK, s5Start, mcpDetail)
+
+	// Reset mode cursorless back to false for normal desktop checks or keep clean state
+	_, _, _, _ = r.httpJSON(http.MethodPost, r.gwURL+"/mode", map[string]any{"cursorless": false}, 3*time.Second)
+
+	// 6. Real Desktop App E2E 1: Calculator.app
+	s6Start := time.Now()
+	calcOK, calcDetail := r.runCalculatorE2E(hostBin)
+	r.record("Desktop E2E 1: Calculator (7+8=15)", calcOK, s6Start, calcDetail)
+
+	// 7. Real Desktop App E2E 2: TextEdit.app 6-turn real document flow
+	s7Start := time.Now()
+	teOK, teDetail := r.runTextEditE2E(tempDataDir)
+	r.record("Desktop E2E 2: TextEdit (6 turns)", teOK, s7Start, teDetail)
+
+	// 8. Security negative verification
+	s8Start := time.Now()
+	secOK, secDetail := r.runSecurityNegativeChecks()
+	r.record("Security Negative Checks", secOK, s8Start, secDetail)
+
+	// 9. Summary table
+	fmt.Println("\n==================== VOKIE DIVE v3.2 LIVE E2E SUMMARY ====================")
+	allPass := true
+	for _, res := range r.results {
+		if res.Status != "PASS" {
+			allPass = false
+		}
+		fmt.Printf("%-6s | %-36s | %6dms | %s\n", res.Status, res.Name, res.DurationMs, res.Detail)
+	}
+	fmt.Println("==========================================================================")
+	if !allPass {
+		return 1
+	}
+	return 0
+}
+
+func (r *runner) runMCPChecks(mcpBin string) (bool, string) {
+	cmd := exec.Command(mcpBin)
+	cmd.Env = append(os.Environ(), "SKYDIVE_ORCHESTRATOR_HTTP="+r.gwURL)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return false, err.Error()
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, err.Error()
+	}
+	if err := cmd.Start(); err != nil {
+		return false, err.Error()
+	}
+	defer func() {
+		_ = stdin.Close()
+		stopProcessGracefully(cmd)
+	}()
+
+	reader := bufio.NewReader(stdout)
+	sendRPC := func(id int, method string, params any) (map[string]any, error) {
+		req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
+		if params != nil {
+			req["params"] = params
+		}
+		b, _ := json.Marshal(req)
+		if _, err := stdin.Write(append(b, '\n')); err != nil {
+			return nil, err
+		}
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}
+
+	initResp, err := sendRPC(1, "initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	if err != nil {
+		return false, "initialize failed: " + err.Error()
+	}
+	if initResp["result"] == nil {
+		return false, "initialize missing result"
+	}
+
+	listResp, err := sendRPC(2, "tools/list", nil)
+	if err != nil {
+		return false, "tools/list failed: " + err.Error()
+	}
+	listRes, _ := listResp["result"].(map[string]any)
+	tools, _ := listRes["tools"].([]any)
+	if len(tools) != 7 {
+		return false, fmt.Sprintf("expected 7 tools, got %d", len(tools))
+	}
+
+	extractToolText := func(resp map[string]any) (map[string]any, bool) {
+		res, _ := resp["result"].(map[string]any)
+		if res["isError"] == true {
+			return nil, false
+		}
+		content, _ := res["content"].([]any)
+		if len(content) == 0 {
+			return nil, false
+		}
+		item, _ := content[0].(map[string]any)
+		txt, _ := item["text"].(string)
+		var out map[string]any
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			return nil, false
+		}
+		return out, true
+	}
+
+	stResp, err := sendRPC(3, "tools/call", map[string]any{"name": "skydive_status", "arguments": map[string]any{}})
+	if err != nil {
+		return false, "skydive_status failed: " + err.Error()
+	}
+	stJSON, ok := extractToolText(stResp)
+	if !ok || stJSON["host_connected"] != true {
+		return false, fmt.Sprintf("skydive_status host_connected!=true: %v", stJSON)
+	}
+
+	modeResp, err := sendRPC(4, "tools/call", map[string]any{"name": "skydive_set_mode", "arguments": map[string]any{"cursorless": true}})
+	if err != nil {
+		return false, "skydive_set_mode failed: " + err.Error()
+	}
+	modeJSON, ok := extractToolText(modeResp)
+	if !ok {
+		return false, "skydive_set_mode error"
+	}
+	working, _ := modeJSON["working"].(map[string]any)
+	if working["cursorless"] != true {
+		return false, fmt.Sprintf("expected cursorless=true, got %v", working)
+	}
+
+	if _, err := sendRPC(5, "tools/call", map[string]any{
+		"name":      "skydive_app_notes",
+		"arguments": map[string]any{"action": "add", "app": "Calculator", "note": "Prefer AXPress"},
+	}); err != nil {
+		return false, "app_notes add failed: " + err.Error()
+	}
+	listNotesResp, err := sendRPC(6, "tools/call", map[string]any{
+		"name":      "skydive_app_notes",
+		"arguments": map[string]any{"action": "list"},
+	})
+	if err != nil {
+		return false, "app_notes list failed: " + err.Error()
+	}
+	notesJSON, ok := extractToolText(listNotesResp)
+	if !ok {
+		return false, "app_notes list decode error"
+	}
+	notesMap, _ := notesJSON["notes"].(map[string]any)
+	if len(notesMap) == 0 {
+		return false, "app_notes list empty after add"
+	}
+	if _, err := sendRPC(7, "tools/call", map[string]any{
+		"name":      "skydive_app_notes",
+		"arguments": map[string]any{"action": "clear"},
+	}); err != nil {
+		return false, "app_notes clear failed: " + err.Error()
+	}
+	return true, "initialize + 7 tools + status(host_connected=true) + set_mode(cursorless=true) + app_notes(add/list/clear)"
+}
+
+func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
+	// Ensure Calculator is open
+	_, _, _, _ = r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "打开计算器",
+		"source":      "e2e",
+	}, 10*time.Second)
+	time.Sleep(400 * time.Millisecond)
+
+	dumpCmd := exec.Command(hostBin, "--dump-obs", "--target-app", "Calculator")
+	dumpOut, dumpErr := dumpCmd.CombinedOutput()
+	var dumpRep map[string]any
+	_ = json.Unmarshal(dumpOut, &dumpRep)
+	if dumpErr != nil || strings.Contains(string(dumpOut), "No display found") {
+		return false, fmt.Sprintf("dump-obs Calculator failed: err=%v out=%s", dumpErr, strings.TrimSpace(string(dumpOut)))
+	}
+	uiCount, _ := dumpRep["ui_elements_count"].(float64)
+	capMode, _ := dumpRep["capture_mode"].(string)
+	if int(uiCount) <= 5 {
+		return false, fmt.Sprintf("capture_mode=%s ui_elements_count=%d (<=5; OS AX elements unavailable, check screen lock / AX permissions)", capMode, int(uiCount))
+	}
+
+	// Perform 7 + 8 = via skydive-gateway AX+OCR semantic ReAct
+	code, enqResp, rawEnq, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "在计算器里依次点击 7、加、8、等于",
+		"source":      "e2e",
+	}, 45*time.Second)
+	if err != nil || code != 200 {
+		return false, fmt.Sprintf("enqueue Calculator failed: code=%d err=%v raw=%s", code, err, rawEnq)
+	}
+	fmt.Printf("  [Calculator /enqueue] %v\n", enqResp)
+
+	_, obs, rawObs, err := r.httpJSON(http.MethodGet, r.gwURL+"/observe", nil, 8*time.Second)
+	if err != nil {
+		return false, "GET /observe failed: " + err.Error()
+	}
+	if strings.Contains(rawObs, "15") {
+		return true, fmt.Sprintf("capture_mode=%s ui_elements=%d result_contains=15", capMode, int(uiCount))
+	}
+	return false, fmt.Sprintf("capture_mode=%s ui_elements=%d result missing '15'; observe=%v", capMode, int(uiCount), obs["ocr_elements"])
+}
+
+func (r *runner) runTextEditE2E(tempDataDir string) (bool, string) {
+	tempDoc := filepath.Join(tempDataDir, "skydive_e2e_doc.txt")
+	if err := os.WriteFile(tempDoc, []byte(""), 0600); err != nil {
+		return false, "failed to create temp doc: " + err.Error()
+	}
+	r.tempDocPath = tempDoc
+
+	// Turn 1: open TextEdit
+	code, t1Resp, t1Raw, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "帮我打开文本编辑",
+		"source":      "e2e",
+	}, 20*time.Second)
+	if err != nil || code != 200 {
+		return false, fmt.Sprintf("Turn 1 failed: code=%d err=%v raw=%s", code, err, t1Raw)
+	}
+	r.textEditOpened = true
+	fmt.Printf("  [TextEdit Turn 1] %v\n", t1Resp["task"])
+
+	// Open dedicated temporary document via standard LaunchServices (zero AppleEvents)
+	if err := exec.Command("open", "-a", "TextEdit", tempDoc).Run(); err != nil {
+		return false, "open temp TextEdit doc failed: " + err.Error()
+	}
+	time.Sleep(600 * time.Millisecond)
+
+	// Switch to co_writing mode
+	_, _, _, _ = r.httpJSON(http.MethodPost, r.gwURL+"/session/mode", map[string]any{"mode": "co_writing"}, 5*time.Second)
+
+	// Turn 2: compose title 《我的生活》
+	if _, _, raw, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "帮我写一个标题为《我的生活》的文档",
+		"source":      "e2e",
+	}, 30*time.Second); err != nil {
+		return false, fmt.Sprintf("Turn 2 enqueue failed: %v (%s)", err, raw)
+	}
+	val2, ok2, err2 := r.readTextEditAX()
+	if !ok2 {
+		return false, "Turn 2 ax_read_value failed: " + err2
+	}
+	if !strings.Contains(val2, "我的生活") {
+		return false, fmt.Sprintf("Turn 2 readback missing '我的生活': %q", val2)
+	}
+
+	// Turn 3: dictate append
+	if _, _, raw, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "嗯那个今年我是第一次尝试自己独立负责一个完整的跨端产品项目感觉收获特别大",
+		"source":      "e2e",
+	}, 30*time.Second); err != nil {
+		return false, fmt.Sprintf("Turn 3 enqueue failed: %v (%s)", err, raw)
+	}
+	val3, ok3, err3 := r.readTextEditAX()
+	if !ok3 {
+		return false, "Turn 3 ax_read_value failed: " + err3
+	}
+	if !strings.Contains(val3, "我的生活") || !strings.Contains(val3, "跨端产品项目") {
+		return false, fmt.Sprintf("Turn 3 readback check failed: %q", val3)
+	}
+
+	// Turn 4: ambient ignore
+	if _, _, raw, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "哎呀嗓子有点干我先喝口水啊",
+		"source":      "e2e",
+	}, 20*time.Second); err != nil {
+		return false, fmt.Sprintf("Turn 4 enqueue failed: %v (%s)", err, raw)
+	}
+	val4, ok4, err4 := r.readTextEditAX()
+	if !ok4 || val4 != val3 {
+		return false, fmt.Sprintf("Turn 4 should not mutate text: ok=%v err=%s val4=%q", ok4, err4, val4)
+	}
+
+	// Turn 5: anchor replace_last
+	if _, _, raw, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "把刚才那句里面的跨端产品项目改成桌面语音智能体项目",
+		"source":      "e2e",
+	}, 30*time.Second); err != nil {
+		return false, fmt.Sprintf("Turn 5 enqueue failed: %v (%s)", err, raw)
+	}
+	val5, ok5, err5 := r.readTextEditAX()
+	if !ok5 {
+		return false, "Turn 5 ax_read_value failed: " + err5
+	}
+	if !strings.Contains(val5, "桌面语音智能体项目") || strings.Contains(val5, "跨端产品项目") || !strings.Contains(val5, "我的生活") {
+		return false, fmt.Sprintf("Turn 5 anchor replace check failed: %q", val5)
+	}
+
+	// Turn 6: ax_select_range + rewrite_selection
+	selQuery := "今年我是第一次尝试自己独立负责一个完整的桌面语音智能体项目"
+	if !strings.Contains(val5, selQuery) {
+		selQuery = "桌面语音智能体项目"
+	}
+	code, selResp, selRaw, err := r.httpJSON(http.MethodPost, r.gwURL+"/debug/ax", map[string]any{
+		"action": "ax_select_range",
+		"query":  selQuery,
+	}, 5*time.Second)
+	if err != nil || code != 200 || selResp["ok"] != true {
+		return false, fmt.Sprintf("Turn 6 ax_select_range failed: code=%d err=%v raw=%s", code, err, selRaw)
+	}
+	sessOK, sessMsg := r.pollUntil(4*time.Second, 150*time.Millisecond, func() (bool, string) {
+		_, sResp, _, sErr := r.httpJSON(http.MethodGet, r.gwURL+"/session", nil, 2*time.Second)
+		if sErr != nil {
+			return false, sErr.Error()
+		}
+		sess, _ := sResp["session"].(map[string]any)
+		osCtx, _ := sess["last_os_context"].(map[string]any)
+		selText, _ := osCtx["selected_text"].(string)
+		if strings.TrimSpace(selText) != "" {
+			return true, selText
+		}
+		return false, "selected_text empty in /session"
+	})
+	if !sessOK {
+		return false, "Turn 6 session selected_text check failed: " + sessMsg
+	}
+
+	if _, _, raw, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "把这段话改得更正式一些",
+		"source":      "e2e",
+	}, 35*time.Second); err != nil {
+		return false, fmt.Sprintf("Turn 6 enqueue failed: %v (%s)", err, raw)
+	}
+	val6, ok6, err6 := r.readTextEditAX()
+	if !ok6 {
+		return false, "Turn 6 ax_read_value failed: " + err6
+	}
+	if !strings.Contains(val6, "我的生活") || val6 == val5 {
+		return false, fmt.Sprintf("Turn 6 rewrite_selection check failed: %q", val6)
+	}
+	return true, fmt.Sprintf("6 turns verified; final_snippet=%q", clipSnippet(val6, 90))
+}
+
+func (r *runner) runSecurityNegativeChecks() (bool, string) {
+	code403, _, raw403, err := r.httpJSON(http.MethodPost, r.gwURL+"/vlm-config", map[string]any{
+		"backend":      "openai",
+		"director_url": "https://api.openai.com/v1",
+	}, 5*time.Second)
+	if err != nil || code403 != http.StatusForbidden {
+		return false, fmt.Sprintf("expected HTTP 403 for api.openai.com, got %d (err=%v raw=%s)", code403, err, raw403)
+	}
+
+	code400, _, raw400, err := r.httpJSON(http.MethodPost, r.gwURL+"/vlm-config", map[string]any{
+		"visual_model": "qwen3-vl",
+	}, 5*time.Second)
+	if err != nil || code400 != http.StatusBadRequest {
+		return false, fmt.Sprintf("expected HTTP 400 for qwen3-vl, got %d (err=%v raw=%s)", code400, err, raw400)
+	}
+
+	codeTr, _, rawTr, err := r.httpJSON(http.MethodGet, r.gwURL+"/traces", nil, 5*time.Second)
+	if err != nil || codeTr != http.StatusOK {
+		return false, fmt.Sprintf("GET /traces failed: code=%d err=%v", codeTr, err)
+	}
+	if reRawSKToken.MatchString(rawTr) {
+		return false, "raw sk- token found in /traces"
+	}
+	return true, "openai.com->403, qwen3-vl->400, /traces raw_sk_leaks=0 (" + strconv.Itoa(len(rawTr)) + " bytes scanned)"
+}
+
+func clipSnippet(s string, maxRunes int) string {
+	rs := []rune(strings.ReplaceAll(s, "\n", "\\n"))
+	if len(rs) <= maxRunes {
+		return string(rs)
+	}
+	return string(rs[:maxRunes]) + "..."
+}

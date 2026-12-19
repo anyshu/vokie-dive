@@ -32,6 +32,7 @@ mkdir -p "$GO_BIN_DIR"
   CGO_ENABLED=0 go build -o "$GO_BIN_DIR/skydive-gateway" ./cmd/skydive-gateway
   CGO_ENABLED=0 go build -o "$GO_BIN_DIR/skydive-mcp" ./cmd/skydive-mcp
   CGO_ENABLED=0 go build -o "$GO_BIN_DIR/skydive-doctor" ./cmd/skydive-doctor
+  CGO_ENABLED=0 go build -o "$GO_BIN_DIR/skydive-e2e-live" ./cmd/skydive-e2e-live
 )
 
 echo "[build.sh] Building SkydiveHost ($CONFIG)..."

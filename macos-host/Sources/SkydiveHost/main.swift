@@ -395,9 +395,18 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             OverlayHUD.shared.updateOutputSpeakers(initialOutputDevices)
         }
 
+        if ProcessInfo.processInfo.environment["SKYDIVE_MUTE_ON_BOOT"] == "1" {
+            speechEngine.setMuted(true)
+            await MainActor.run {
+                OverlayHUD.shared.updateVAD(speechProb: 0.0, inSpeech: false)
+            }
+        }
         if micOK {
             do {
                 try await speechEngine.start()
+                if ProcessInfo.processInfo.environment["SKYDIVE_MUTE_ON_BOOT"] == "1" {
+                    speechEngine.setMuted(true)
+                }
             } catch {
                 fputs("[SkydiveHost] SpeechEngine start failed: \(error)\n", stderr)
                 await MainActor.run {
@@ -730,7 +739,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                         "type": "observe_response",
                         "request_id": reqId,
                         "error": error.localizedDescription,
-                        "frontmost_app": NSWorkspace.shared.frontmostApplication?.localizedName ?? "Unknown",
+                        "frontmost_app": ScreenObserver.shared.resolveEffectiveTargetApp().name,
                         "window_title": "",
                         "installed_apps": ScreenObserver.shared.installedApps,
                         "ui_elements": [],
@@ -749,9 +758,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             Task {
                 var res = await ActionExecutor.shared.execute(actionObj)
                 res["active_tiles"] = ScreenObserver.shared.latestActiveTiles
-                res["frontmost_app"] = await MainActor.run {
-                    NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
-                }
+                res["frontmost_app"] = ScreenObserver.shared.resolveEffectiveTargetApp().name
                 var reply: [String: Any] = [
                     "type": "execute_result",
                     "request_id": reqId,
@@ -1225,6 +1232,21 @@ func runSelfTest() -> Never {
             && ActionExecutor.shouldUseUnicodeDirect(text: longPassword, targetIsSecure: false, typeMode: "auto") == false
             && ActionExecutor.shouldUseUnicodeDirect(text: "abc", targetIsSecure: false, typeMode: "auto") == true
 
+        // v3.2 Self-Test 30: UTF-16 splice (ASCII + CJK + Emoji) & effective target app resolution
+        let sampleUTF16 = "Hello你好👋世界!"
+        let spliceInsert = ActionExecutor.spliceUTF16Text(full: sampleUTF16, location: 9, length: 0, replacement: "🚀")
+        let spliceReplace = ActionExecutor.spliceUTF16Text(full: sampleUTF16, location: 7, length: 2, replacement: "🎉AB")
+        let spliceDelete = ActionExecutor.spliceUTF16Text(full: sampleUTF16, location: 5, length: 2, replacement: "")
+        let spliceClamp = ActionExecutor.spliceUTF16Text(full: sampleUTF16, location: 999, length: 10, replacement: "X")
+        let effTarget = ScreenObserver.shared.resolveEffectiveTargetApp()
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let axDirectAndUTF16SplicePassed =
+            spliceInsert.result == "Hello你好👋🚀世界!" && spliceInsert.newCursorUTF16 == 11
+            && spliceReplace.result == "Hello你好🎉AB世界!" && spliceReplace.newCursorUTF16 == 11
+            && spliceDelete.result == "Hello👋世界!" && spliceDelete.newCursorUTF16 == 5
+            && spliceClamp.result == "Hello你好👋世界!X" && spliceClamp.newCursorUTF16 == 13
+            && !effTarget.name.isEmpty && effTarget.pid != ownPID
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -1274,6 +1296,7 @@ func runSelfTest() -> Never {
             "multiDisplayAndPopupPassed": multiDisplayAndPopupPassed,
             "softYieldAndOptionDPassed": softYieldAndOptionDPassed,
             "secureFieldPostHealPassed": secureFieldPostHealPassed,
+            "axDirectAndUTF16SplicePassed": axDirectAndUTF16SplicePassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -1316,6 +1339,7 @@ func runSelfTest() -> Never {
             && multiDisplayAndPopupPassed
             && softYieldAndOptionDPassed
             && secureFieldPostHealPassed
+            && axDirectAndUTF16SplicePassed
         ) ? 0 : 1
         sem.signal()
     }
@@ -1340,9 +1364,28 @@ private struct DumpObsReport: Encodable {
     let ocr_elements: [UIElement]
 }
 
-func runDumpObs() -> Never {
+func runDumpObs(targetAppName: String? = nil) -> Never {
+    _ = NSApplication.shared
     let sem = DispatchSemaphore(value: 0)
     var exitCode: Int32 = 1
+
+    if let rawTarget = targetAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty {
+        let lower = rawTarget.lowercased()
+        let resolvedPath = SpeechContextCatalog.resolveApp(named: rawTarget)?.bundlePath
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let matchedApp = NSWorkspace.shared.runningApplications.first { app in
+            guard app.processIdentifier != ownPID, !app.isTerminated else { return false }
+            if let bp = resolvedPath, app.bundleURL?.path == bp { return true }
+            let loc = (app.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let bName = (app.bundleURL?.deletingPathExtension().lastPathComponent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return loc == lower || bName == lower || loc.contains(lower) || bName.contains(lower)
+        }
+        if let app = matchedApp {
+            ScreenObserver.shared.setPreferredTargetPID(app.processIdentifier)
+        } else {
+            fputs("Warning: target app '\(rawTarget)' is not currently running\n", stderr)
+        }
+    }
 
     Task {
         let startTs = CFAbsoluteTimeGetCurrent()
@@ -1536,7 +1579,11 @@ if args.contains("--self-test") {
     runSelfTest()
 }
 if args.contains("--dump-obs") {
-    runDumpObs()
+    var targetAppArg: String? = nil
+    if let idx = args.firstIndex(of: "--target-app"), idx + 1 < args.count {
+        targetAppArg = args[idx + 1]
+    }
+    runDumpObs(targetAppName: targetAppArg)
 }
 if let liveIdx = args.firstIndex(of: "--verify-vokie-live"), liveIdx + 1 < args.count {
     runVokieLiveSmokeTest(wavPath: args[liveIdx + 1])
