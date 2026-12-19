@@ -453,6 +453,9 @@ final class ScreenObserver: @unchecked Sendable {
     private var _latestCaptureRect: CGRect = CGDisplayBounds(CGMainDisplayID())
     private var _latestFilter: SCContentFilter?
     private var _axActivatedPIDs = Set<pid_t>()
+    private var _lastAXVisited: Int = 0
+    private var _lastAXTimedOut: Bool = false
+    private var _lastAXElapsedMs: Int = 0
 
     // Persistent 6fps SCStream live ring buffer
     private let streamQueue = DispatchQueue(label: "skydive.scstream", qos: .userInteractive)
@@ -510,6 +513,12 @@ final class ScreenObserver: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _isStreaming ? _latestGlobalDiff : 0.0
+    }
+
+    var lastAXDiagnostics: (visited: Int, timedOut: Bool, elapsedMs: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (_lastAXVisited, _lastAXTimedOut, _lastAXElapsedMs)
     }
 
     func latestElement(for id: Int) -> UIElement? {
@@ -1016,54 +1025,43 @@ final class ScreenObserver: @unchecked Sendable {
         return contentContainers + middle + topChrome
     }
 
-    func extractAXElements(pid: pid_t, captureRect: CGRect) -> [(element: UIElement, ref: AXUIElement)] {
-        guard pid > 0, AXIsProcessTrusted(), captureRect.width > 0, captureRect.height > 0 else {
-            return []
-        }
-
-        let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.20)
-
-        var shouldActivateAX = false
-        lock.lock()
-        if !_axActivatedPIDs.contains(pid) {
-            _axActivatedPIDs.insert(pid)
-            shouldActivateAX = true
-        }
-        lock.unlock()
-        if shouldActivateAX {
-            _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        }
-
-        var rootWindow: AXUIElement?
+    private func resolveAXRootWindow(appEl: AXUIElement) -> AXUIElement? {
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
            let fw = focusedRef {
-            rootWindow = (fw as! AXUIElement)
-        } else {
-            var winsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
-               let wins = winsRef as? [AXUIElement],
-               let first = wins.first {
-                rootWindow = first
-            }
+            return (fw as! AXUIElement)
         }
-        guard let startEl = rootWindow else { return [] }
+        var winsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+           let wins = winsRef as? [AXUIElement],
+           let first = wins.first {
+            return first
+        }
+        return nil
+    }
 
+    private func runAXBFS(
+        startEl: AXUIElement,
+        captureRect: CGRect,
+        maxVisited: Int,
+        budgetSeconds: Double
+    ) -> (elements: [(element: UIElement, ref: AXUIElement)], visited: Int, timedOut: Bool, elapsedSeconds: Double) {
         var chromeQueue: [(el: AXUIElement, depth: Int)] = [(startEl, 0)]
         var chromeHead = 0
         var webQueue: [(el: AXUIElement, depth: Int)] = []
         var webHead = 0
         var visited = 0
-        let maxVisited = 1200
         let maxDepth = 16
         let webMaxDepth = 28
-        let deadline = CFAbsoluteTimeGetCurrent() + 0.34
+        let startTs = CFAbsoluteTimeGetCurrent()
+        let deadline = startTs + budgetSeconds
+        var timedOut = false
         var rawAX: [(element: UIElement, ref: AXUIElement)] = []
+        let visibleChildrenRoles: Set<String> = ["AXList", "AXTable", "AXOutline", "AXScrollArea"]
 
         while (webHead < webQueue.count || chromeHead < chromeQueue.count) && visited < maxVisited {
             if CFAbsoluteTimeGetCurrent() > deadline {
+                timedOut = true
                 break
             }
             let inWebArea: Bool
@@ -1081,12 +1079,16 @@ final class ScreenObserver: @unchecked Sendable {
             visited += 1
 
             var nodeRoleRaw: String? = nil
+            var nodePos: CGPoint? = nil
+            var nodeSize: CGSize? = nil
             if let attrs = copyAXNodeAttributes(current),
                let roleRaw = trimmedString(from: attrs[kAXRoleAttribute]) {
                 nodeRoleRaw = roleRaw
+                nodePos = cgPoint(from: attrs[kAXPositionAttribute])
+                nodeSize = cgSize(from: attrs[kAXSizeAttribute])
                 if let shortRole = axRoleShort(roleRaw),
-                   let pos = cgPoint(from: attrs[kAXPositionAttribute]),
-                   let size = cgSize(from: attrs[kAXSizeAttribute]),
+                   let pos = nodePos,
+                   let size = nodeSize,
                    size.width >= 10, size.height >= 10,
                    size.width <= captureRect.width * 0.96,
                    size.height <= captureRect.height * 0.88 {
@@ -1116,7 +1118,7 @@ final class ScreenObserver: @unchecked Sendable {
                             && shortRole != "search"
                             && ((normW <= 22 && normH >= 260) || (normH <= 14 && normW >= 320))
                         // Skip giant unlabeled rows, scrollbar slivers & verbose non-interactive static blocks
-                        if !(shortRole == "row" && clipped.isEmpty) && !skipStaticText && !isScrollbarSliver {
+                        if !(shortRole == "row" && clipped.isEmpty && (normW > 650 || normH > 180)) && !skipStaticText && !isScrollbarSliver {
                             let el = UIElement(
                                 id: 0,
                                 source: "ax",
@@ -1133,14 +1135,42 @@ final class ScreenObserver: @unchecked Sendable {
                 }
             }
 
+            let isOffscreenSubtree: Bool = {
+                guard depth > 0,
+                      nodeRoleRaw != "AXWebArea",
+                      nodeRoleRaw != "AXScrollArea",
+                      let pos = nodePos,
+                      let size = nodeSize,
+                      size.width > 0,
+                      size.height > 0 else {
+                    return false
+                }
+                let nodeRect = CGRect(origin: pos, size: size)
+                return !nodeRect.intersects(captureRect.insetBy(dx: -40, dy: -40))
+            }()
+
             let isWebRoot = (nodeRoleRaw == "AXWebArea")
             let isWebNode = inWebArea || isWebRoot
             let depthLimit = isWebNode ? webMaxDepth : maxDepth
             let childDepth = isWebRoot ? 0 : depth
-            if childDepth < depthLimit {
-                var childrenRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-                   let children = childrenRef as? [AXUIElement] {
+            if !isOffscreenSubtree && childDepth < depthLimit {
+                var children: [AXUIElement]? = nil
+                if let role = nodeRoleRaw, visibleChildrenRoles.contains(role) {
+                    var visibleRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(current, kAXVisibleChildrenAttribute as CFString, &visibleRef) == .success,
+                       let visibleChildren = visibleRef as? [AXUIElement],
+                       !visibleChildren.isEmpty {
+                        children = visibleChildren
+                    }
+                }
+                if children == nil {
+                    var childrenRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                       let allChildren = childrenRef as? [AXUIElement] {
+                        children = allChildren
+                    }
+                }
+                if let children {
                     let orderedChildren = (!isWebNode && childDepth <= 4 && children.count > 1)
                         ? prioritizeAXChildren(children, captureRect: captureRect)
                         : children
@@ -1157,7 +1187,62 @@ final class ScreenObserver: @unchecked Sendable {
             }
         }
 
-        return rawAX
+        let elapsedSeconds = CFAbsoluteTimeGetCurrent() - startTs
+        return (rawAX, visited, timedOut, elapsedSeconds)
+    }
+
+    func extractAXElements(pid: pid_t, captureRect: CGRect) -> [(element: UIElement, ref: AXUIElement)] {
+        guard pid > 0, AXIsProcessTrusted(), captureRect.width > 0, captureRect.height > 0 else {
+            withLock {
+                _lastAXVisited = 0
+                _lastAXTimedOut = false
+                _lastAXElapsedMs = 0
+            }
+            return []
+        }
+
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.20)
+
+        var shouldActivateAX = false
+        lock.lock()
+        if !_axActivatedPIDs.contains(pid) {
+            _axActivatedPIDs.insert(pid)
+            shouldActivateAX = true
+        }
+        lock.unlock()
+        if shouldActivateAX {
+            _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+
+        guard let startEl = resolveAXRootWindow(appEl: appEl) else {
+            withLock {
+                _lastAXVisited = 0
+                _lastAXTimedOut = false
+                _lastAXElapsedMs = 0
+            }
+            return []
+        }
+
+        let maxVisited = 1600
+        let budgetSeconds = 0.50
+        var pass = runAXBFS(startEl: startEl, captureRect: captureRect, maxVisited: maxVisited, budgetSeconds: budgetSeconds)
+        let interactiveCount = pass.elements.filter { Self.isInteractiveAX($0.element) }.count
+        if shouldActivateAX && interactiveCount < 8 && pass.elapsedSeconds < 0.25 {
+            usleep(60_000)
+            let retryStartEl = resolveAXRootWindow(appEl: appEl) ?? startEl
+            pass = runAXBFS(startEl: retryStartEl, captureRect: captureRect, maxVisited: maxVisited, budgetSeconds: budgetSeconds)
+        }
+
+        let elapsedMs = max(0, Int((pass.elapsedSeconds * 1000.0).rounded()))
+        withLock {
+            _lastAXVisited = pass.visited
+            _lastAXTimedOut = pass.timedOut
+            _lastAXElapsedMs = elapsedMs
+        }
+
+        return pass.elements
     }
 
     private func sortByVisualReadingOrder(_ items: inout [(element: UIElement, ref: AXUIElement?)]) {
@@ -1772,7 +1857,7 @@ final class ScreenObserver: @unchecked Sendable {
             || interactiveAX.count < 12
             || labeledInteractiveAX.count < 10
             || (interactiveAX.count > 0 && emptyAXTextCount * 2 >= interactiveAX.count)
-        let ocrFastMode = useFastOCR || interactiveAX.count >= 12
+        let ocrFastMode = useFastOCR
         let ocrElements: [UIElement] = needsOCR
             ? runVisionOCROnImage(rawDownscaled, fast: ocrFastMode)
             : []

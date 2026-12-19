@@ -720,6 +720,69 @@ func runSelfTest() -> Never {
     exit(exitCode)
 }
 
+private struct DumpObsReport: Encodable {
+    let frontmost_app: String
+    let window_title: String
+    let capture_mode: String
+    let observe_ms: Int
+    let ax_visited: Int
+    let ax_timed_out: Bool
+    let ax_elapsed_ms: Int
+    let ui_elements_count: Int
+    let ocr_elements_count: Int
+    let som_debug_path: String
+    let ui_elements: [UIElement]
+    let ocr_elements: [UIElement]
+}
+
+func runDumpObs() -> Never {
+    let sem = DispatchSemaphore(value: 0)
+    var exitCode: Int32 = 1
+
+    Task {
+        let startTs = CFAbsoluteTimeGetCurrent()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        do {
+            let obs = try await ScreenObserver.shared.captureAndObserve()
+            let observeMs = max(0, Int(((CFAbsoluteTimeGetCurrent() - startTs) * 1000.0).rounded()))
+            let axDiag = ScreenObserver.shared.lastAXDiagnostics
+            let report = DumpObsReport(
+                frontmost_app: obs.frontmost_app,
+                window_title: obs.window_title,
+                capture_mode: obs.capture_mode,
+                observe_ms: observeMs,
+                ax_visited: axDiag.visited,
+                ax_timed_out: axDiag.timedOut,
+                ax_elapsed_ms: axDiag.elapsedMs,
+                ui_elements_count: obs.ui_elements.count,
+                ocr_elements_count: obs.ocr_elements.count,
+                som_debug_path: "/tmp/skydive_som_debug.jpg",
+                ui_elements: obs.ui_elements,
+                ocr_elements: obs.ocr_elements
+            )
+            let data = try encoder.encode(report)
+            if let jsonStr = String(data: data, encoding: .utf8) {
+                print(jsonStr)
+            }
+            exitCode = 0
+        } catch {
+            let errPayload: [String: String] = ["error": error.localizedDescription]
+            if let data = try? encoder.encode(errPayload),
+               let jsonStr = String(data: data, encoding: .utf8) {
+                print(jsonStr)
+            } else {
+                fputs("dump-obs failed: \(error.localizedDescription)\n", stderr)
+            }
+            exitCode = 1
+        }
+        sem.signal()
+    }
+
+    sem.wait()
+    exit(exitCode)
+}
+
 func runVokieLiveSmokeTest(wavPath: String) -> Never {
     let sem = DispatchSemaphore(value: 0)
     var exitCode: Int32 = 1
@@ -865,6 +928,9 @@ func runVokieLiveSmokeTest(wavPath: String) -> Never {
 let args = CommandLine.arguments
 if args.contains("--self-test") {
     runSelfTest()
+}
+if args.contains("--dump-obs") {
+    runDumpObs()
 }
 if let liveIdx = args.firstIndex(of: "--verify-vokie-live"), liveIdx + 1 < args.count {
     runVokieLiveSmokeTest(wavPath: args[liveIdx + 1])
