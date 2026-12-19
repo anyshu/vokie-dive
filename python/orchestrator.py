@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel
 
+from app_notes import app_notes_store
 from browser_bridge import (
     canonical_browser_app,
     detect_site_from_url,
@@ -54,6 +55,7 @@ from turbo_engine import (
     parse_compound_lookup_and_write,
     try_zero_observe_preflight,
 )
+from redact import redact_obj, redact_text
 from settings_ui import SETTINGS_HTML
 from vlm_brain import (
     VLMBrain,
@@ -70,6 +72,15 @@ task_planner = TaskPlanner()
 FILLER_WORDS = {"嗯", "啊", "呃", "哦", "哎", "额", "um", "uh"}
 PAUSE_LISTENING_COMMANDS = {"停止收音", "停止录音", "停止监听", "关闭麦克风", "暂停收音", "暂停监听"}
 STOP_COMMANDS = {"停", "停下", "停止", "取消", "别动", "停一下", "停止执行", "全部取消", "全部停止"} | PAUSE_LISTENING_COMMANDS
+NON_PREEMPTING_AMBIENT_PHRASES = frozenset({
+    "这个", "那个", "什么", "好的", "知道", "知道了", "怎么", "就是", "这样", "那样",
+    "对的", "是的", "没事", "明白", "明白了", "收到", "谢谢", "你好", "这里", "那里",
+    "刚才", "现在", "可能", "应该", "好像", "挺好", "不错", "可以的", "没关系",
+    "行吧", "嗯嗯",
+    "well", "yeah", "okay", "ok", "what", "this", "that", "here", "there", "right",
+    "thanks", "hello", "hi",
+})
+
 MIDFLIGHT_ABANDON_PHRASES = frozenset({
     "算了", "不要了", "不用了", "别弄了", "取消吧", "还是算了", "never mind", "scratch that",
 })
@@ -186,6 +197,7 @@ class OrchestratorState:
 
         # Round 6: Tri-regime endpointing, speculative prepare_utterance & 15s repeat-scroll memory
         self.last_prepare_sent_ts: float = 0.0
+        self.last_preindex_ts: float = 0.0
         self.incomplete_hold_until: float = 0.0
         self.pending_jev_turn_until: float = 0.0
         self.last_scroll_state: dict[str, Any] | None = None
@@ -228,12 +240,12 @@ def record_trace_event(
         "stage": stage,
         "run_id": run_id,
         "voice_engine": state.voice_engine,
-        "detail": detail[:200],
+        "detail": redact_text(str(detail))[:200],
     }
     if elapsed_ms is not None:
         evt["elapsed_ms"] = round(float(elapsed_ms), 1)
     if extra:
-        evt.update(extra)
+        evt.update(redact_obj(extra))
     state.trace_events.append(evt)
     if len(state.trace_events) > 200:
         del state.trace_events[:-200]
@@ -859,6 +871,9 @@ def is_actionable_voice_command(
     ) if has_active_annotation is None else bool(has_active_annotation)
     if (has_recent_context or ann_active) and _normalize_deixis_phrase(cleaned) in DEIXIS_ACT_PHRASES:
         return True, cleaned
+    ambient_key = re.sub(r"[。！？!?.,，；;：:]+$", "", cleaned).strip().lower()
+    if ambient_key in NON_PREEMPTING_AMBIENT_PHRASES:
+        return False, "环境短语/非操控闲聊"
     lower = cleaned.lower()
     starts_with_verb = any(lower.startswith(v) for v in _COMMAND_PREFIXES)
     has_guide_query = any(g in cleaned for g in ("在哪", "指给我看", "教我"))
@@ -877,6 +892,11 @@ def is_actionable_voice_command(
     if speaker_verified and len(cleaned) <= 24 and not is_chatter_opener and not is_chatter_discussion:
         return True, cleaned
     lower_for_kw = lower.replace("输入法", "")
+    # Bare "继续" inside conversational prose ("继续学习", "继续做生意") is not a desktop command.
+    if cleaned != "继续" and not any(
+        p in lower_for_kw for p in ("继续播放", "继续滑", "继续滚", "继续听", "继续看", "继续执行", "继续任务")
+    ):
+        lower_for_kw = lower_for_kw.replace("继续", "")
     has_keyword = any(k in lower_for_kw for k in COMMAND_VERBS)
     has_app = any(len(a) >= 3 and a.lower() in lower for a in (installed_apps or []))
     if has_recent_context and len(cleaned) <= 24:
@@ -901,6 +921,9 @@ def is_midflight_steering_command(
 ) -> tuple[bool, str]:
     cleaned = normalize_command(text)
     if not cleaned or len(cleaned) <= 1:
+        return False, cleaned
+    ambient_key = re.sub(r"[。！？!?.,，；;：:]+$", "", cleaned).strip().lower()
+    if ambient_key in NON_PREEMPTING_AMBIENT_PHRASES:
         return False, cleaned
     if cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES:
         return False, cleaned
@@ -1167,6 +1190,38 @@ async def host_rpc(msg_type: str, extra: dict[str, Any] | None = None, timeout: 
         return await asyncio.wait_for(fut, timeout=timeout)
     finally:
         state.pending_requests.pop(req_id, None)
+
+
+_LOGIN_INTENT_RE = re.compile(
+    r"(登录|登陆|登入|输入密码|填密码|填写密码|密码|sign\s*in|log\s*in|password)",
+    re.I,
+)
+
+
+def has_login_intent(text: str) -> bool:
+    return bool(_LOGIN_INTENT_RE.search(text or ""))
+
+
+async def recheck_confirm_target(
+    expected_pid: Any,
+    expected_epoch: Any,
+    timeout: float = 1.5,
+) -> tuple[bool, str]:
+    """Fail-closed only on explicit host 'valid: False'; fail-open on old hosts/timeouts."""
+    if state.host_ws is None or expected_pid is None:
+        return True, "skipped"
+    try:
+        resp = await host_rpc(
+            "validate_target",
+            {"expected_pid": expected_pid, "expected_epoch": expected_epoch},
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return True, f"unavailable: {exc}"
+    result = resp.get("result", resp) if isinstance(resp, dict) else {}
+    if isinstance(result, dict) and result.get("valid") is False:
+        return False, str(result.get("reason") or "window changed")
+    return True, "ok"
 
 
 def format_step_label(step_idx: int, action_obj: dict[str, Any]) -> str:
@@ -1454,10 +1509,12 @@ async def maybe_advance_continuous_speech(trigger: str = "asr") -> None:
     if not text:
         return
     cleaned = normalize_command(text)
+    ambient_key = re.sub(r"[。！？!?.,，；;：:]+$", "", cleaned).strip().lower()
     if (
         not cleaned
         or cleaned in FILLER_WORDS
         or len(cleaned) <= 1
+        or ambient_key in NON_PREEMPTING_AMBIENT_PHRASES
         or cleaned in STOP_COMMANDS
         or cleaned.lower() in MIDFLIGHT_ABANDON_PHRASES
     ):
@@ -2622,6 +2679,7 @@ async def task_runner_loop() -> None:
                     "scratchpad": state.scratchpad,
                     "vlm_turns": vlm_turns,
                     "memos": task_memos[-3:],
+                    "app_notes": app_notes_store.get_notes_for_app(last_frontmost_app),
                 }
                 if task_plan is not None:
                     session_context["task_plan_block"] = task_planner.format_plan_for_prompt(
@@ -2867,6 +2925,7 @@ async def task_runner_loop() -> None:
                                     and not task_write_uncertain
                                     and "dry_run" not in task.accel_tags
                                     and "continuous_append" not in task.accel_tags
+                                    and "secure_input" not in task.accel_tags
                                     and os.environ.get("SKYDIVE_SKILL_CACHE", "1") != "0"
                                 ):
                                     skill_cache.record_success(
@@ -3061,12 +3120,16 @@ async def task_runner_loop() -> None:
                                             task.accel_tags.append("stream_replan")
                                         break
                             if need_confirm:
+                                pre_confirm_pid = obs.get("frontmost_pid")
+                                pre_confirm_app = str(obs.get("frontmost_app", ""))
+                                pre_confirm_epoch = obs.get("observation_epoch")
                                 loop = asyncio.get_running_loop()
                                 state.confirmation_future = loop.create_future()
                                 state.pending_confirmation = {
                                     "task_id": task.id,
                                     "description": confirm_desc,
                                     "action": action_obj,
+                                    "frontmost_app": pre_confirm_app,
                                 }
                                 task.step_text = f"⚠️ 待确认: {confirm_desc}（说「确认」或「取消」）"
                                 await send_host_json({"type": "feedback_sound", "kind": "confirm"})
@@ -3085,6 +3148,20 @@ async def task_runner_loop() -> None:
                                 if not approved or state.cancel_current_event.is_set():
                                     task.status = "cancelled"
                                     task.summary = f"高危操作未确认，已安全中止 ({confirm_desc})"
+                                    await send_host_json({"type": "feedback_sound", "kind": "stopped"})
+                                    finished = True
+                                    break
+                                still_valid, recheck_reason = await recheck_confirm_target(
+                                    pre_confirm_pid, pre_confirm_epoch
+                                )
+                                if not still_valid:
+                                    record_trace_event(
+                                        "confirm_target_drift",
+                                        run_id=task.id,
+                                        detail=f"aborted {confirm_desc}: {recheck_reason}",
+                                    )
+                                    task.status = "cancelled"
+                                    task.summary = "确认期间目标窗口已变化，已安全中止"
                                     await send_host_json({"type": "feedback_sound", "kind": "stopped"})
                                     finished = True
                                     break
@@ -3118,7 +3195,12 @@ async def task_runner_loop() -> None:
                                             if result_obj.get("ok") and "browser_native" not in task.accel_tags:
                                                 task.accel_tags.append("browser_native")
                                     else:
+                                        allow_secure_type = False
                                         if act_name == "type_text":
+                                            allow_secure_type = (
+                                                has_login_intent(working_instruction)
+                                                or has_login_intent(task.instruction)
+                                            )
                                             raw_type_txt = str(action_obj.get("text", ""))
                                             resolved_txt, guard_reason = resolve_and_guard_type_text(
                                                 raw_type_txt,
@@ -3126,15 +3208,23 @@ async def task_runner_loop() -> None:
                                                 working_instruction,
                                             )
                                             if guard_reason:
-                                                print(
-                                                    f"[task {task.id}] ({guard_reason}) type_text: {raw_type_txt!r} -> {resolved_txt!r}",
-                                                    flush=True,
-                                                )
+                                                if allow_secure_type:
+                                                    print(
+                                                        f"[task {task.id}] ({guard_reason}) type_text: [redacted] -> [redacted]",
+                                                        flush=True,
+                                                    )
+                                                else:
+                                                    print(
+                                                        f"[task {task.id}] ({guard_reason}) type_text: {raw_type_txt!r} -> {resolved_txt!r}",
+                                                        flush=True,
+                                                    )
                                                 action_obj["text"] = resolved_txt
                                                 if guard_reason not in task.accel_tags:
                                                     task.accel_tags.append(guard_reason)
                                         exec_payload = dict(action_obj)
                                         exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
+                                        if act_name == "type_text":
+                                            exec_payload["allow_secure"] = allow_secure_type
                                         if state.cursorless and act_name in ("click_id", "type_text"):
                                             exec_payload["cursorless"] = True
                                         if act_name == "type_text" and "live_steer" in task.accel_tags and "replace" not in exec_payload:
@@ -3154,6 +3244,14 @@ async def task_runner_loop() -> None:
                                             for slot_key, slot_val in task_plan.slots.items():
                                                 if slot_val == typed_final:
                                                     completed_text_slots.add(slot_key)
+                                        if (
+                                            act_name == "type_text"
+                                            and isinstance(result_obj, dict)
+                                            and result_obj.get("secure_field")
+                                        ):
+                                            if "secure_input" not in task.accel_tags:
+                                                task.accel_tags.append("secure_input")
+                                            action_obj = {**action_obj, "text": "[redacted-secret]"}
                             except Exception as exc:
                                 if _is_commit_or_send_action(action_obj, ui_elements):
                                     task_write_uncertain = True
@@ -3416,10 +3514,19 @@ async def jev_client_loop() -> None:
                         state.speech_prob = float(evt.get("speech_prob", 0.0))
                         state.in_speech = bool(evt.get("in_speech", False))
                         if evt.get("speech_onset") or (not prev_in and state.in_speech):
-                            state.speech_onset_ts = time.monotonic()
+                            now_onset = time.monotonic()
+                            state.speech_onset_ts = now_onset
                             state.incomplete_hold_until = 0.0
                             state.pending_jev_turn_until = 0.0
                             await send_host_json({"type": "voice_stop"})
+                            if (
+                                state.running_task is None
+                                and state.pending_confirmation is None
+                                and state.live_session_task is None
+                                and (now_onset - state.last_preindex_ts) >= 0.45
+                            ):
+                                state.last_preindex_ts = now_onset
+                                await send_host_json({"type": "preindex_screen", "reason": "vad_onset"})
                             if state.live_session_task is not None:
                                 state.live_speech_settled = False
                                 state.live_update_event.set()
@@ -3832,6 +3939,58 @@ async def delete_skills() -> dict[str, Any]:
     return {"ok": True, "count": 0}
 
 
+class AppNoteBody(BaseModel):
+    app: str
+    note: str
+
+
+@app.get("/app-notes")
+async def get_app_notes() -> dict[str, Any]:
+    return {"ok": True, "notes": app_notes_store.list_notes()}
+
+
+@app.post("/app-notes")
+async def post_app_notes(body: AppNoteBody) -> dict[str, Any]:
+    try:
+        notes = app_notes_store.add_note(body.app, body.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "app": body.app.strip(), "notes": notes}
+
+
+@app.delete("/app-notes")
+async def delete_app_notes(app: str | None = None, index: int | None = None) -> dict[str, Any]:
+    if app is None or not app.strip():
+        app_notes_store.clear()
+        return {"ok": True, "notes": {}}
+    notes = app_notes_store.remove_notes(app, index=index)
+    return {"ok": True, "notes": notes}
+
+
+@app.get("/observe")
+async def get_observe(include_image: int = 0) -> dict[str, Any]:
+    if state.host_ws is None:
+        raise HTTPException(status_code=503, detail="SkydiveHost not connected")
+    obs = await host_rpc("observe_request", {}, timeout=6.0)
+    if not isinstance(obs, dict):
+        raise HTTPException(status_code=502, detail="Invalid observe response from host")
+    payload: dict[str, Any] = {
+        "ok": True,
+        "frontmost_app": obs.get("frontmost_app", ""),
+        "window_title": obs.get("window_title", ""),
+        "active_url": obs.get("active_url", ""),
+        "capture_mode": obs.get("capture_mode", ""),
+        "capture_rect": obs.get("capture_rect", []),
+        "observation_epoch": obs.get("observation_epoch", 0),
+        "frontmost_pid": obs.get("frontmost_pid", -1),
+        "ui_elements": (obs.get("ui_elements") or [])[:40],
+        "ocr_elements": (obs.get("ocr_elements") or [])[:20],
+    }
+    if include_image:
+        payload["screenshot_b64"] = obs.get("screenshot_b64", "")
+    return payload
+
+
 @app.websocket("/host")
 async def host_ws(ws: WebSocket) -> None:
     await ws.accept()
@@ -3991,7 +4150,7 @@ async def host_ws(ws: WebSocket) -> None:
                     if data.get("voice_engine") is not None:
                         state.voice_engine = normalize_voice_engine(str(data["voice_engine"]))
                     await broadcast_hud_state(force=True)
-                elif mtype in ("observe_response", "execute_result", "browser_control_result"):
+                elif mtype in ("observe_response", "execute_result", "browser_control_result", "rpc_response"):
                     req_id = str(data.get("request_id", ""))
                     fut = state.pending_requests.get(req_id)
                     if fut is not None and not fut.done():

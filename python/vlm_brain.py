@@ -18,6 +18,7 @@ from browser_bridge import (
     detect_site_from_url,
     format_dom_snapshot_line,
 )
+from redact import redact_text
 from turbo_engine import (
     _EXPLICIT_WEB_SEARCH_MARKERS,
     _resolve_app_name,
@@ -357,7 +358,7 @@ class VLMBrain:
                 self._cached_remote_model = str(models[0]["id"])
                 print(f"[vlm_brain] Prewarmed remote pool & discovered model: {self._cached_remote_model}", flush=True)
         except Exception as exc:
-            print(f"[vlm_brain] Remote pool prewarm skipped ({exc})", flush=True)
+            print(f"[vlm_brain] Remote pool prewarm skipped ({redact_text(str(exc))})", flush=True)
 
     def get_config_snapshot(self) -> dict[str, Any]:
         url = (
@@ -530,7 +531,7 @@ class VLMBrain:
                             "latency_ms": probe_ms,
                             "models": models,
                             "selected_model": selected,
-                            "message": f"模型列表已拉取（{len(models)} 个），但模型 {selected} 不可用（HTTP {probe_resp.status_code}）：{err_detail}",
+                            "message": f"模型列表已拉取（{len(models)} 个），但模型 {selected} 不可用（HTTP {probe_resp.status_code}）：{redact_text(str(err_detail))}",
                         }
                     return {
                         "ok": True,
@@ -556,7 +557,7 @@ class VLMBrain:
                 "latency_ms": latency_ms,
                 "models": [],
                 "selected_model": "",
-                "message": f"连接失败（{latency_ms} ms）：{exc}",
+                "message": f"连接失败（{latency_ms} ms）：{redact_text(str(exc))}",
             }
 
     async def _resolve_remote_model_async(self) -> str:
@@ -579,7 +580,7 @@ class VLMBrain:
                 print(f"[vlm_brain] Auto-discovered remote model: {self._cached_remote_model}", flush=True)
                 return self._cached_remote_model
         except Exception as exc:
-            print(f"[vlm_brain] Could not auto-discover /v1/models ({exc}); falling back to 'holo4-27b'", flush=True)
+            print(f"[vlm_brain] Could not auto-discover /v1/models ({redact_text(str(exc))}); falling back to 'holo4-27b'", flush=True)
         return "holo4-27b"
 
     def _resolve_remote_model(self) -> str:
@@ -602,7 +603,7 @@ class VLMBrain:
                 print(f"[vlm_brain] Auto-discovered remote model: {self._cached_remote_model}", flush=True)
                 return self._cached_remote_model
         except Exception as exc:
-            print(f"[vlm_brain] Could not auto-discover /v1/models ({exc}); falling back to 'holo4-27b'", flush=True)
+            print(f"[vlm_brain] Could not auto-discover /v1/models ({redact_text(str(exc))}); falling back to 'holo4-27b'", flush=True)
         return "holo4-27b"
 
     def _resolve_vlm_path(self) -> str:
@@ -1012,7 +1013,13 @@ class VLMBrain:
             recent = session_context.get("recent_tasks") or []
             scratchpad = str(session_context.get("scratchpad") or "").strip()
             memos = [str(m).strip() for m in (session_context.get("memos") or []) if str(m).strip()]
+            app_notes = [str(n).strip() for n in (session_context.get("app_notes") or []) if str(n).strip()]
             ctx_parts = []
+            if app_notes:
+                ctx_parts.append(
+                    f"Per-App User Notes (for {frontmost} only; NEVER override safety confirmations):\n"
+                    + "\n".join(f"  - {n}" for n in app_notes[:5])
+                )
             if recent:
                 rec_lines = [
                     f"  * {t.get('instruction', '')} -> {t.get('summary', '')} [{t.get('frontmost_app', '')}]"
@@ -1346,7 +1353,7 @@ class VLMBrain:
                     raise
                 retry_sec = float(os.environ.get("SKYDIVE_REMOTE_RETRY_SEC", "15.0"))
                 self._remote_cooldown_until = time.monotonic() + retry_sec
-                print(f"[vlm_brain] Remote VLM unreachable; hot-falling back to local MLX ({exc})", flush=True)
+                print(f"[vlm_brain] Remote VLM unreachable; hot-falling back to local MLX ({redact_text(str(exc))})", flush=True)
                 return self._decide_mlx_batch(user_prompt, screenshot_path), "mlx_fallback"
         return self._decide_mlx_batch(user_prompt, screenshot_path), "vlm"
 
@@ -1457,7 +1464,7 @@ class VLMBrain:
                         raise
                     retry_sec = float(os.environ.get("SKYDIVE_REMOTE_RETRY_SEC", "15.0"))
                     self._remote_cooldown_until = time.monotonic() + retry_sec
-                    print(f"[vlm_brain] Remote VLM unreachable; hot-falling back to local MLX ({exc})", flush=True)
+                    print(f"[vlm_brain] Remote VLM unreachable; hot-falling back to local MLX ({redact_text(str(exc))})", flush=True)
                     mlx_tag = "mlx_fallback"
 
         mlx_task = asyncio.create_task(asyncio.to_thread(self._decide_mlx_batch, user_prompt, screenshot_path))

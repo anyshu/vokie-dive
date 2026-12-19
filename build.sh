@@ -55,7 +55,11 @@ if [[ $RUN_TEST -eq 1 ]]; then
     "$ROOT_DIR/.venv/bin/python" -m py_compile \
       "$ROOT_DIR/python/vlm_brain.py" \
       "$ROOT_DIR/python/settings_ui.py" \
-      "$ROOT_DIR/python/orchestrator.py"
+      "$ROOT_DIR/python/orchestrator.py" \
+      "$ROOT_DIR/python/redact.py" \
+      "$ROOT_DIR/python/app_notes.py" \
+      "$ROOT_DIR/python/doctor.py" \
+      "$ROOT_DIR/python/mcp_server.py"
   fi
   echo "[build.sh] Running SkydiveHost --self-test..."
   "$HOST_BIN" --self-test

@@ -402,6 +402,9 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             let vpEnrolled = json["voiceprint_enrolled"] as? Bool ?? false
             let vpArmed = json["voiceprint_armed"] as? Bool ?? false
             let pendingConfirm = json["pending_confirmation"] as? String
+            ScreenObserver.shared.setPreindexSuppressed(
+                (running != nil && !running!.isEmpty) || (pendingConfirm != nil && !pendingConfirm!.isEmpty)
+            )
             let cursorless = json["cursorless"] as? Bool ?? false
             let dryRun = json["dry_run"] as? Bool ?? false
             let continuousExecution = json["continuous_execution"] as? Bool ?? true
@@ -484,6 +487,24 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 }
             }
 
+        case "preindex_screen":
+            let reason = json["reason"] as? String ?? "ws"
+            ScreenObserver.shared.preindexFrontmostWindowAsync(reason: reason)
+
+        case "validate_target":
+            let reqId = json["request_id"] as? String ?? ""
+            let expPID = (json["expected_pid"] as? NSNumber).map { pid_t($0.int32Value) }
+            let expEpoch = (json["expected_epoch"] as? NSNumber).map { UInt64($0.uint64Value) }
+            let res = ScreenObserver.shared.validateLiveActionTarget(expectedPID: expPID, expectedEpoch: expEpoch)
+            self.sendJSON([
+                "type": "rpc_response",
+                "request_id": reqId,
+                "result": [
+                    "valid": res.valid,
+                    "reason": res.reason ?? ""
+                ]
+            ])
+
         case "observe_request":
             let reqId = json["request_id"] as? String ?? ""
             var roiTuple: (x: Double, y: Double)? = nil
@@ -494,6 +515,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             }
             let capturedRoi = roiTuple
             Task {
+                await ScreenObserver.shared.awaitPendingPreindex()
                 do {
                     let obs = try await ScreenObserver.shared.captureAndObserve(roiFocus: capturedRoi)
                     let encoded = try JSONEncoder().encode(obs)
@@ -809,6 +831,107 @@ func runSelfTest() -> Never {
             && ScreenObserver.compactHref("https://www.youtube.com/watch?v=abc123&pp=xyz") == "/watch?v=abc123"
             && ScreenObserver.compactHref("https://www.youtube.com/@DonaldJTrumpforPresident") == "/@DonaldJTrumpforPresident"
 
+        // Round 7: Dirty-Rect Incremental Vision OCR self-tests (synthetic CGImage, offline)
+        func makeSolidTestImage(width: Int, height: Int, patch: CGRect? = nil) -> CGImage? {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ) else { return nil }
+            ctx.setFillColor(CGColor(red: 0.92, green: 0.92, blue: 0.92, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            if let p = patch {
+                ctx.setFillColor(CGColor(red: 0.05, green: 0.05, blue: 0.05, alpha: 1.0))
+                let cgY = CGFloat(height) - p.maxY
+                ctx.fill(CGRect(x: p.minX, y: cgY, width: p.width, height: p.height))
+            }
+            return ctx.makeImage()
+        }
+        var dirtyRectOCRPassed = false
+        if let imgBase = makeSolidTestImage(width: 640, height: 360),
+           let imgSmallPatch = makeSolidTestImage(width: 640, height: 360, patch: CGRect(x: 40, y: 40, width: 100, height: 60)),
+           let imgBigPatch = makeSolidTestImage(width: 640, height: 360, patch: CGRect(x: 0, y: 0, width: 520, height: 300)),
+           let gBase = ScreenObserver.computeOCRTileGrid(imgBase),
+           let gBase2 = ScreenObserver.computeOCRTileGrid(imgBase),
+           let gSmall = ScreenObserver.computeOCRTileGrid(imgSmallPatch),
+           let gBig = ScreenObserver.computeOCRTileGrid(imgBigPatch) {
+            let identicalOK = ScreenObserver.areTileGridsIdentical(gBase, gBase2)
+                && ScreenObserver.computeDirtyRect(previous: gBase, current: gBase2) == nil
+            let smallDirty = ScreenObserver.computeDirtyRect(previous: gBase, current: gSmall)
+            let smallOK = smallDirty != nil
+                && smallDirty!.contains(CGPoint(x: 90, y: 70))
+                && (smallDirty!.width * smallDirty!.height) < (640.0 * 360.0 * 0.45)
+            let bigOK = ScreenObserver.computeDirtyRect(previous: gBase, current: gBig) == nil
+            let mapped = ScreenObserver.remapOCRBox(
+                CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5),
+                cropRect: CGRect(x: 200, y: 100, width: 200, height: 100),
+                fullSize: CGSize(width: 1000, height: 1000)
+            )
+            let remapOK = mapped.x == 300 && mapped.y == 150 && mapped.w == 100 && mapped.h == 50
+            let merged = ScreenObserver.mergeDirtyOCRBlocks(
+                cached: [
+                    UIElement(id: 1, source: "ocr", role: "text", text: "old-inside", x: 300, y: 150, w: 40, h: 20),
+                    UIElement(id: 2, source: "ocr", role: "text", text: "keep-outside", x: 800, y: 800, w: 40, h: 20)
+                ],
+                dirtyRect: CGRect(x: 200, y: 100, width: 200, height: 100),
+                fullSize: CGSize(width: 1000, height: 1000),
+                newBlocks: [
+                    UIElement(id: 1, source: "ocr", role: "text", text: "new-inside", x: 310, y: 155, w: 40, h: 20)
+                ]
+            )
+            let mergeOK = merged.count == 2
+                && merged.contains(where: { $0.text == "keep-outside" })
+                && merged.contains(where: { $0.text == "new-inside" })
+                && !merged.contains(where: { $0.text == "old-inside" })
+            dirtyRectOCRPassed = identicalOK && smallOK && bigOK && remapOK && mergeOK
+        }
+
+        // Round 7 fix: full-buffer frameHash detects a single-pixel change missed by 32x18 tile sampling
+        func makeSinglePixelChangedImage(width: Int, height: Int, flipX: Int, flipY: Int) -> CGImage? {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ) else { return nil }
+            ctx.setFillColor(CGColor(red: 0.92, green: 0.92, blue: 0.92, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.setFillColor(CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0))
+            ctx.fill(CGRect(x: flipX, y: flipY, width: 1, height: 1))
+            return ctx.makeImage()
+        }
+        var frameHashPassed = false
+        if let imgA = makeSolidTestImage(width: 640, height: 360),
+           let imgA2 = makeSolidTestImage(width: 640, height: 360),
+           let imgOnePx = makeSinglePixelChangedImage(width: 640, height: 360, flipX: 0, flipY: 0),
+           let gA = ScreenObserver.computeOCRTileGrid(imgA),
+           let gOnePx = ScreenObserver.computeOCRTileGrid(imgOnePx) {
+            let hA = ScreenObserver.frameHash(imgA)
+            let hA2 = ScreenObserver.frameHash(imgA2)
+            let hOnePx = ScreenObserver.frameHash(imgOnePx)
+            // Confirm why frameHash is required: tile grid sampling treats a 1px change as identical.
+            frameHashPassed = (hA == hA2)
+                && (hA != hOnePx)
+                && ScreenObserver.areTileGridsIdentical(gA, gOnePx)
+        }
+
+        let preindexGatePassed =
+            ScreenObserver.shouldPreindex(isStreaming: true, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0, now: 1.0, activatedPID: 200, ownPID: 100) == true
+            && ScreenObserver.shouldPreindex(isStreaming: true, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0, now: 1.0, activatedPID: 100, ownPID: 100) == false
+            && ScreenObserver.shouldPreindex(isStreaming: true, isPreindexing: false, suppressed: true, activeActions: 0, lastTs: 0, now: 1.0, activatedPID: 200, ownPID: 100) == false
+            && ScreenObserver.shouldPreindex(isStreaming: true, isPreindexing: false, suppressed: false, activeActions: 1, lastTs: 0, now: 1.0, activatedPID: 200, ownPID: 100) == false
+            && ScreenObserver.shouldPreindex(isStreaming: true, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0.8, now: 1.0, activatedPID: 200, ownPID: 100) == false
+            && ScreenObserver.shouldPreindex(isStreaming: false, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0, now: 1.0, activatedPID: 200, ownPID: 100) == false
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -849,6 +972,9 @@ func runSelfTest() -> Never {
             "browserBridgeFilteringPassed": browserBridgeFilteringPassed,
             "localDuplexStackPassed": localDuplexOK,
             "benignAudioGuardPassed": benignAudioGuardOK,
+            "dirtyRectOCRPassed": dirtyRectOCRPassed,
+            "frameHashPassed": frameHashPassed,
+            "preindexGatePassed": preindexGatePassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -882,6 +1008,9 @@ func runSelfTest() -> Never {
             && browserBridgeFilteringPassed
             && localDuplexOK
             && benignAudioGuardOK
+            && dirtyRectOCRPassed
+            && frameHashPassed
+            && preindexGatePassed
         ) ? 0 : 1
         sem.signal()
     }

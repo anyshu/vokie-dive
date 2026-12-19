@@ -2165,6 +2165,8 @@ def test_10_round3_dry_run_telemetry_and_mcp() -> None:
                 "skydive_stop",
                 "skydive_set_mode",
                 "skydive_metrics",
+                "skydive_observe",
+                "skydive_app_notes",
             }, f"Unexpected MCP tools: {tool_names}"
 
             # 4. skydive_set_mode(cursorless=True, dry_run=False)

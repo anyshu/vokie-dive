@@ -41,6 +41,14 @@ struct UIElement: Codable, Sendable {
     }
 }
 
+struct OCRTileGrid: Sendable {
+    static let cols = 32
+    static let rows = 18
+    let width: Int
+    let height: Int
+    let tiles: [UInt8]
+}
+
 struct ObservationResult: Codable {
     let screenshot_path: String
     let raw_screenshot_path: String
@@ -503,6 +511,23 @@ final class ScreenObserver: @unchecked Sendable {
     private var _latestObservationEpoch: UInt64 = 0
     private var _latestObservedPID: pid_t = -1
     private var _latestObservedMode: String = "display"
+
+    // Round 7: Dirty-Rect Incremental Vision OCR cache
+    private var _lastOCRTileGrid: OCRTileGrid?
+    private var _lastOCRHash: UInt64 = 0
+    private var _lastOCRPID: pid_t = -1
+    private var _lastOCRFast: Bool = false
+    private var _lastOCRCaptureRect: CGRect = .zero
+    private var _lastOCRElements: [UIElement] = []
+    private var _lastOCRMode: String = "none"
+
+    // Round 7: App-switch & VAD speech_onset pre-indexing
+    private var _workspaceActivateObserver: NSObjectProtocol?
+    private var _isPreindexing: Bool = false
+    private var _preindexSuppressed: Bool = false
+    private var _activeActionCount: Int = 0
+    private var _preindexTask: Task<Void, Never>?
+    private var _lastPreindexTs: CFAbsoluteTime = 0
     var installedApps: [String] {
         SpeechContextCatalog.installedAppAliases()
     }
@@ -606,16 +631,65 @@ final class ScreenObserver: @unchecked Sendable {
         return (false, nil)
     }
 
-    func validateLiveActionTarget() -> (valid: Bool, reason: String?) {
-        let snap = withLock {
-            (pid: _latestObservedPID, mode: _latestObservedMode, rect: _latestCaptureRect)
+    static func isElementOrAncestorSecure(_ element: AXUIElement, maxDepth: Int = 6) -> Bool {
+        var current: AXUIElement? = element
+        var depth = 0
+        while let el = current, depth <= maxDepth {
+            AXUIElementSetMessagingTimeout(el, 0.12)
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success)
+                ? (roleRef as? String)
+                : nil
+            var subroleRef: CFTypeRef?
+            let subrole = (AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subroleRef) == .success)
+                ? (subroleRef as? String)
+                : nil
+            if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+                return true
+            }
+            var parentRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
+               let parent = parentRef,
+               CFGetTypeID(parent) == AXUIElementGetTypeID() {
+                current = (parent as! AXUIElement)
+                depth += 1
+            } else {
+                break
+            }
         }
-        guard snap.pid > 0, snap.mode == "window" else {
-            return (true, nil)
+        return false
+    }
+
+    func focusedElementIsSecure() -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.12)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef,
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            return false
+        }
+        return Self.isElementOrAncestorSecure(focused as! AXUIElement)
+    }
+
+    func validateLiveActionTarget(expectedPID: pid_t? = nil, expectedEpoch: UInt64? = nil) -> (valid: Bool, reason: String?) {
+        let snap = withLock {
+            (pid: _latestObservedPID, mode: _latestObservedMode, rect: _latestCaptureRect, epoch: _latestObservationEpoch)
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let frontApp = NSWorkspace.shared.frontmostApplication
         let currentFrontPID = frontApp?.processIdentifier ?? -1
+        if let expEpoch = expectedEpoch, expEpoch > 0, expEpoch != snap.epoch {
+            return (false, "stale_observation: observation epoch changed")
+        }
+        if let expPID = expectedPID, expPID > 0,
+           currentFrontPID != expPID && currentFrontPID != ownPID {
+            return (false, "stale_observation: frontmost pid changed")
+        }
+        guard snap.pid > 0, snap.mode == "window" else {
+            return (true, nil)
+        }
         let frontName = frontApp?.localizedName ?? ""
         let currentWinRect: CGRect? = (currentFrontPID == snap.pid || currentFrontPID == ownPID)
             ? findFrontmostWindowViaCG(pid: snap.pid, frontName: currentFrontPID == ownPID ? "" : frontName)?.rect
@@ -702,6 +776,7 @@ final class ScreenObserver: @unchecked Sendable {
                 _streamOutput = handler
                 _isStreaming = true
             }
+            registerWorkspaceActivationObserverIfNeeded()
             fputs("[ScreenObserver] Live SCStream started (\(targetWidth)x\(targetHeight) @ 12fps)\n", stderr)
         } catch {
             fputs("[ScreenObserver] Failed to start SCStream: \(error.localizedDescription)\n", stderr)
@@ -712,6 +787,110 @@ final class ScreenObserver: @unchecked Sendable {
         withLock {
             _obsCacheDirty = true
             _dirtyMotionFrames += 1
+        }
+    }
+
+    func setPreindexSuppressed(_ suppressed: Bool) {
+        withLock {
+            _preindexSuppressed = suppressed
+        }
+    }
+
+    func beginAction() {
+        withLock {
+            _activeActionCount += 1
+        }
+    }
+
+    func endAction() {
+        withLock {
+            _activeActionCount = max(0, _activeActionCount - 1)
+        }
+    }
+
+    func awaitPendingPreindex() async {
+        let task = withLock { _preindexTask }
+        if let task {
+            await task.value
+        }
+    }
+
+    static func shouldPreindex(
+        isStreaming: Bool,
+        isPreindexing: Bool,
+        suppressed: Bool,
+        activeActions: Int,
+        lastTs: CFAbsoluteTime,
+        now: CFAbsoluteTime,
+        activatedPID: pid_t?,
+        ownPID: pid_t
+    ) -> Bool {
+        guard isStreaming, !isPreindexing, !suppressed, activeActions == 0, (now - lastTs) >= 0.45 else {
+            return false
+        }
+        if let p = activatedPID, p == ownPID {
+            return false
+        }
+        return true
+    }
+
+    private func registerWorkspaceActivationObserverIfNeeded() {
+        let shouldRegister = withLock { () -> Bool in
+            _workspaceActivateObserver == nil
+        }
+        guard shouldRegister else { return }
+        let observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.preindexFrontmostWindowAsync(reason: "app_activate", activatedPID: app?.processIdentifier)
+        }
+        withLock {
+            if _workspaceActivateObserver == nil {
+                _workspaceActivateObserver = observer
+            }
+        }
+    }
+
+    func preindexFrontmostWindowAsync(reason: String, activatedPID: pid_t? = nil) {
+        guard hasScreenCapturePermission() else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let allowed = withLock { () -> Bool in
+            guard Self.shouldPreindex(
+                isStreaming: _isStreaming,
+                isPreindexing: _isPreindexing,
+                suppressed: _preindexSuppressed,
+                activeActions: _activeActionCount,
+                lastTs: _lastPreindexTs,
+                now: now,
+                activatedPID: activatedPID,
+                ownPID: ownPID
+            ) else {
+                return false
+            }
+            _isPreindexing = true
+            _lastPreindexTs = now
+            return true
+        }
+        guard allowed else { return }
+        _ = reason
+        let task = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.withLock {
+                    self._isPreindexing = false
+                    self._preindexTask = nil
+                }
+            }
+            _ = try? await self.captureAndObserve()
+        }
+        withLock {
+            if _isPreindexing {
+                _preindexTask = task
+            }
         }
     }
 
@@ -836,6 +1015,357 @@ final class ScreenObserver: @unchecked Sendable {
             (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
         }
         return !hasCJKHan
+    }
+
+    // Adapted from best-agent (MIT License) — see THIRD_PARTY_NOTICES.md.
+    // Deliberately stronger than best-agent's 32x18 sampled hash: hashes the full pixel buffer
+    // so a single typed character or digit can never hit a stale OCR cache.
+    static func frameHash(_ image: CGImage) -> UInt64 {
+        let w = image.width
+        let h = image.height
+        var hash: UInt64 = 14695981039346656037
+        @inline(__always)
+        func mixWord(_ value: UInt64) {
+            hash ^= value
+            hash &*= 1099511628211
+        }
+        @inline(__always)
+        func mixByte(_ byte: UInt8) {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        mixWord(UInt64(bitPattern: Int64(w)))
+        mixWord(UInt64(bitPattern: Int64(h)))
+        guard w > 0, h > 0,
+              let data = image.dataProvider?.data,
+              let ptr = CFDataGetBytePtr(data) else {
+            return hash
+        }
+        let len = CFDataGetLength(data)
+        let bytesPerPixel = max(0, image.bitsPerPixel / 8)
+        let rowBytes = w * bytesPerPixel
+        let bytesPerRow = image.bytesPerRow
+        guard bytesPerPixel > 0, bytesPerRow >= rowBytes, len > 0 else {
+            return hash
+        }
+        let buf = UnsafeRawBufferPointer(start: ptr, count: len)
+        for y in 0..<h {
+            let rowStart = y * bytesPerRow
+            let rowEnd = rowStart + rowBytes
+            guard rowEnd <= len else { break }
+            var offset = rowStart
+            while offset + 8 <= rowEnd {
+                mixWord(buf.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+                offset += 8
+            }
+            while offset < rowEnd {
+                mixByte(buf[offset])
+                offset += 1
+            }
+        }
+        return hash
+    }
+
+    static func computeOCRTileGrid(_ image: CGImage) -> OCRTileGrid? {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return nil }
+        let cols = OCRTileGrid.cols
+        let rows = OCRTileGrid.rows
+        let tileCount = cols * rows
+
+        if image.bitsPerPixel == 32, image.bitsPerComponent == 8,
+           let data = image.dataProvider?.data,
+           let ptr = CFDataGetBytePtr(data) {
+            let len = CFDataGetLength(data)
+            let bytesPerRow = image.bytesPerRow
+            if bytesPerRow >= w * 4, len >= (h - 1) * bytesPerRow + w * 4 {
+                let alphaInfo = CGImageAlphaInfo(rawValue: image.bitmapInfo.rawValue & CGBitmapInfo.alphaInfoMask.rawValue)
+                let isLittle = image.bitmapInfo.contains(.byteOrder32Little)
+                let isFirst = (alphaInfo == .premultipliedFirst || alphaInfo == .first || alphaInfo == .noneSkipFirst)
+                let rOff: Int
+                let gOff: Int
+                let bOff: Int
+                if isLittle {
+                    if isFirst {
+                        bOff = 0; gOff = 1; rOff = 2
+                    } else {
+                        bOff = 1; gOff = 2; rOff = 3
+                    }
+                } else {
+                    if isFirst {
+                        rOff = 1; gOff = 2; bOff = 3
+                    } else {
+                        rOff = 0; gOff = 1; bOff = 2
+                    }
+                }
+                var tiles = [UInt8](repeating: 0, count: tileCount)
+                let samplesPerAxis = 6
+                for ty in 0..<rows {
+                    let y0 = (ty * h) / rows
+                    let y1 = max(y0 + 1, ((ty + 1) * h) / rows)
+                    let syCount = min(samplesPerAxis, y1 - y0)
+                    for tx in 0..<cols {
+                        let x0 = (tx * w) / cols
+                        let x1 = max(x0 + 1, ((tx + 1) * w) / cols)
+                        let sxCount = min(samplesPerAxis, x1 - x0)
+                        var sum = 0
+                        var count = 0
+                        for sy in 0..<syCount {
+                            let y = y0 + ((sy * 2 + 1) * (y1 - y0)) / (syCount * 2)
+                            let rowBase = y * bytesPerRow
+                            for sx in 0..<sxCount {
+                                let x = x0 + ((sx * 2 + 1) * (x1 - x0)) / (sxCount * 2)
+                                let off = rowBase + x * 4
+                                let r = Int(ptr[off &+ rOff])
+                                let g = Int(ptr[off &+ gOff])
+                                let b = Int(ptr[off &+ bOff])
+                                sum &+= (77 &* r &+ 150 &* g &+ 29 &* b) >> 8
+                                count &+= 1
+                            }
+                        }
+                        tiles[ty * cols + tx] = count > 0 ? UInt8(min(255, sum / count)) : 0
+                    }
+                }
+                return OCRTileGrid(width: w, height: h, tiles: tiles)
+            }
+        }
+
+        var tiles = [UInt8](repeating: 0, count: tileCount)
+        let ok: Bool = tiles.withUnsafeMutableBytes { buf in
+            guard let base = buf.baseAddress,
+                  let ctx = CGContext(
+                    data: base, width: cols, height: rows, bitsPerComponent: 8,
+                    bytesPerRow: cols, space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: cols, height: rows))
+            return true
+        }
+        return ok ? OCRTileGrid(width: w, height: h, tiles: tiles) : nil
+    }
+
+    static func areTileGridsIdentical(
+        _ a: OCRTileGrid,
+        _ b: OCRTileGrid,
+        threshold: UInt8 = 6
+    ) -> Bool {
+        guard a.width == b.width,
+              a.height == b.height,
+              a.tiles.count == b.tiles.count,
+              !a.tiles.isEmpty else {
+            return false
+        }
+        let thresh = Int(threshold)
+        for i in 0..<a.tiles.count {
+            if abs(Int(a.tiles[i]) - Int(b.tiles[i])) > thresh {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func computeDirtyRect(
+        previous: OCRTileGrid,
+        current: OCRTileGrid,
+        threshold: UInt8 = 6,
+        padPx: Int = 24,
+        maxAreaFraction: Double = 0.45
+    ) -> CGRect? {
+        let cols = OCRTileGrid.cols
+        let rows = OCRTileGrid.rows
+        let expectedCount = cols * rows
+        guard previous.width == current.width,
+              previous.height == current.height,
+              previous.width > 0, previous.height > 0,
+              previous.tiles.count == expectedCount,
+              current.tiles.count == expectedCount else {
+            return nil
+        }
+        var minTX = cols
+        var minTY = rows
+        var maxTX = -1
+        var maxTY = -1
+        let thresh = Int(threshold)
+        for ty in 0..<rows {
+            let rowOffset = ty * cols
+            for tx in 0..<cols {
+                let idx = rowOffset + tx
+                let diff = abs(Int(current.tiles[idx]) - Int(previous.tiles[idx]))
+                if diff > thresh {
+                    if tx < minTX { minTX = tx }
+                    if tx > maxTX { maxTX = tx }
+                    if ty < minTY { minTY = ty }
+                    if ty > maxTY { maxTY = ty }
+                }
+            }
+        }
+        guard maxTX >= minTX, maxTY >= minTY else { return nil }
+        let w = previous.width
+        let h = previous.height
+        let tileW = CGFloat(w) / CGFloat(cols)
+        let tileH = CGFloat(h) / CGFloat(rows)
+        let rawMinX = max(0, Int(floor(CGFloat(minTX) * tileW)))
+        let rawMinY = max(0, Int(floor(CGFloat(minTY) * tileH)))
+        let rawMaxX = min(w, Int(ceil(CGFloat(maxTX + 1) * tileW)))
+        let rawMaxY = min(h, Int(ceil(CGFloat(maxTY + 1) * tileH)))
+        let rawW = rawMaxX - rawMinX
+        let rawH = rawMaxY - rawMinY
+        guard rawW > 0, rawH > 0 else { return nil }
+        let totalArea = Double(w) * Double(h)
+        let changedArea = Double(rawW) * Double(rawH)
+        guard changedArea > 0, changedArea <= totalArea * maxAreaFraction else {
+            return nil
+        }
+        let pad = max(0, padPx)
+        let cropMinX = max(0, rawMinX - pad)
+        let cropMinY = max(0, rawMinY - pad)
+        let cropMaxX = min(w, rawMaxX + pad)
+        let cropMaxY = min(h, rawMaxY + pad)
+        let cropW = cropMaxX - cropMinX
+        let cropH = cropMaxY - cropMinY
+        guard cropW > 0, cropH > 0 else { return nil }
+        return CGRect(x: cropMinX, y: cropMinY, width: cropW, height: cropH)
+    }
+
+    static func remapOCRBox(
+        _ normalizedVisionBox: CGRect,
+        cropRect: CGRect,
+        fullSize: CGSize
+    ) -> (x: Int, y: Int, w: Int, h: Int) {
+        let fullW = max(1.0, Double(fullSize.width))
+        let fullH = max(1.0, Double(fullSize.height))
+        let cropMidX = Double(cropRect.minX + normalizedVisionBox.midX * cropRect.width)
+        let cropMidY = Double(cropRect.minY + (1.0 - normalizedVisionBox.midY) * cropRect.height)
+        let boxW = Double(normalizedVisionBox.width * cropRect.width)
+        let boxH = Double(normalizedVisionBox.height * cropRect.height)
+        let normX = max(0, min(1000, Int((cropMidX / fullW * 1000.0).rounded())))
+        let normY = max(0, min(1000, Int((cropMidY / fullH * 1000.0).rounded())))
+        let normW = max(1, min(1000, Int((boxW / fullW * 1000.0).rounded())))
+        let normH = max(1, min(1000, Int((boxH / fullH * 1000.0).rounded())))
+        return (x: normX, y: normY, w: normW, h: normH)
+    }
+
+    static func mergeDirtyOCRBlocks(
+        cached: [UIElement],
+        dirtyRect: CGRect,
+        fullSize: CGSize,
+        newBlocks: [UIElement]
+    ) -> [UIElement] {
+        let fullW = max(1.0, Double(fullSize.width))
+        let fullH = max(1.0, Double(fullSize.height))
+        let minNormX = Int((Double(dirtyRect.minX) / fullW * 1000.0).rounded(.down))
+        let maxNormX = Int((Double(dirtyRect.maxX) / fullW * 1000.0).rounded(.up))
+        let minNormY = Int((Double(dirtyRect.minY) / fullH * 1000.0).rounded(.down))
+        let maxNormY = Int((Double(dirtyRect.maxY) / fullH * 1000.0).rounded(.up))
+        var kept = cached.filter { el in
+            !(el.x >= minNormX && el.x <= maxNormX && el.y >= minNormY && el.y <= maxNormY)
+        }
+        kept.append(contentsOf: newBlocks)
+        return kept.enumerated().map { idx, el in
+            UIElement(
+                id: idx + 1,
+                source: "ocr",
+                role: el.role,
+                text: el.text,
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h,
+                href: el.href
+            )
+        }
+    }
+
+    func runIncrementalVisionOCR(
+        _ cgImage: CGImage,
+        pid: pid_t,
+        captureRect: CGRect,
+        fast: Bool = false
+    ) -> [UIElement] {
+        let fullSize = CGSize(width: cgImage.width, height: cgImage.height)
+        let frameHash = Self.frameHash(cgImage)
+        let currentGrid = Self.computeOCRTileGrid(cgImage)
+        let snap = withLock {
+            (
+                grid: _lastOCRTileGrid,
+                hash: _lastOCRHash,
+                pid: _lastOCRPID,
+                fast: _lastOCRFast,
+                rect: _lastOCRCaptureRect,
+                elements: _lastOCRElements
+            )
+        }
+        let rectClose = abs(snap.rect.minX - captureRect.minX) <= 2
+            && abs(snap.rect.minY - captureRect.minY) <= 2
+            && abs(snap.rect.width - captureRect.width) <= 2
+            && abs(snap.rect.height - captureRect.height) <= 2
+        let sameDims = snap.grid.map { $0.width == cgImage.width && $0.height == cgImage.height } ?? false
+
+        if snap.pid == pid && snap.fast == fast && rectClose && sameDims {
+            if frameHash == snap.hash {
+                withLock { _lastOCRMode = "cache_hit" }
+                return snap.elements
+            }
+            if let cur = currentGrid,
+               let prev = snap.grid,
+               let dirtyRect = Self.computeDirtyRect(previous: prev, current: cur),
+               let cropped = cgImage.cropping(to: dirtyRect),
+               cropped.width > 0,
+               cropped.height > 0 {
+                let rawCropBlocks = runVisionOCROnImage(cropped, fast: fast)
+                let remapped: [UIElement] = rawCropBlocks.map { el in
+                    let normBox = CGRect(
+                        x: Double(el.x) / 1000.0 - Double(el.w) / 2000.0,
+                        y: 1.0 - (Double(el.y) / 1000.0 + Double(el.h) / 2000.0),
+                        width: Double(el.w) / 1000.0,
+                        height: Double(el.h) / 1000.0
+                    )
+                    let m = Self.remapOCRBox(normBox, cropRect: dirtyRect, fullSize: fullSize)
+                    return UIElement(
+                        id: el.id,
+                        source: "ocr",
+                        role: el.role,
+                        text: el.text,
+                        x: m.x,
+                        y: m.y,
+                        w: m.w,
+                        h: m.h
+                    )
+                }
+                let merged = Self.mergeDirtyOCRBlocks(
+                    cached: snap.elements,
+                    dirtyRect: dirtyRect,
+                    fullSize: fullSize,
+                    newBlocks: remapped
+                )
+                withLock {
+                    _lastOCRTileGrid = cur
+                    _lastOCRHash = frameHash
+                    _lastOCRPID = pid
+                    _lastOCRFast = fast
+                    _lastOCRCaptureRect = captureRect
+                    _lastOCRElements = merged
+                    _lastOCRMode = "dirty_rect"
+                }
+                return merged
+            }
+        }
+
+        let fullBlocks = runVisionOCROnImage(cgImage, fast: fast)
+        withLock {
+            _lastOCRTileGrid = currentGrid
+            _lastOCRHash = frameHash
+            _lastOCRPID = pid
+            _lastOCRFast = fast
+            _lastOCRCaptureRect = captureRect
+            _lastOCRElements = fullBlocks
+            _lastOCRMode = "full"
+        }
+        return fullBlocks
     }
 
     func runVisionOCROnImage(_ cgImage: CGImage, fast: Bool = false) -> [UIElement] {
@@ -1965,7 +2495,7 @@ final class ScreenObserver: @unchecked Sendable {
             || (interactiveAX.count > 0 && emptyAXTextCount * 2 >= interactiveAX.count)
         let ocrFastMode = useFastOCR
         let ocrElements: [UIElement] = needsOCR
-            ? runVisionOCROnImage(rawDownscaled, fast: ocrFastMode)
+            ? runIncrementalVisionOCR(rawDownscaled, pid: frontPID, captureRect: captureRect, fast: ocrFastMode)
             : []
 
         let merged: [UIElement]

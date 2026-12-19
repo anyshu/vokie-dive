@@ -112,6 +112,15 @@
 - **陈旧观察自动重观察 & 写操作未明防重发护栏**：执行返回 `stale_observation` 时立即截断微批次剩余动作并触发 `stale_reobserve` 下一轮重采样（不误删 `SkillCache`）；发送/提交/支付类动作执行超时或失联时触发粘性 `uncertain_write_guard`，截断批次、禁用自动重放并向模型注入 `CRITICAL` 核验提示。
 - **执行中口头放弃与纠偏词表扩展**：执行途中说「算了 / 不要了 / 不用了 / never mind / scratch that」直接触发 `voice_abandon` 刹停任务而不浪费 VLM 推理；同步扩充「等一下 / 说错了 / 其实 / 重来 / 不是这个」实时纠偏识别。
 
+## Round 7 新增能力说明（BestWay v3/v4 + Freefall + Opensky 融合增强）
+- **Dirty-Rect 增量局部 OCR（`ScreenObserver.swift`）**：基于全缓冲 `frameHash` 与 `32×18` 亮度网格差分（`computeOCRTileGrid` / `computeDirtyRect`）实现三档自适应 OCR：仅在全帧像素哈希完全一致时命中缓存；局部变化（`<= 45%` 面积）仅裁剪脏区运行 Vision OCR 并精准重映射回全图 `[0, 1000]` 坐标；网格未变但哈希不同或大面积变动自动回退整帧 OCR，杜绝返回过期文字。
+- **切窗与 VAD 开口预索引（执行期自动暂停）**：`NSWorkspace.didActivateApplicationNotification` 与 Jev `speech_onset` 可触发 `preindex_screen`（`0.45s` 冷却）提前预热观察缓存；任务执行中、待确认中、动作派发中或 HUD 自身被激活时自动暂停预索引，且 `observe_request` 会等待在途预索引完成，避免中途改写元素编号与 `observation_epoch`。
+- **密码框按登录意图放行 + 全链路脱敏**：`typeText` 按目标元素（含 `kAXParentAttribute` 祖先链，`cursorless` 路径同步覆盖）识别 `AXSecureTextField`；仅在指令包含明确登录/密码意图（如“帮我登录”“输入密码”）时允许输入，否则拒输返回 `blocked_secure_field`。获准输入的密码在 HUD 胶囊显示为 `••••`，在日志、历史记录与 trace 中统一脱敏，且不会写入 `SkillCache`。
+- **高危确认后二次窗口核验（Opensky 防漂移）**：用户确认高危操作后、实际派发前通过 `validate_target`（经 `rpc_response` 路由，读取嵌套 `result.valid`）再次核验前台 PID 与 `observation_epoch`；若确认期间切窗或重排自动安全中止（记录 `confirm_target_drift` trace）。
+- **凭证脱敏（`python/redact.py`）与每应用规则（`python/app_notes.py`）**：Trace JSONL、报错信息与诊断报告统一脱敏 Bearer/Basic/URL 凭证/环境变量密钥；支持通过 `/app-notes` 或 MCP `skydive_app_notes` 为指定应用配置短规则（仅在该应用前台时注入 Prompt，绝不覆盖安全确认）。
+- **抗环境闲聊误打断强化**：引入 `NON_PREEMPTING_AMBIENT_PHRASES` 白名单（放在指代短语放行之后，保留有标注时的 `"这个"`），修复裸词 `"继续"` 在普通口语（如 `"继续学习"`）中的误命中，并保持机主声纹验证后的免关键词放行。
+- **诊断 CLI（`python/doctor.py`）与 MCP 扩展**：新增 `python python/doctor.py [--json]` 一键输出脱敏体检报告；[python/mcp_server.py](python/mcp_server.py) 扩展至 7 个工具，新增 `skydive_observe`（`GET /observe`）与 `skydive_app_notes`。第三方 MIT 许可署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ## 持续边说边做模式（Continuous Streaming Execution）
 - **边说边执行，无需等说完才起步（`python/continuous_stream.py`）**：默认开启（`SKYDIVE_CONTINUOUS_EXECUTION=1`），说话过程中每当出现可执行的闭合子句或稳定短指令（如「打开哔哩哔哩，搜索凡…」），立即启动持续执行会话并在不打断收音的情况下执行前置动作；后续继续说出的新子句或下一句话会自动通过增量游标（`compute_unexecuted_delta`）合并进同一会话，复用 `vlm_turns` KV Cache 连续推进，直到说话定稿且全部目标完成。
 - **动作安全分级与防半截误提交**：`classify_action_stream_safety` 将动作实时分为 `immediate`（打开应用/网页、滚动、悬停、分屏、音量等可逆动作立即执行）、`stabilize`（`type_text` / 搜索请求 / 回车等开放参数动作等待短暂停稳，期间若 ASR 继续增长则自动 `stream_replan` 重规划，绝不提交半截词）与 `commit_gate`（发送、提交、删除、付款、`Cmd+W/Q` 等高危/提交动作等待说话结束与安全确认）。

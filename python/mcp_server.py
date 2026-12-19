@@ -95,6 +95,49 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "skydive_observe",
+        "description": "Observe the current frontmost app, window title, active URL, and visible UI/OCR elements (GET /observe).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_image": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Whether to include base64 screenshot image data in the response.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "skydive_app_notes",
+        "description": "Manage per-app user notes injected only when that app is active (/app-notes).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "add", "remove", "clear"],
+                    "description": "Operation to perform on per-app notes.",
+                },
+                "app": {
+                    "type": "string",
+                    "description": "Target application name (required for add, optional for remove).",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Short instruction note to add for the app (required for add).",
+                },
+                "index": {
+                    "type": "integer",
+                    "description": "Optional 0-based note index to remove.",
+                },
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -175,6 +218,43 @@ def _call_tool(client: httpx.Client, name: str, arguments: dict[str, Any]) -> di
         rs = client.get(f"{base}/skills")
         rs.raise_for_status()
         return {"metrics": rm.json(), "skills": rs.json()}
+
+    if name == "skydive_observe":
+        include_image = 1 if bool(arguments.get("include_image", False)) else 0
+        r = client.get(f"{base}/observe", params={"include_image": include_image})
+        r.raise_for_status()
+        return r.json()
+
+    if name == "skydive_app_notes":
+        action = str(arguments.get("action", "")).strip().lower()
+        if action == "list":
+            r = client.get(f"{base}/app-notes")
+            r.raise_for_status()
+            return r.json()
+        if action == "add":
+            app_name = str(arguments.get("app", "")).strip()
+            note_txt = str(arguments.get("note", "")).strip()
+            if not app_name or not note_txt:
+                raise ValueError("app and note are required when action='add'")
+            r = client.post(f"{base}/app-notes", json={"app": app_name, "note": note_txt})
+            r.raise_for_status()
+            return r.json()
+        if action == "remove":
+            params: dict[str, Any] = {}
+            app_name = str(arguments.get("app", "")).strip()
+            if not app_name:
+                raise ValueError("app is required when action='remove'")
+            params["app"] = app_name
+            if arguments.get("index") is not None:
+                params["index"] = int(arguments["index"])
+            r = client.delete(f"{base}/app-notes", params=params)
+            r.raise_for_status()
+            return r.json()
+        if action == "clear":
+            r = client.delete(f"{base}/app-notes")
+            r.raise_for_status()
+            return r.json()
+        raise ValueError(f"Unsupported skydive_app_notes action: {action}")
 
     raise ValueError(f"Unknown tool: {name}")
 

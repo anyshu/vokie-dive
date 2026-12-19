@@ -100,6 +100,8 @@ final class ActionExecutor {
         guard let action = actionDict["action"] as? String else {
             return ["ok": false, "error": "Missing action field"]
         }
+        ScreenObserver.shared.beginAction()
+        defer { ScreenObserver.shared.endAction() }
 
         let waitSettle = (actionDict["wait_settle"] as? Bool) ?? false
         let hasTargetID = numberValue(actionDict["id"]) != nil
@@ -188,7 +190,8 @@ final class ActionExecutor {
             let targetID = numberValue(actionDict["id"]).map { Int($0) }
             let replaceExplicit = actionDict["replace"] as? Bool
             let cursorless = (actionDict["cursorless"] as? Bool) ?? false
-            result = await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless, waitSettle: waitSettle)
+            let allowSecure = (actionDict["allow_secure"] as? Bool) ?? false
+            result = await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless, waitSettle: waitSettle, allowSecure: allowSecure)
 
         case "hotkey":
             let keys = actionDict["keys"] as? [String] ?? []
@@ -929,7 +932,48 @@ final class ActionExecutor {
         targetID: Int? = nil,
         replaceExplicit: Bool? = nil,
         cursorless: Bool = false,
-        waitSettle: Bool = false
+        waitSettle: Bool = false,
+        allowSecure: Bool = false
+    ) async -> [String: Any] {
+        let targetIsSecure: Bool
+        if let tid = targetID, let axRef = ScreenObserver.shared.latestAXRef(for: tid) {
+            targetIsSecure = ScreenObserver.isElementOrAncestorSecure(axRef)
+        } else {
+            targetIsSecure = ScreenObserver.shared.focusedElementIsSecure()
+        }
+        if targetIsSecure && !allowSecure {
+            return [
+                "ok": false,
+                "error": "blocked_secure_field: 未检测到明确的登录意图，拒绝向密码框输入",
+                "secure_field": true,
+                "blocked": true
+            ]
+        }
+        let result = await typeTextCore(
+            text: text,
+            submit: submit,
+            targetID: targetID,
+            replaceExplicit: replaceExplicit,
+            cursorless: cursorless,
+            waitSettle: waitSettle,
+            maskForHUD: targetIsSecure
+        )
+        if targetIsSecure {
+            var masked = result
+            masked["secure_field"] = true
+            return masked
+        }
+        return result
+    }
+
+    private func typeTextCore(
+        text: String,
+        submit: Bool,
+        targetID: Int? = nil,
+        replaceExplicit: Bool? = nil,
+        cursorless: Bool = false,
+        waitSettle: Bool = false,
+        maskForHUD: Bool = false
     ) async -> [String: Any] {
         let gen = currentCancelGen()
         await MainActor.run {
@@ -952,9 +996,10 @@ final class ActionExecutor {
                 if let el = ScreenObserver.shared.latestElement(for: tid) {
                     let pt = normalizedToScreenPoint(x: Double(el.x), y: Double(el.y))
                     let capRect = ScreenObserver.shared.latestCaptureRect
+                    let pillLabel = maskForHUD ? "后台输入 ••••" : "后台输入 \(text.prefix(12))"
                     await MainActor.run {
                         OverlayHUD.shared.flashElementBox(el, captureRect: capRect, isWarning: false, duration: 0.22)
-                        OverlayHUD.shared.updateCursorPill(at: pt, label: "后台输入 \(text.prefix(12))")
+                        OverlayHUD.shared.updateCursorPill(at: pt, label: pillLabel)
                     }
                 }
                 if submit {
