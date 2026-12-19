@@ -1,11 +1,15 @@
 .build/
 macos-host/.build/
+go-gateway/bin/
 .venv/
 __pycache__/
 *.pyc
 .models.json
 .owner_voice.wav
 .skill_cache.json
+.live_session.json
+.skydive_preferences.json
+.app_notes.json
 .env
 .vlm_profiles.json
 .DS_Store

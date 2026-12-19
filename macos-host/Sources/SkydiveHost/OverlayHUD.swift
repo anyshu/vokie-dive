@@ -19,23 +19,29 @@ private final class KeyableHUDPanel: NSPanel {
 }
 
 @MainActor
-final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
+final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate, AVSpeechSynthesizerDelegate {
     static let shared = OverlayHUD()
     nonisolated static let aiEventTag: Int64 = 0x534B5944  // "SKYD"
 
     var onEmergencyStop: (() -> Void)?
     var onSetStopped: ((Bool) -> Void)?
     var onPhysicalMouseTakeover: (() -> Void)?
+    var onHumanYield: ((String, [Int], Int32) -> Void)?
     var onToggleMute: ((Bool) -> Void)?
     var onToggleVoiceprint: (() -> Void)?
     var onSubmitInstruction: ((String) -> Void)?
+    var onSubmitUserTextTurn: ((String, String, Int32) -> Void)?
     var onToggleCursorless: ((Bool) -> Void)?
     var onToggleDryRun: ((Bool) -> Void)?
     var onToggleContinuousExecution: ((Bool) -> Void)?
+    var onSelectSpeedProfile: ((String) -> Void)?
+    var onExitWritingMode: (() -> Void)?
+    var onResetMemory: (() -> Void)?
     var onSelectMicrophone: ((String) -> Void)?
     var onSelectOutputSpeaker: ((String) -> Void)?
     var onSelectVoiceEngine: ((VoiceEngineMode) -> Void)?
     var onRequestPermissions: ((Bool) -> Void)?
+    var onTTSSpeakingState: ((Bool, String, Double) -> Void)?
 
     private var panel: NSPanel!
     private var hudContainer: NSView!
@@ -45,9 +51,12 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var expandToggleButton: NSButton!
     private var expandMenuItem: NSMenuItem?
     private var isExpanded = false
-    private let expandedSize = NSSize(width: 660, height: 124)
-    private let compactSize = NSSize(width: 460, height: 30)
+    private let expandedSize = NSSize(width: 688, height: 148)
+    private let compactSize = NSSize(width: 508, height: 36)
+    private var vadHalo: NSView!
     private var vadDot: NSView!
+    private var modeBadgeLabel: NSTextField!
+    private var speedBadgeButton: NSButton!
     private var statusLabel: NSTextField!
     private var permLabel: NSTextField!
     private var transcriptLabel: NSTextField!
@@ -62,6 +71,11 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var isMuted = false
     private(set) var isStopped = false
     private(set) var isAIRunningTask = false
+    private(set) var isUserTypingInHUD = false
+    private var previousFrontmostApp: NSRunningApplication?
+    private var currentSessionMode = "command"
+    private var currentSessionBadge = ""
+    private var currentSpeedProfile = "default"
     private var feedbackPlayers: [String: AVAudioPlayer] = [:]
     private var isCursorless = false
     private var isDryRun = false
@@ -71,6 +85,8 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var micSubmenu: NSMenu?
     private var speakerSubmenu: NSMenu?
     private var voiceEngineSubmenu: NSMenu?
+    private var speedDefaultMenuItem: NSMenuItem?
+    private var speedFastestMenuItem: NSMenuItem?
     private var cursorlessMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
     private var continuousMenuItem: NSMenuItem?
@@ -83,6 +99,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var speechPermMenuItem: NSMenuItem?
     private var lastEscTime: TimeInterval = 0
     private var keyMonitor: Any?
+    private var localKeyMonitor: Any?
     private var mouseMonitor: Any?
     private var lastSyntheticEventTime: TimeInterval = 0
     private var humanMoveAccum: CGFloat = 0
@@ -95,9 +112,17 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var cursorPillLabel: NSTextField?
     private var annotationWindows: [NSWindow] = []
     private let speechSynth = AVSpeechSynthesizer()
+    private var lastSpokenText = ""
+    private var lastSpokenStartTs: Double = 0
 
     private override init() {
         super.init()
+        speechSynth.delegate = self
+    }
+
+    /// Exposed for --self-test: only trusts `aiEventTag`, never silences human input with a 60ms timer.
+    nonisolated static func shouldIgnoreEventForTakeover(eventTag: Int64) -> Bool {
+        return eventTag == aiEventTag
     }
 
     func show() {
@@ -167,6 +192,46 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         toggleExpandItem.target = self
         menu.addItem(toggleExpandItem)
         expandMenuItem = toggleExpandItem
+
+        let textBlendItem = NSMenuItem(
+            title: "⌨️ 文字混输 / 纠偏 (Option+D)",
+            action: #selector(handleMenuOptionD),
+            keyEquivalent: ""
+        )
+        textBlendItem.target = self
+        menu.addItem(textBlendItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let speedMenuItem = NSMenuItem(title: "执行速度档位 (Speed)", action: nil, keyEquivalent: "")
+        let speedSub = NSMenu(title: "执行速度档位")
+        let sDefault = NSMenuItem(title: "Default · 丝滑可视轨迹", action: #selector(handleSelectSpeedDefault), keyEquivalent: "")
+        sDefault.target = self
+        sDefault.state = .on
+        speedSub.addItem(sDefault)
+        speedDefaultMenuItem = sDefault
+        let sFastest = NSMenuItem(title: "Fastest · AX 瞬触极速", action: #selector(handleSelectSpeedFastest), keyEquivalent: "")
+        sFastest.target = self
+        speedSub.addItem(sFastest)
+        speedFastestMenuItem = sFastest
+        speedMenuItem.submenu = speedSub
+        menu.addItem(speedMenuItem)
+
+        let exitWritingItem = NSMenuItem(
+            title: "退出写作/引导模式",
+            action: #selector(handleMenuExitWritingMode),
+            keyEquivalent: ""
+        )
+        exitWritingItem.target = self
+        menu.addItem(exitWritingItem)
+
+        let resetMemItem = NSMenuItem(
+            title: "清空短期记忆 (Reset Memory)",
+            action: #selector(handleMenuResetMemory),
+            keyEquivalent: ""
+        )
+        resetMemItem.target = self
+        menu.addItem(resetMemItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -365,32 +430,57 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
             container = contentHost
         }
 
-        // Row 1: Glowing VAD orb + Status + Permissions + Sleek pill buttons + Expand toggle
-        vadDot = NSView(frame: NSRect(x: 16, y: height - 27, width: 8, height: 8))
+        // Row 1: 2027 Dual-layer breathing Neural Orb + Status + Mode/Speed badges + Permissions + SF Symbol pills
+        vadHalo = NSView(frame: NSRect(x: 12, y: height - 30, width: 18, height: 18))
+        vadHalo.wantsLayer = true
+        vadHalo.layer?.cornerRadius = 9
+        vadHalo.layer?.backgroundColor = NSColor.systemCyan.withAlphaComponent(0.18).cgColor
+        container.addSubview(vadHalo)
+
+        vadDot = NSView(frame: NSRect(x: 16, y: height - 26, width: 10, height: 10))
         vadDot.wantsLayer = true
-        vadDot.layer?.cornerRadius = 4
-        vadDot.layer?.backgroundColor = NSColor.secondaryLabelColor.cgColor
-        vadDot.layer?.shadowColor = NSColor.secondaryLabelColor.cgColor
-        vadDot.layer?.shadowOpacity = 0.65
-        vadDot.layer?.shadowRadius = 4
+        vadDot.layer?.cornerRadius = 5
+        vadDot.layer?.backgroundColor = NSColor.systemCyan.cgColor
+        vadDot.layer?.shadowColor = NSColor.systemCyan.cgColor
+        vadDot.layer?.shadowOpacity = 0.85
+        vadDot.layer?.shadowRadius = 6
         vadDot.layer?.shadowOffset = .zero
         container.addSubview(vadDot)
 
-        statusLabel = makeLabel("Vokie Dive · 连接中", size: 12, weight: .semibold, color: .labelColor)
-        statusLabel.frame = NSRect(x: 32, y: height - 31, width: 156, height: 18)
+        statusLabel = makeLabel("Vokie Dive", size: 12, weight: .semibold, color: .labelColor)
+        statusLabel.frame = NSRect(x: 34, y: height - 30, width: 124, height: 18)
         statusLabel.lineBreakMode = .byTruncatingTail
         container.addSubview(statusLabel)
 
-        permLabel = makeLabel("Mic:? Screen:? AX:?", size: 10.5, weight: .medium, color: .secondaryLabelColor)
-        permLabel.frame = NSRect(x: 192, y: height - 30, width: 118, height: 16)
+        modeBadgeLabel = makeLabel("指令", size: 10, weight: .semibold, color: .systemCyan)
+        modeBadgeLabel.wantsLayer = true
+        modeBadgeLabel.layer?.cornerRadius = 6
+        modeBadgeLabel.layer?.backgroundColor = NSColor.systemCyan.withAlphaComponent(0.14).cgColor
+        modeBadgeLabel.alignment = .center
+        modeBadgeLabel.frame = NSRect(x: 160, y: height - 29, width: 88, height: 16)
+        container.addSubview(modeBadgeLabel)
+
+        speedBadgeButton = makePillButton(
+            title: "Default",
+            tint: .secondaryLabelColor,
+            bg: NSColor.labelColor.withAlphaComponent(0.08),
+            action: #selector(handleToggleSpeedClicked)
+        )
+        speedBadgeButton.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        speedBadgeButton.frame = NSRect(x: 254, y: height - 30, width: 52, height: 18)
+        speedBadgeButton.toolTip = "点击切换 Default / Fastest 速度档位"
+        container.addSubview(speedBadgeButton)
+
+        permLabel = makeLabel("Mic:? Screen:? AX:?", size: 10, weight: .medium, color: .secondaryLabelColor)
+        permLabel.frame = NSRect(x: 312, y: height - 29, width: 108, height: 16)
         permLabel.toolTip = "点击重新申请缺失权限"
         let permClick = NSClickGestureRecognizer(target: self, action: #selector(handleMenuRequestPermissions))
         permLabel.addGestureRecognizer(permClick)
         container.addSubview(permLabel)
 
-        micPopUpButton = NSPopUpButton(frame: NSRect(x: 314, y: height - 34, width: 132, height: 22), pullsDown: false)
+        micPopUpButton = NSPopUpButton(frame: NSRect(x: 422, y: height - 32, width: 92, height: 22), pullsDown: false)
         micPopUpButton.controlSize = .small
-        micPopUpButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        micPopUpButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         micPopUpButton.isBordered = false
         micPopUpButton.wantsLayer = true
         micPopUpButton.layer?.cornerRadius = 7
@@ -399,30 +489,45 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         container.addSubview(micPopUpButton)
 
         voiceprintButton = makePillButton(
-            title: "录声纹",
+            title: "声纹",
             tint: .labelColor,
             bg: NSColor.labelColor.withAlphaComponent(0.08),
             action: #selector(handleVoiceprintClicked)
         )
-        voiceprintButton.frame = NSRect(x: 454, y: height - 34, width: 58, height: 22)
+        if let sym = NSImage(systemSymbolName: "waveform", accessibilityDescription: "声纹") {
+            voiceprintButton.image = sym.withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+            voiceprintButton.imagePosition = .imageLeading
+        }
+        voiceprintButton.frame = NSRect(x: 518, y: height - 32, width: 48, height: 22)
         container.addSubview(voiceprintButton)
 
         muteButton = makePillButton(
-            title: "Mute",
+            title: "",
             tint: .labelColor,
             bg: NSColor.labelColor.withAlphaComponent(0.08),
             action: #selector(handleMuteClicked)
         )
-        muteButton.frame = NSRect(x: 518, y: height - 34, width: 52, height: 22)
+        if let sym = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Mute") {
+            muteButton.image = sym.withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+            muteButton.imagePosition = .imageOnly
+        } else {
+            muteButton.title = "Mute"
+        }
+        muteButton.toolTip = "静音 / 取消静音 (Option+Space)"
+        muteButton.frame = NSRect(x: 570, y: height - 32, width: 32, height: 22)
         container.addSubview(muteButton)
 
         stopButton = makePillButton(
             title: "Stop",
             tint: .systemRed,
-            bg: NSColor.systemRed.withAlphaComponent(0.14),
+            bg: NSColor.systemRed.withAlphaComponent(0.16),
             action: #selector(handleStopClicked)
         )
-        stopButton.frame = NSRect(x: 576, y: height - 34, width: 56, height: 22)
+        if let sym = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") {
+            stopButton.image = sym.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+            stopButton.imagePosition = .imageLeading
+        }
+        stopButton.frame = NSRect(x: 606, y: height - 32, width: 46, height: 22)
         container.addSubview(stopButton)
 
         expandToggleButton = NSButton(frame: NSRect(x: width - 36, y: height - 35, width: 24, height: 24))
@@ -466,7 +571,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         container.addSubview(inputContainer)
 
         inputField = NSTextField(frame: NSRect(x: 10, y: 4, width: width - 52, height: 20))
-        inputField.placeholderString = "输入指令，按回车执行..."
+        inputField.placeholderString = "Option+D 随时文字混输或纠偏（回车提交并自动还焦）..."
         inputField.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         inputField.textColor = .labelColor
         inputField.isBezeled = false
@@ -545,7 +650,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
 
         let expandedOnlyViews: [NSView] = [
             statusLabel, permLabel, micPopUpButton, voiceprintButton,
-            muteButton, stopButton, queueLabel, inputContainer,
+            muteButton, stopButton, queueLabel, inputContainer, speedBadgeButton,
         ]
         for v in expandedOnlyViews {
             v.isHidden = !expanded
@@ -554,7 +659,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         setExpandButtonSymbol(expanded: expanded)
         expandMenuItem?.title = expanded ? "收缩为单条悬浮窗" : "展开完整悬浮窗"
 
-        let cornerRadius: CGFloat = expanded ? 14 : (targetSize.height / 2)
+        let cornerRadius: CGFloat = expanded ? 18 : (targetSize.height / 2)
         hudContainer.frame = NSRect(origin: .zero, size: targetSize)
         hudContentHost.frame = NSRect(origin: .zero, size: targetSize)
         if #available(macOS 26.0, *), let glass = hudContainer as? NSGlassEffectView {
@@ -566,35 +671,42 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         if expanded {
             let w = targetSize.width
             let h = targetSize.height
-            vadDot.frame = NSRect(x: 14, y: h - 22, width: 7, height: 7)
-            vadDot.layer?.cornerRadius = 3.5
-            statusLabel.frame = NSRect(x: 28, y: h - 27, width: 152, height: 17)
-            permLabel.frame = NSRect(x: 184, y: h - 26, width: 116, height: 15)
-            micPopUpButton.frame = NSRect(x: 304, y: h - 28, width: 128, height: 20)
-            voiceprintButton.frame = NSRect(x: 438, y: h - 28, width: 56, height: 20)
-            muteButton.frame = NSRect(x: 500, y: h - 28, width: 50, height: 20)
-            stopButton.frame = NSRect(x: 556, y: h - 28, width: 54, height: 20)
-            expandToggleButton.frame = NSRect(x: w - 32, y: h - 28, width: 20, height: 20)
+            vadHalo.frame = NSRect(x: 12, y: h - 29, width: 18, height: 18)
+            vadHalo.layer?.cornerRadius = 9
+            vadDot.frame = NSRect(x: 16, y: h - 25, width: 10, height: 10)
+            vadDot.layer?.cornerRadius = 5
+            statusLabel.frame = NSRect(x: 34, y: h - 29, width: 120, height: 18)
+            modeBadgeLabel.frame = NSRect(x: 156, y: h - 28, width: 98, height: 16)
+            speedBadgeButton.frame = NSRect(x: 258, y: h - 29, width: 52, height: 18)
+            permLabel.frame = NSRect(x: 314, y: h - 28, width: 108, height: 16)
+            micPopUpButton.frame = NSRect(x: 424, y: h - 30, width: 92, height: 22)
+            voiceprintButton.frame = NSRect(x: 520, y: h - 30, width: 48, height: 22)
+            muteButton.frame = NSRect(x: 572, y: h - 30, width: 32, height: 22)
+            stopButton.frame = NSRect(x: 608, y: h - 30, width: 46, height: 22)
+            expandToggleButton.frame = NSRect(x: w - 30, y: h - 29, width: 20, height: 20)
             expandToggleButton.layer?.cornerRadius = 10
-            transcriptLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-            transcriptLabel.frame = NSRect(x: 14, y: h - 51, width: w - 28, height: 18)
+            transcriptLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+            transcriptLabel.frame = NSRect(x: 16, y: h - 57, width: w - 32, height: 20)
             taskLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-            taskLabel.frame = NSRect(x: 14, y: h - 71, width: w - 28, height: 16)
+            taskLabel.frame = NSRect(x: 16, y: h - 81, width: w - 32, height: 18)
             queueLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-            queueLabel.frame = NSRect(x: 14, y: h - 88, width: w - 28, height: 14)
-            inputContainer.frame = NSRect(x: 14, y: 8, width: w - 28, height: 24)
-            inputField.frame = NSRect(x: 9, y: 3, width: w - 46, height: 18)
+            queueLabel.frame = NSRect(x: 16, y: h - 102, width: w - 32, height: 15)
+            inputContainer.frame = NSRect(x: 14, y: 12, width: w - 28, height: 28)
+            inputField.frame = NSRect(x: 10, y: 4, width: w - 48, height: 20)
         } else {
             let h = targetSize.height
-            vadDot.frame = NSRect(x: 13, y: (h - 7) / 2, width: 7, height: 7)
-            vadDot.layer?.cornerRadius = 3.5
-            transcriptLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-            transcriptLabel.frame = NSRect(x: 27, y: (h - 17) / 2, width: 248, height: 17)
-            compactDivider.frame = NSRect(x: 281, y: (h - 12) / 2, width: 1, height: 12)
+            vadHalo.frame = NSRect(x: 10, y: (h - 18) / 2, width: 18, height: 18)
+            vadHalo.layer?.cornerRadius = 9
+            vadDot.frame = NSRect(x: 14, y: (h - 10) / 2, width: 10, height: 10)
+            vadDot.layer?.cornerRadius = 5
+            modeBadgeLabel.frame = NSRect(x: 32, y: (h - 18) / 2, width: 78, height: 18)
+            transcriptLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+            transcriptLabel.frame = NSRect(x: 116, y: (h - 18) / 2, width: 208, height: 18)
+            compactDivider.frame = NSRect(x: 330, y: (h - 14) / 2, width: 1, height: 14)
             taskLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-            taskLabel.frame = NSRect(x: 290, y: (h - 16) / 2, width: 134, height: 16)
-            expandToggleButton.frame = NSRect(x: targetSize.width - 27, y: (h - 20) / 2, width: 20, height: 20)
-            expandToggleButton.layer?.cornerRadius = 10
+            taskLabel.frame = NSRect(x: 339, y: (h - 17) / 2, width: 134, height: 17)
+            expandToggleButton.frame = NSRect(x: targetSize.width - 29, y: (h - 22) / 2, width: 22, height: 22)
+            expandToggleButton.layer?.cornerRadius = 11
         }
 
         panel.setFrame(targetFrame, display: true, animate: animate)
@@ -614,6 +726,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private func installGlobalEscMonitor() {
         keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self else { return }
+            let mods = event.modifierFlags.intersection([.option, .command, .control, .shift])
             if event.keyCode == 53 {
                 let now = Date().timeIntervalSince1970
                 if now - self.lastEscTime < 0.55 {
@@ -624,15 +737,68 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
                 } else {
                     self.lastEscTime = now
                 }
-            } else if event.keyCode == 49 {
-                let mods = event.modifierFlags.intersection([.option, .command, .control, .shift])
-                if mods == .option {
-                    Task { @MainActor in
-                        self.toggleMuteState()
-                    }
+            } else if event.keyCode == 49 && mods == .option {
+                Task { @MainActor in
+                    self.toggleMuteState()
+                }
+            } else if event.keyCode == 2 && mods == .option { // Option+D: seamless text blend
+                Task { @MainActor in
+                    self.openTextBlendInput()
                 }
             }
         }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self else { return event }
+            if event.keyCode == 53 && self.isUserTypingInHUD {
+                Task { @MainActor in
+                    self.cancelTextBlendAndRestoreFocus()
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    func openTextBlendInput() {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
+            previousFrontmostApp = front
+        }
+        isUserTypingInHUD = true
+        ActionExecutor.shared.setHUDTypingHeld(true)
+        ActionExecutor.shared.setSoftHold(active: true, maxHoldMs: 1200)
+        if !isExpanded {
+            applyExpansionState(expanded: true, animate: true)
+        }
+        (panel as? KeyableHUDPanel)?.allowKeyFocus = true
+        panel.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKey()
+        panel.makeFirstResponder(inputField)
+        inputContainer?.layer?.borderColor = NSColor.systemCyan.withAlphaComponent(0.75).cgColor
+        let frontPID = previousFrontmostApp?.processIdentifier ?? -1
+        onHumanYield?("user_typing_hud", currentNormalizedMouseXY(), frontPID)
+    }
+
+    func cancelTextBlendAndRestoreFocus() {
+        isUserTypingInHUD = false
+        ActionExecutor.shared.setHUDTypingHeld(false)
+        ActionExecutor.shared.setSoftHold(active: false)
+        inputContainer?.layer?.borderColor = NSColor.separatorColor.cgColor
+        panel.makeFirstResponder(nil)
+        panel.resignKey()
+        if let prev = previousFrontmostApp {
+            prev.activate(options: [])
+        }
+    }
+
+    private func currentNormalizedMouseXY() -> [Int] {
+        guard let loc = CGEvent(source: nil)?.location else { return [500, 500] }
+        let rect = ScreenObserver.shared.latestCaptureRect
+        guard rect.width > 0 && rect.height > 0 else { return [500, 500] }
+        let nx = max(0, min(1000, Int(((loc.x - rect.origin.x) / rect.width * 1000.0).rounded())))
+        let ny = max(0, min(1000, Int(((loc.y - rect.origin.y) / rect.height * 1000.0).rounded())))
+        return [nx, ny]
     }
 
     private func installPhysicalMouseTakeoverMonitor() {
@@ -641,7 +807,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
             matching: [.mouseMoved, .leftMouseDragged, .leftMouseDown, .rightMouseDown]
         ) { [weak self] event in
             let tag = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
-            if tag == OverlayHUD.aiEventTag {
+            if OverlayHUD.shouldIgnoreEventForTakeover(eventTag: tag) {
                 return
             }
             let type = event.type
@@ -668,23 +834,23 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         }
 
         let isClick = (type == .leftMouseDown || type == .rightMouseDown)
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         if isClick {
             if let p = panel, p.frame.contains(location) {
-                return
-            }
-            if now - lastSyntheticEventTime < 0.06 {
                 return
             }
             lastTakeoverFireTs = now
             humanMoveAccum = 0
             lastHumanMousePt = nil
-            onPhysicalMouseTakeover?()
+            let xy = currentNormalizedMouseXY()
+            if let yieldCB = onHumanYield {
+                yieldCB("mouse_click", xy, frontPID)
+            } else {
+                onPhysicalMouseTakeover?()
+            }
             return
         }
 
-        if now - lastSyntheticEventTime < 0.06 {
-            return
-        }
         if now - lastHumanMoveTs > 0.45 {
             humanMoveAccum = 0
             lastHumanMousePt = location
@@ -700,7 +866,12 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
             lastTakeoverFireTs = now
             humanMoveAccum = 0
             lastHumanMousePt = nil
-            onPhysicalMouseTakeover?()
+            let xy = currentNormalizedMouseXY()
+            if let yieldCB = onHumanYield {
+                yieldCB("mouse_move", xy, frontPID)
+            } else {
+                onPhysicalMouseTakeover?()
+            }
         }
     }
 
@@ -733,7 +904,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         let targetStopped = !isStopped
         if !targetStopped && isMuted {
             isMuted = false
-            muteButton?.title = "Mute"
+            updateMuteButtonVisual(muted: false)
             muteMenuItem?.state = .off
             onToggleMute?(false)
         }
@@ -754,8 +925,78 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         togglePanelVisibility()
     }
 
+    @objc private func handleMenuOptionD() {
+        openTextBlendInput()
+    }
+
+    @objc private func handleSelectSpeedDefault() {
+        updateSpeedProfile("default")
+        onSelectSpeedProfile?("default")
+    }
+
+    @objc private func handleSelectSpeedFastest() {
+        updateSpeedProfile("fastest")
+        onSelectSpeedProfile?("fastest")
+    }
+
+    @objc private func handleToggleSpeedClicked() {
+        let next = (currentSpeedProfile == "fastest") ? "default" : "fastest"
+        updateSpeedProfile(next)
+        onSelectSpeedProfile?(next)
+    }
+
+    @objc private func handleMenuExitWritingMode() {
+        onExitWritingMode?()
+    }
+
+    @objc private func handleMenuResetMemory() {
+        onResetMemory?()
+    }
+
+    func updateSpeedProfile(_ profile: String) {
+        let norm = (profile.lowercased() == "fastest") ? "fastest" : "default"
+        currentSpeedProfile = norm
+        ActionExecutor.shared.setSpeedProfile(norm)
+        speedDefaultMenuItem?.state = (norm == "default") ? .on : .off
+        speedFastestMenuItem?.state = (norm == "fastest") ? .on : .off
+        speedBadgeButton?.title = (norm == "fastest") ? "Fastest" : "Default"
+        speedBadgeButton?.contentTintColor = (norm == "fastest") ? .systemOrange : .secondaryLabelColor
+    }
+
+    func updateSessionState(mode: String, badge: String, activeApp: String, docTitle: String, speedProfile: String?) {
+        currentSessionMode = mode
+        currentSessionBadge = badge
+        if let sp = speedProfile, !sp.isEmpty {
+            updateSpeedProfile(sp)
+        }
+        let chipText: String
+        let chipColor: NSColor
+        switch mode {
+        case "co_writing":
+            let appShort = activeApp.isEmpty ? "文档" : activeApp
+            chipText = badge.isEmpty ? "✍️ 续写·\(appShort)" : badge
+            chipColor = .systemCyan
+        case "dictation":
+            chipText = badge.isEmpty ? "🎙 口述中" : badge
+            chipColor = .systemGreen
+        case "guide":
+            chipText = badge.isEmpty ? "🎓 指引" : badge
+            chipColor = .systemIndigo
+        case "yielded":
+            chipText = badge.isEmpty ? "✋ 已让权" : badge
+            chipColor = .systemOrange
+        default:
+            chipText = badge.isEmpty ? "指令" : badge
+            chipColor = .secondaryLabelColor
+        }
+        modeBadgeLabel?.stringValue = chipText
+        modeBadgeLabel?.textColor = chipColor
+        modeBadgeLabel?.layer?.backgroundColor = chipColor.withAlphaComponent(0.15).cgColor
+        _ = docTitle
+    }
+
     @objc private func handleMenuOpenVLMSettings() {
-        let ws = ProcessInfo.processInfo.environment["SKYDIVE_ORCHESTRATOR_WS"] ?? "ws://127.0.0.1:18762/host"
+        let ws = ProcessInfo.processInfo.environment["SKYDIVE_ORCHESTRATOR_WS"] ?? "ws://127.0.0.1:18762/live/v1"
         var settingsURLString = "http://127.0.0.1:18762/settings"
         if let comps = URLComponents(string: ws), let host = comps.host {
             let scheme = (comps.scheme == "wss") ? "https" : "http"
@@ -956,9 +1197,20 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         }
     }
 
+    private func updateMuteButtonVisual(muted: Bool) {
+        let symName = muted ? "mic.slash.fill" : "mic.fill"
+        if let sym = NSImage(systemSymbolName: symName, accessibilityDescription: muted ? "Unmute" : "Mute") {
+            muteButton?.image = sym.withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+            muteButton?.title = ""
+        } else {
+            muteButton?.title = muted ? "Unmute" : "Mute"
+        }
+        muteButton?.contentTintColor = muted ? .systemRed : .labelColor
+    }
+
     private func toggleMuteState() {
         isMuted.toggle()
-        muteButton?.title = isMuted ? "Unmute" : "Mute"
+        updateMuteButtonVisual(muted: isMuted)
         muteMenuItem?.state = isMuted ? .on : .off
         refreshStatusBarTitle()
         if isMuted {
@@ -969,13 +1221,32 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     }
 
     @objc private func handleInputSubmit() {
-        if isAIRunningTask {
+        let text = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            if isUserTypingInHUD {
+                cancelTextBlendAndRestoreFocus()
+            }
             return
         }
-        let text = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
         inputField.stringValue = ""
-        onSubmitInstruction?(text)
+        let returnPID = previousFrontmostApp?.processIdentifier ?? -1
+        let wasTyping = isUserTypingInHUD
+        isUserTypingInHUD = false
+        ActionExecutor.shared.setHUDTypingHeld(false)
+        ActionExecutor.shared.setSoftHold(active: false)
+        inputContainer?.layer?.borderColor = NSColor.separatorColor.cgColor
+        if wasTyping {
+            panel.makeFirstResponder(nil)
+            panel.resignKey()
+            if let prev = previousFrontmostApp {
+                prev.activate(options: [])
+            }
+        }
+        if let cb = onSubmitUserTextTurn {
+            cb(text, isAIRunningTask ? "steer_or_append" : "command", returnPID)
+        } else {
+            onSubmitInstruction?(text)
+        }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -1001,26 +1272,44 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
 
     func updateVAD(speechProb: Double, inSpeech: Bool) {
         let color: NSColor
+        var haloScale: CGFloat = 1.0
+        var haloAlpha: CGFloat = 0.16
         if isStopped {
             color = .systemGray
+            haloAlpha = 0.08
         } else {
             if inSpeech {
                 stopSpeakingImmediate()
             }
             if isMuted {
                 color = .systemRed
+                haloAlpha = 0.14
             } else if inSpeech || speechProb >= 0.5 {
                 color = .systemGreen
+                haloScale = 1.0 + CGFloat(min(0.45, max(0.15, speechProb * 0.45)))
+                haloAlpha = 0.34
             } else if isAIRunningTask {
-                color = .controlAccentColor
+                color = .systemCyan
+                haloScale = 1.18
+                haloAlpha = 0.28
+            } else if currentSessionMode == "co_writing" || currentSessionMode == "dictation" {
+                color = .systemCyan
+                haloAlpha = 0.20
             } else {
                 color = .tertiaryLabelColor
+                haloAlpha = 0.10
             }
         }
         let appearance = panel?.effectiveAppearance ?? NSApp.effectiveAppearance
         appearance.performAsCurrentDrawingAppearance {
             self.vadDot?.layer?.backgroundColor = color.cgColor
             self.vadDot?.layer?.shadowColor = color.cgColor
+            self.vadHalo?.layer?.backgroundColor = color.withAlphaComponent(haloAlpha).cgColor
+            let center = CGPoint(x: self.vadHalo.bounds.midX, y: self.vadHalo.bounds.midY)
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, center.x * (1 - haloScale), center.y * (1 - haloScale), 0)
+            t = CATransform3DScale(t, haloScale, haloScale, 1)
+            self.vadHalo?.layer?.transform = t
         }
     }
 
@@ -1053,6 +1342,8 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     }
 
     func releaseKeyFocusForAI() {
+        // Never steal focus while the user is actively typing in Option+D text blend mode!
+        if isUserTypingInHUD { return }
         (panel as? KeyableHUDPanel)?.allowKeyFocus = false
         if let p = panel, p.isKeyWindow || p.firstResponder !== p {
             p.makeFirstResponder(nil)
@@ -1068,9 +1359,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         pendingConfirmation: String? = nil
     ) {
         isAIRunningTask = (running != nil)
-        (panel as? KeyableHUDPanel)?.allowKeyFocus = !isAIRunningTask
-        if isAIRunningTask {
-            releaseKeyFocusForAI()
+        if isUserTypingInHUD {
+            (panel as? KeyableHUDPanel)?.allowKeyFocus = true
+        } else {
+            (panel as? KeyableHUDPanel)?.allowKeyFocus = !isAIRunningTask
+            if isAIRunningTask {
+                releaseKeyFocusForAI()
+            }
         }
         refreshStatusBarTitle()
         if !isAIRunningTask {
@@ -1084,18 +1379,19 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         } else if let r = running {
             let s = stepText.map { " · \($0)" } ?? ""
             taskLabel?.stringValue = "\(r)\(s)"
-            taskLabel?.textColor = .controlAccentColor
+            taskLabel?.textColor = .systemCyan
         } else {
-            taskLabel?.stringValue = "空闲"
+            taskLabel?.stringValue = (currentSessionMode == "co_writing") ? "待续写" : "空闲"
             taskLabel?.textColor = .secondaryLabelColor
         }
         let preview = queuedPreview.isEmpty ? "" : " (" + queuedPreview.prefix(2).joined(separator: " → ") + ")"
-        queueLabel?.stringValue = "队列 \(queuedCount)\(preview)  ·  Option+Space 静音  ·  动鼠标让权  ·  Esc×2 中断"
+        queueLabel?.stringValue = "队列 \(queuedCount)\(preview)  ·  Option+D 混输  ·  Option+Space 静音  ·  动鼠标软让权  ·  Esc×2 中断"
     }
 
     func dodgeIfOverlapping(at cgPoint: CGPoint, duration: Double = 0.90) {
-        guard let panel = panel, let primary = NSScreen.screens.first else { return }
-        let cocoaPt = NSPoint(x: cgPoint.x, y: primary.frame.height - cgPoint.y)
+        guard let panel = panel else { return }
+        let targetScreen = ScreenObserver.screenContaining(cgPoint: cgPoint) ?? NSScreen.screens.first
+        let cocoaPt = ScreenObserver.cgPointToCocoa(cgPoint, on: targetScreen)
         guard panel.frame.insetBy(dx: -18, dy: -18).contains(cocoaPt) else { return }
 
         dodgeRestoreWorkItem?.cancel()
@@ -1112,14 +1408,15 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
 
     func updateCursorPill(at cgPoint: CGPoint, label: String?) {
         guard let label = label, !label.isEmpty,
-              let primary = NSScreen.screens.first else {
+              let screen = ScreenObserver.screenContaining(cgPoint: cgPoint) ?? NSScreen.screens.first else {
             return
         }
-        let pillW: CGFloat = 176
-        let pillH: CGFloat = 26
-        let visible = primary.visibleFrame
-        let rawX = cgPoint.x + 18
-        let rawCocoaY = (primary.frame.height - cgPoint.y) - 32
+        let pillW: CGFloat = 186
+        let pillH: CGFloat = 28
+        let visible = screen.visibleFrame
+        let cocoaAnchor = ScreenObserver.cgPointToCocoa(cgPoint, on: screen)
+        let rawX = cocoaAnchor.x + 18
+        let rawCocoaY = cocoaAnchor.y - 34
         let clampedX = max(visible.minX + 6, min(visible.maxX - pillW - 6, rawX))
         let clampedY = max(visible.minY + 6, min(visible.maxY - pillH - 6, rawCocoaY))
 
@@ -1138,13 +1435,17 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
 
             let bg = NSView(frame: NSRect(x: 0, y: 0, width: pillW, height: pillH))
             bg.wantsLayer = true
-            bg.layer?.cornerRadius = 13
-            bg.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.88).cgColor
+            bg.layer?.cornerRadius = 14
+            bg.layer?.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.06, blue: 0.11, alpha: 0.90).cgColor
             bg.layer?.borderWidth = 1.5
-            bg.layer?.borderColor = NSColor.systemCyan.withAlphaComponent(0.85).cgColor
+            bg.layer?.borderColor = NSColor.systemCyan.withAlphaComponent(0.90).cgColor
+            bg.layer?.shadowColor = NSColor.systemCyan.cgColor
+            bg.layer?.shadowOpacity = 0.45
+            bg.layer?.shadowRadius = 8
+            bg.layer?.shadowOffset = .zero
 
             let lbl = makeLabel("✦ \(label)", size: 11, weight: .semibold, color: .white)
-            lbl.frame = NSRect(x: 10, y: 4, width: pillW - 20, height: 17)
+            lbl.frame = NSRect(x: 11, y: 5, width: pillW - 22, height: 18)
             lbl.lineBreakMode = .byTruncatingTail
             bg.addSubview(lbl)
             win.contentView = bg
@@ -1169,26 +1470,30 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         captureRect: CGRect,
         label: String,
         style: String = "circle",
+        stepBadge: String? = nil,
         duration: Double = 4.5
     ) {
-        guard let primary = NSScreen.screens.first else { return }
-        let targetW: CGFloat = el.map { max(36.0, CGFloat($0.w) / 1000.0 * captureRect.width + 14.0) } ?? 56.0
-        let targetH: CGFloat = el.map { max(36.0, CGFloat($0.h) / 1000.0 * captureRect.height + 14.0) } ?? 56.0
+        let targetW: CGFloat = el.map { max(36.0, CGFloat($0.w) / 1000.0 * captureRect.width + 14.0) } ?? 58.0
+        let targetH: CGFloat = el.map { max(36.0, CGFloat($0.h) / 1000.0 * captureRect.height + 14.0) } ?? 58.0
         let nx = el.map { Double($0.x) } ?? (normX ?? 500.0)
         let ny = el.map { Double($0.y) } ?? (normY ?? 500.0)
         let cgCenterX = captureRect.origin.x + CGFloat(nx) / 1000.0 * captureRect.width
         let cgCenterY = captureRect.origin.y + CGFloat(ny) / 1000.0 * captureRect.height
+        let centerCG = CGPoint(x: cgCenterX, y: cgCenterY)
+        guard let screen = ScreenObserver.screenContaining(cgPoint: centerCG) ?? NSScreen.screens.first else { return }
 
-        let badgeH: CGFloat = 28
-        let gap: CGFloat = 8
-        let winW = max(targetW, min(260.0, CGFloat(label.count * 14 + 44)))
-        let winH = targetH + badgeH + gap + 8
+        let badgeH: CGFloat = 30
+        let gap: CGFloat = 10
+        let prefix = stepBadge.map { "[\($0)] " } ?? (style == "arrow_callout" ? "↘ " : "✦ ")
+        let displayLabel = "\(prefix)\(label)"
+        let winW = max(targetW + 12, min(280.0, CGFloat(displayLabel.count * 13 + 48)))
+        let winH = targetH + badgeH + gap + 12
         let cgLeft = cgCenterX - winW / 2.0
         let cgTop = cgCenterY - targetH / 2.0 - badgeH - gap
-        let cocoaY = primary.frame.height - (cgTop + winH)
+        let cocoaOrigin = ScreenObserver.cgPointToCocoa(CGPoint(x: cgLeft, y: cgTop + winH), on: screen)
 
         let win = NSWindow(
-            contentRect: NSRect(x: cgLeft, y: cocoaY, width: winW, height: winH),
+            contentRect: NSRect(x: cocoaOrigin.x, y: cocoaOrigin.y, width: winW, height: winH),
             styleMask: .borderless,
             backing: .buffered,
             defer: false
@@ -1200,24 +1505,38 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let root = NSView(frame: NSRect(x: 0, y: 0, width: winW, height: winH))
-        let ringView = NSView(frame: NSRect(x: (winW - targetW) / 2.0, y: 4, width: targetW, height: targetH))
+        let accent: NSColor = (style == "arrow_callout") ? .systemCyan : .systemMint
+        let ringView = NSView(frame: NSRect(x: (winW - targetW) / 2.0, y: 6, width: targetW, height: targetH))
         ringView.wantsLayer = true
-        ringView.layer?.cornerRadius = (style == "box") ? 8.0 : min(targetW, targetH) / 2.0
-        ringView.layer?.borderWidth = 3.5
-        ringView.layer?.borderColor = NSColor.systemGreen.cgColor
-        ringView.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
+        ringView.layer?.cornerRadius = (style == "box") ? 10.0 : min(targetW, targetH) / 2.0
+        ringView.layer?.borderWidth = 3.0
+        ringView.layer?.borderColor = accent.cgColor
+        ringView.layer?.backgroundColor = accent.withAlphaComponent(0.14).cgColor
+        ringView.layer?.shadowColor = accent.cgColor
+        ringView.layer?.shadowOpacity = 0.75
+        ringView.layer?.shadowRadius = 10
+        ringView.layer?.shadowOffset = .zero
+
+        // Pulsing halo animation for 2027 spatial tutor guidance
+        let pulse = CABasicAnimation(keyPath: "transform.scale")
+        pulse.fromValue = 0.96
+        pulse.toValue = 1.07
+        pulse.duration = 0.9
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        ringView.layer?.add(pulse, forKey: "tutorPulse")
         root.addSubview(ringView)
 
-        let badge = NSView(frame: NSRect(x: 4, y: targetH + gap + 2, width: winW - 8, height: badgeH))
+        let badge = NSView(frame: NSRect(x: 4, y: targetH + gap + 4, width: winW - 8, height: badgeH))
         badge.wantsLayer = true
-        badge.layer?.cornerRadius = 10
-        badge.layer?.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.42, blue: 0.25, alpha: 0.94).cgColor
+        badge.layer?.cornerRadius = 12
+        badge.layer?.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.08, blue: 0.14, alpha: 0.94).cgColor
         badge.layer?.borderWidth = 1.5
-        badge.layer?.borderColor = NSColor.systemGreen.cgColor
+        badge.layer?.borderColor = accent.cgColor
 
-        let lbl = makeLabel("👉 \(label)", size: 12, weight: .bold, color: .white)
+        let lbl = makeLabel(displayLabel, size: 12, weight: .bold, color: .white)
         lbl.alignment = .center
-        lbl.frame = NSRect(x: 8, y: 5, width: badge.frame.width - 16, height: 18)
+        lbl.frame = NSRect(x: 8, y: 6, width: badge.frame.width - 16, height: 18)
         lbl.lineBreakMode = .byTruncatingTail
         badge.addSubview(lbl)
         root.addSubview(badge)
@@ -1248,16 +1567,33 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         if speechSynth.isSpeaking {
             speechSynth.stopSpeaking(at: .immediate)
         }
-        let utt = AVSpeechUtterance(string: String(trimmed.prefix(36)))
+        let spoken = String(trimmed.prefix(36))
+        lastSpokenText = spoken
+        lastSpokenStartTs = Date().timeIntervalSince1970
+        let utt = AVSpeechUtterance(string: spoken)
         utt.voice = AVSpeechSynthesisVoice(language: "zh-CN")
         utt.rate = 0.54
         utt.volume = 0.72
+        onTTSSpeakingState?(true, spoken, lastSpokenStartTs)
         speechSynth.speak(utt)
     }
 
     func stopSpeakingImmediate() {
         if speechSynth.isSpeaking {
             speechSynth.stopSpeaking(at: .immediate)
+            onTTSSpeakingState?(false, lastSpokenText, Date().timeIntervalSince1970)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            self.onTTSSpeakingState?(false, self.lastSpokenText, Date().timeIntervalSince1970)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            self.onTTSSpeakingState?(false, self.lastSpokenText, Date().timeIntervalSince1970)
         }
     }
 
@@ -1302,15 +1638,15 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     }
 
     func flashElementBox(_ el: UIElement, captureRect: CGRect, isWarning: Bool, duration: Double = 0.22) {
-        guard let primary = NSScreen.screens.first else { return }
         let boxW = max(18.0, CGFloat(el.w) / 1000.0 * captureRect.width)
         let boxH = max(18.0, CGFloat(el.h) / 1000.0 * captureRect.height)
         let cgLeft = captureRect.origin.x + CGFloat(el.x) / 1000.0 * captureRect.width - boxW / 2.0
         let cgTop = captureRect.origin.y + CGFloat(el.y) / 1000.0 * captureRect.height - boxH / 2.0
-        let cocoaY = primary.frame.height - (cgTop + boxH)
+        guard let screen = ScreenObserver.screenContaining(cgPoint: CGPoint(x: cgLeft + boxW / 2, y: cgTop + boxH / 2)) ?? NSScreen.screens.first else { return }
+        let origin = ScreenObserver.cgPointToCocoa(CGPoint(x: cgLeft, y: cgTop + boxH), on: screen)
 
         let win = NSWindow(
-            contentRect: NSRect(x: cgLeft, y: cocoaY, width: boxW, height: boxH),
+            contentRect: NSRect(x: origin.x, y: origin.y, width: boxW, height: boxH),
             styleMask: .borderless,
             backing: .buffered,
             defer: false
@@ -1323,11 +1659,15 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
 
         let view = NSView(frame: NSRect(x: 0, y: 0, width: boxW, height: boxH))
         view.wantsLayer = true
-        view.layer?.cornerRadius = 6
+        view.layer?.cornerRadius = 7
         view.layer?.borderWidth = isWarning ? 3.0 : 2.5
         let color: NSColor = isWarning ? .systemRed : .systemCyan
         view.layer?.borderColor = color.cgColor
         view.layer?.backgroundColor = color.withAlphaComponent(0.16).cgColor
+        view.layer?.shadowColor = color.cgColor
+        view.layer?.shadowOpacity = 0.7
+        view.layer?.shadowRadius = 8
+        view.layer?.shadowOffset = .zero
         win.contentView = view
         win.orderFrontRegardless()
 
@@ -1337,13 +1677,12 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     }
 
     func flashClickIndicator(at cgPoint: CGPoint) {
-        guard let primary = NSScreen.screens.first else { return }
-        let radius: CGFloat = 22
-        let cocoaX = cgPoint.x - radius
-        let cocoaY = (primary.frame.height - cgPoint.y) - radius
+        guard let screen = ScreenObserver.screenContaining(cgPoint: cgPoint) ?? NSScreen.screens.first else { return }
+        let radius: CGFloat = 28
+        let cocoaCenter = ScreenObserver.cgPointToCocoa(cgPoint, on: screen)
 
         let win = NSWindow(
-            contentRect: NSRect(x: cocoaX, y: cocoaY, width: radius * 2, height: radius * 2),
+            contentRect: NSRect(x: cocoaCenter.x - radius, y: cocoaCenter.y - radius, width: radius * 2, height: radius * 2),
             styleMask: .borderless,
             backing: .buffered,
             defer: false
@@ -1354,16 +1693,32 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         win.ignoresMouseEvents = true
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let ring = NSView(frame: NSRect(x: 0, y: 0, width: radius * 2, height: radius * 2))
-        ring.wantsLayer = true
-        ring.layer?.cornerRadius = radius
-        ring.layer?.borderWidth = 3
-        ring.layer?.borderColor = NSColor.systemOrange.cgColor
-        ring.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.25).cgColor
-        win.contentView = ring
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: radius * 2, height: radius * 2))
+        let outerRing = NSView(frame: host.bounds.insetBy(dx: 4, dy: 4))
+        outerRing.wantsLayer = true
+        outerRing.layer?.cornerRadius = (radius - 4)
+        outerRing.layer?.borderWidth = 2.0
+        outerRing.layer?.borderColor = NSColor.systemCyan.withAlphaComponent(0.9).cgColor
+        host.addSubview(outerRing)
+
+        let innerRing = NSView(frame: host.bounds.insetBy(dx: 14, dy: 14))
+        innerRing.wantsLayer = true
+        innerRing.layer?.cornerRadius = (radius - 14)
+        innerRing.layer?.borderWidth = 2.5
+        innerRing.layer?.borderColor = NSColor.systemIndigo.cgColor
+        innerRing.layer?.backgroundColor = NSColor.systemCyan.withAlphaComponent(0.28).cgColor
+        host.addSubview(innerRing)
+
+        let expand = CABasicAnimation(keyPath: "transform.scale")
+        expand.fromValue = 0.5
+        expand.toValue = 1.25
+        expand.duration = 0.36
+        outerRing.layer?.add(expand, forKey: "shockwave")
+
+        win.contentView = host
         win.orderFrontRegardless()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
             win.orderOut(nil)
         }
     }

@@ -13,7 +13,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from mlx_vlm import load, predict
 from mlx_vlm.models.qwen_audio_jev import JevStreamingSession
 from pydantic import BaseModel
@@ -22,9 +22,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 MODELS_JSON = ROOT_DIR / ".models.json"
 OWNER_VOICE_PATH = Path(os.environ.get("SKYDIVE_OWNER_VOICE", str(ROOT_DIR / ".owner_voice.wav")))
 SAMPLE_RATE = 16000
-MAX_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 10  # 10s of 16kHz int16 mono
+MAX_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 30  # 30s rolling buffer (16kHz int16 mono)
+TURN_WINDOW_BYTES = SAMPLE_RATE * 2 * 5     # Trailing 5s for turn completion evaluation
+SPEAKER_WINDOW_BYTES = SAMPLE_RATE * 2 * 4  # Trailing 4s voiced window for speaker verification
 
-app = FastAPI(title="Qwen-Audio-3.1-Jev-Tiny Worker")
+app = FastAPI(title="Qwen-Audio-3.1-Jev-Tiny Worker (v3.0)")
 
 # MLX Metal streams are thread-local; pin all MLX work to one dedicated thread.
 mlx_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-jev")
@@ -32,6 +34,21 @@ jev_model = None
 jev_processor = None
 jev_checkpoint_path = ""
 enroll_next_utterance = False
+_owner_voice_cache: dict[str, Any] = {"path": "", "mtime": 0.0, "exists": False}
+_local_mlx_vlm: dict[str, Any] = {"model": None, "processor": None, "name": ""}
+_rolling_http_pcm = bytearray()
+
+
+def refresh_owner_voice_cache() -> str | None:
+    """Caches owner voiceprint file metadata at startup/enrollment to avoid repeated stat/re-encoding."""
+    path_str = str(OWNER_VOICE_PATH)
+    if OWNER_VOICE_PATH.exists():
+        mtime = OWNER_VOICE_PATH.stat().st_mtime
+        if _owner_voice_cache["path"] != path_str or _owner_voice_cache["mtime"] != mtime:
+            _owner_voice_cache.update({"path": path_str, "mtime": mtime, "exists": True})
+        return path_str
+    _owner_voice_cache.update({"path": path_str, "mtime": 0.0, "exists": False})
+    return None
 
 
 def resolve_jev_checkpoint() -> str:
@@ -81,6 +98,12 @@ def new_vad_session() -> JevStreamingSession:
     )
 
 
+def _slice_pcm_window(pcm_bytes: bytes, max_bytes: int) -> bytes:
+    if len(pcm_bytes) <= max_bytes:
+        return pcm_bytes
+    return pcm_bytes[-max_bytes:]
+
+
 def eval_turn_and_verify_sync(
     pcm_bytes: bytes,
     ref_wav_path: str | None,
@@ -89,10 +112,14 @@ def eval_turn_and_verify_sync(
     silence_steps: int,
     forced: bool,
 ) -> tuple[float, bool, float | None, bool | None]:
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-        wav_path = tf.name
+    turn_pcm = _slice_pcm_window(pcm_bytes, TURN_WINDOW_BYTES)
+    spk_pcm = _slice_pcm_window(pcm_bytes, SPEAKER_WINDOW_BYTES)
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf_turn:
+        turn_wav_path = tf_turn.name
+    spk_wav_path: str | None = None
     try:
-        write_pcm16_wav(pcm_bytes, wav_path)
+        write_pcm16_wav(turn_pcm, turn_wav_path)
         turn_q = {
             "type": "noul",
             "instructions": "Has the speaker finished their current conversational turn by the end of this audio?",
@@ -106,7 +133,7 @@ def eval_turn_and_verify_sync(
             jev_processor,
             None,
             {"turn_completion": turn_q},
-            audio=[wav_path],
+            audio=[turn_wav_path],
         )
         turn_prob = float(res_turn["answers"]["turn_completion"]["probability"])
         if silence_steps == 2:
@@ -116,7 +143,11 @@ def eval_turn_and_verify_sync(
 
         spk_prob: float | None = None
         spk_verified: bool | None = None
-        if turn_complete and need_speaker_check and ref_wav_path and os.path.exists(ref_wav_path):
+        if turn_complete and need_speaker_check and ref_wav_path and _owner_voice_cache.get("exists"):
+            # Write dedicated trailing 4s speaker verification window
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf_spk:
+                spk_wav_path = tf_spk.name
+            write_pcm16_wav(spk_pcm, spk_wav_path)
             spk_q = {
                 "type": "noul",
                 "instructions": "Are audio_0 and audio_1 spoken by the same person?",
@@ -127,17 +158,19 @@ def eval_turn_and_verify_sync(
                 jev_processor,
                 None,
                 {"speaker_verification": spk_q},
-                audio=[ref_wav_path, wav_path],
+                audio=[ref_wav_path, spk_wav_path],
                 audio_roles=["reference", "comparison"],
             )
             spk_prob = round(float(res_spk["answers"]["speaker_verification"]["probability"]), 4)
             spk_verified = bool(spk_prob >= speaker_thresh)
         return turn_prob, turn_complete, spk_prob, spk_verified
     finally:
-        try:
-            os.unlink(wav_path)
-        except OSError:
-            pass
+        for p in (turn_wav_path, spk_wav_path):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
 
 class DecideRequest(BaseModel):
@@ -153,7 +186,61 @@ class DecideRequest(BaseModel):
 
 @app.on_event("startup")
 async def on_startup() -> None:
+    refresh_owner_voice_cache()
     await run_on_mlx_async(ensure_loaded)
+
+
+@app.post("/audio/chunk")
+async def ingest_audio_chunk(request: Request) -> dict[str, Any]:
+    """Non-blocking rolling PCM ingress for Go gateway binary frame forwarding."""
+    chunk = await request.body()
+    if chunk:
+        _rolling_http_pcm.extend(chunk)
+        if len(_rolling_http_pcm) > MAX_UTTERANCE_BYTES:
+            del _rolling_http_pcm[: len(_rolling_http_pcm) - MAX_UTTERANCE_BYTES]
+    return {"ok": True, "buffered_bytes": len(_rolling_http_pcm)}
+
+
+@app.post("/v1/chat/completions")
+async def local_mlx_chat_completions(payload: dict[str, Any]) -> dict[str, Any]:
+    """Optional lazy-loaded local MLX offline VLM adapter (only active when SKYDIVE_VLM_BACKEND=mlx)."""
+    if os.environ.get("SKYDIVE_VLM_BACKEND", "").lower() != "mlx":
+        raise HTTPException(status_code=503, detail="local MLX VLM disabled (set SKYDIVE_VLM_BACKEND=mlx)")
+
+    def _generate_vlm() -> str:
+        from mlx_vlm import generate as mlx_generate
+
+        if _local_mlx_vlm["model"] is None:
+            model_id = os.environ.get("SKYDIVE_MLX_VLM_MODEL", "mlx-community/Qwen3-VL-4B-Instruct-4bit")
+            m, p = load(model_id)
+            _local_mlx_vlm.update({"model": m, "processor": p, "name": model_id})
+        messages = payload.get("messages") or []
+        prompt = ""
+        for msg in messages:
+            content = msg.get("content")
+            if isinstance(content, str):
+                prompt += f"\n{content}"
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        prompt += f"\n{part.get('text', '')}"
+        max_tokens = int(payload.get("max_tokens", 200))
+        out = mlx_generate(
+            _local_mlx_vlm["model"],
+            _local_mlx_vlm["processor"],
+            prompt=prompt.strip(),
+            max_tokens=max_tokens,
+            verbose=False,
+        )
+        return str(out.text if hasattr(out, "text") else out)
+
+    reply_text = await run_on_mlx_async(_generate_vlm)
+    return {
+        "id": "local-mlx-v3",
+        "object": "chat.completion",
+        "model": _local_mlx_vlm["name"],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}, "finish_reason": "stop"}],
+    }
 
 
 @app.get("/health")
@@ -209,6 +296,7 @@ async def enroll_voiceprint_wav(req: EnrollWavRequest) -> dict[str, Any]:
             check=True,
         )
         enroll_next_utterance = False
+        refresh_owner_voice_cache()
         return {"ok": True, "enrolled": True, "path": str(OWNER_VOICE_PATH)}
     finally:
         if tmp_in:
@@ -227,6 +315,7 @@ async def delete_voiceprint() -> dict[str, Any]:
             OWNER_VOICE_PATH.unlink()
     except OSError:
         pass
+    refresh_owner_voice_cache()
     return {"ok": True, "enrolled": False}
 
 
@@ -318,6 +407,7 @@ async def stream_ws(ws: WebSocket) -> None:
                 OWNER_VOICE_PATH.parent.mkdir(parents=True, exist_ok=True)
                 write_pcm16_wav(pcm_snapshot, str(OWNER_VOICE_PATH))
                 enroll_next_utterance = False
+                refresh_owner_voice_cache()
                 await ws.send_json({"event": "voiceprint_enrolled", "seconds": dur})
             else:
                 await ws.send_json({"event": "voiceprint_too_short", "seconds": dur})

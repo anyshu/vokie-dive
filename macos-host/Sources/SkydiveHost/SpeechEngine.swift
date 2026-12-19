@@ -1649,6 +1649,23 @@ final class SpeechEngine: @unchecked Sendable {
         // Branch A: Immediately stream 16 kHz PCM into Vokie QUIC+Opus (20 ms datagrams / VOPU packets)
         if connectRemoteAsr {
             vokieAsr.send(pcm16: rawBytes)
+            // Compute lightweight <10ms CoreAudio RMS speech-onset for SoftHold even in default .vokie mode
+            var sumSq: Double = 0
+            let sampleStep = max(1, frameCount / 160)
+            var count = 0
+            var idx = 0
+            while idx < frameCount {
+                let s = Double(int16Ptr[idx]) / 32768.0
+                sumSq += s * s
+                count += 1
+                idx += sampleStep
+            }
+            if count > 0 {
+                let rms = sqrt(sumSq / Double(count))
+                let prob = min(1.0, max(0.0, rms * 14.0))
+                let inSpeechNow = rms >= 0.025
+                onLocalVAD?(prob, inSpeechNow)
+            }
         }
 
         // Branch B: Emit 5120-byte (160 ms) 16 kHz Int16 PCM chunks to Jev VAD / Turn / Speaker worker

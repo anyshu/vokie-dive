@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST_DIR="$ROOT_DIR/macos-host"
+GO_DIR="$ROOT_DIR/go-gateway"
+GO_BIN_DIR="$GO_DIR/bin"
 CONFIG="release"
 RUN_TEST=0
 
@@ -23,6 +25,15 @@ for arg in "$@"; do
   esac
 done
 
+echo "[build.sh] Building Go 1.24 Virtual Live Gateway binaries..."
+mkdir -p "$GO_BIN_DIR"
+(
+  cd "$GO_DIR"
+  CGO_ENABLED=0 go build -o "$GO_BIN_DIR/skydive-gateway" ./cmd/skydive-gateway
+  CGO_ENABLED=0 go build -o "$GO_BIN_DIR/skydive-mcp" ./cmd/skydive-mcp
+  CGO_ENABLED=0 go build -o "$GO_BIN_DIR/skydive-doctor" ./cmd/skydive-doctor
+)
+
 echo "[build.sh] Building SkydiveHost ($CONFIG)..."
 (cd "$HOST_DIR" && swift build -c "$CONFIG")
 
@@ -33,6 +44,9 @@ HOST_APP="$HOST_DIR/.build/$CONFIG/SkydiveHost.app"
 echo "[build.sh] Packaging $HOST_APP..."
 mkdir -p "$HOST_APP/Contents/MacOS"
 cp "$HOST_BIN" "$HOST_APP/Contents/MacOS/SkydiveHost"
+cp "$GO_BIN_DIR/skydive-gateway" "$HOST_APP/Contents/MacOS/skydive-gateway"
+cp "$GO_BIN_DIR/skydive-mcp" "$HOST_APP/Contents/MacOS/skydive-mcp"
+cp "$GO_BIN_DIR/skydive-doctor" "$HOST_APP/Contents/MacOS/skydive-doctor"
 cp "$HOST_PLIST" "$HOST_APP/Contents/Info.plist"
 
 SIGN_ID="${SKYDIVE_CODESIGN_IDENTITY:-}"
@@ -50,16 +64,11 @@ fi
 echo "[build.sh] Done: $HOST_APP"
 
 if [[ $RUN_TEST -eq 1 ]]; then
+  echo "[build.sh] Running Go race tests..."
+  (cd "$GO_DIR" && go test -race -v ./...)
   if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
-    echo "[build.sh] Checking Python syntax..."
-    "$ROOT_DIR/.venv/bin/python" -m py_compile \
-      "$ROOT_DIR/python/vlm_brain.py" \
-      "$ROOT_DIR/python/settings_ui.py" \
-      "$ROOT_DIR/python/orchestrator.py" \
-      "$ROOT_DIR/python/redact.py" \
-      "$ROOT_DIR/python/app_notes.py" \
-      "$ROOT_DIR/python/doctor.py" \
-      "$ROOT_DIR/python/mcp_server.py"
+    echo "[build.sh] Checking local MLX Python syntax (jev_worker.py)..."
+    "$ROOT_DIR/.venv/bin/python" -m py_compile "$ROOT_DIR/python/jev_worker.py"
   fi
   echo "[build.sh] Running SkydiveHost --self-test..."
   "$HOST_BIN" --self-test

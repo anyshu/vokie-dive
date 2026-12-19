@@ -49,6 +49,25 @@ struct OCRTileGrid: Sendable {
     let tiles: [UInt8]
 }
 
+struct OSFocusContext: Codable, Equatable, Sendable {
+    let frontmost_app: String
+    let frontmost_pid: Int32
+    let window_title: String
+    let focused_role: String
+    let focused_subrole: String
+    let focused_element_hash: UInt64
+    let is_editable: Bool
+    let is_single_line: Bool
+    let is_secure: Bool
+    let selected_range_loc: Int?
+    let selected_range_len: Int?
+    let selected_text: String
+    let prefix_context: String
+    let suffix_context: String
+    let active_url: String
+    let human_cursor_xy: [Int]?
+}
+
 struct ObservationResult: Codable {
     let screenshot_path: String
     let raw_screenshot_path: String
@@ -69,6 +88,8 @@ struct ObservationResult: Codable {
     let observation_epoch: UInt64
     let frontmost_pid: Int32
     let active_url: String
+    let frame_diff_score: Double
+    let display_id: UInt32
 }
 
 enum SpeechContextCatalog {
@@ -528,6 +549,26 @@ final class ScreenObserver: @unchecked Sendable {
     private var _activeActionCount: Int = 0
     private var _preindexTask: Task<Void, Never>?
     private var _lastPreindexTs: CFAbsoluteTime = 0
+
+    // v3.0: Dynamic multi-display stream tracking, popup AXObserver, OSFocusContext & secure cache
+    private var _currentStreamDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    private var _currentStreamBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
+    private var _lastPopupBounds: CGRect?
+    private var _lastPopupTs: CFAbsoluteTime = 0
+    private var _popupAXObserver: AXObserver?
+    private var _popupObservedPID: pid_t = -1
+    private var _secureCachePID: pid_t = -1
+    private var _secureCacheHash: UInt64 = 0
+    private var _secureCacheValue: Bool = false
+    private var _secureCacheTs: CFAbsoluteTime = 0
+    private var _lastFocusContext: OSFocusContext?
+    private var _lastFocusPushTs: CFAbsoluteTime = 0
+    private var _lastFrameDiffScore: Double = 0.0
+    private var _focusPollTimer: DispatchSourceTimer?
+
+    var onOSFocusContextChanged: ((OSFocusContext) -> Void)?
+    var onDesktopEvent: (([String: Any]) -> Void)?
+
     var installedApps: [String] {
         SpeechContextCatalog.installedAppAliases()
     }
@@ -660,17 +701,499 @@ final class ScreenObserver: @unchecked Sendable {
         return false
     }
 
+    func invalidateSecureCache() {
+        withLock {
+            _secureCacheTs = 0
+            _secureCachePID = -1
+            _secureCacheHash = 0
+            _secureCacheValue = false
+        }
+    }
+
+    static func computeElementHash(pid: pid_t, role: String, subrole: String, frame: CGRect?) -> UInt64 {
+        var h: UInt64 = 14695981039346656037
+        func mix(_ v: UInt64) {
+            h ^= v
+            h &*= 1099511628211
+        }
+        mix(UInt64(bitPattern: Int64(pid)))
+        for b in role.utf8 { mix(UInt64(b)) }
+        mix(0xFF)
+        for b in subrole.utf8 { mix(UInt64(b)) }
+        if let f = frame {
+            mix(UInt64(bitPattern: Int64(Int(f.origin.x.rounded()))))
+            mix(UInt64(bitPattern: Int64(Int(f.origin.y.rounded()))))
+            mix(UInt64(bitPattern: Int64(Int(f.width.rounded()))))
+            mix(UInt64(bitPattern: Int64(Int(f.height.rounded()))))
+        }
+        return h
+    }
+
+    static func classifyFocusEditability(
+        role: String,
+        subrole: String,
+        hasAXEditable: Bool,
+        hasSelectedTextRange: Bool,
+        hasInsertionLineNumber: Bool,
+        isSecure: Bool
+    ) -> (isEditable: Bool, isSingleLine: Bool) {
+        let lowerRole = role.lowercased()
+        let lowerSub = subrole.lowercased()
+        if isSecure || lowerRole == "axsecuretextfield" || lowerSub == "axsecuretextfield" {
+            return (true, true)
+        }
+        if lowerSub == "axsearchfield" {
+            return (true, true)
+        }
+        if lowerRole == "axtextfield" {
+            return (true, true)
+        }
+        if lowerRole == "axtextarea" || lowerRole == "axlayoutarea" || lowerRole == "axcombobox" {
+            return (true, false)
+        }
+        let editable = hasAXEditable || hasSelectedTextRange || hasInsertionLineNumber
+        return (editable, false)
+    }
+
+    static func screenContaining(cgPoint: CGPoint) -> NSScreen? {
+        guard !NSScreen.screens.isEmpty else { return nil }
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        for screen in NSScreen.screens {
+            let nsRect = screen.frame
+            let cgRect = CGRect(
+                x: nsRect.origin.x,
+                y: primaryHeight - nsRect.maxY,
+                width: nsRect.width,
+                height: nsRect.height
+            )
+            if cgRect.contains(cgPoint) {
+                return screen
+            }
+        }
+        return NSScreen.screens.first
+    }
+
+    static func cgPointToCocoa(_ cgPoint: CGPoint, on screen: NSScreen? = nil) -> NSPoint {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? (screen?.frame.height ?? 0)
+        return NSPoint(x: cgPoint.x, y: primaryHeight - cgPoint.y)
+    }
+
+    static func displayIDContaining(rect: CGRect) -> CGDirectDisplayID {
+        let mid = CGPoint(x: rect.midX, y: rect.midY)
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(mid, 16, &displays, &count) == .success, count > 0 {
+            return displays[0]
+        }
+        var active = [CGDirectDisplayID](repeating: 0, count: 16)
+        var aCount: UInt32 = 0
+        if CGGetActiveDisplayList(16, &active, &aCount) == .success, aCount > 0 {
+            var bestID = CGMainDisplayID()
+            var bestArea: CGFloat = 0
+            for i in 0..<Int(aCount) {
+                let dBounds = CGDisplayBounds(active[i])
+                let inter = dBounds.intersection(rect)
+                if !inter.isNull {
+                    let area = inter.width * inter.height
+                    if area > bestArea {
+                        bestArea = area
+                        bestID = active[i]
+                    }
+                }
+            }
+            return bestID
+        }
+        return CGMainDisplayID()
+    }
+
+    static func unionWindowAndPopupRect(windowRect: CGRect, popupRect: CGRect?, displayBounds: CGRect) -> CGRect {
+        guard let pop = popupRect, !pop.isEmpty else {
+            return windowRect
+        }
+        let merged = windowRect.union(pop).intersection(displayBounds)
+        return (!merged.isNull && merged.width >= 60 && merged.height >= 60) ? merged : windowRect
+    }
+
+    static func frameDiffScore(prev: [UInt8], curr: [UInt8]) -> Double {
+        guard prev.count == curr.count, !prev.isEmpty else { return 1.0 }
+        var sum = 0
+        for i in 0..<prev.count {
+            sum += abs(Int(curr[i]) - Int(prev[i]))
+        }
+        return Double(sum) / (Double(prev.count) * 255.0)
+    }
+
+    func latestPopupRect(maxAgeSec: TimeInterval = 2.5) -> CGRect? {
+        return withLock {
+            guard let rect = _lastPopupBounds, (CFAbsoluteTimeGetCurrent() - _lastPopupTs) <= maxAgeSec else {
+                return nil
+            }
+            return rect
+        }
+    }
+
+    func clearLastPopupBounds() {
+        withLock {
+            _lastPopupBounds = nil
+            _lastPopupTs = 0
+        }
+    }
+
+    func recordPopupOpened(bounds: CGRect, reason: String) {
+        withLock {
+            _lastPopupBounds = bounds
+            _lastPopupTs = CFAbsoluteTimeGetCurrent()
+            _obsCacheDirty = true
+        }
+        onDesktopEvent?([
+            "type": "desktop.event",
+            "kind": "popup_or_menu_opened",
+            "reason": reason,
+            "bounds": [
+                Int(bounds.origin.x.rounded()),
+                Int(bounds.origin.y.rounded()),
+                Int(bounds.width.rounded()),
+                Int(bounds.height.rounded())
+            ]
+        ])
+    }
+
+    func enableAXForApp(pid: pid_t) {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted() else { return }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.08)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
+
+    private func registerPopupObserver(for pid: pid_t) {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted() else { return }
+        let alreadySame = withLock { _popupObservedPID == pid && _popupAXObserver != nil }
+        if alreadySame { return }
+
+        let oldObs = withLock { () -> AXObserver? in
+            let o = _popupAXObserver
+            _popupAXObserver = nil
+            _popupObservedPID = -1
+            return o
+        }
+        if let oldObs {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(oldObs), .commonModes)
+        }
+
+        var obs: AXObserver?
+        let callback: AXObserverCallback = { _, element, notification, _ in
+            let noteStr = notification as String
+            var posVal: CFTypeRef?
+            var sizeVal: CFTypeRef?
+            var rect = CGRect.zero
+            if AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posVal) == .success,
+               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeVal) == .success,
+               let pv = posVal, let sv = sizeVal {
+                var pt = CGPoint.zero
+                var sz = CGSize.zero
+                if AXValueGetValue(pv as! AXValue, .cgPoint, &pt) && AXValueGetValue(sv as! AXValue, .cgSize, &sz) {
+                    rect = CGRect(origin: pt, size: sz)
+                }
+            }
+            if rect.width >= 20 && rect.height >= 20 {
+                ScreenObserver.shared.recordPopupOpened(bounds: rect, reason: noteStr)
+            } else {
+                ScreenObserver.shared.invalidateObservationCache()
+                ScreenObserver.shared.onDesktopEvent?([
+                    "type": "desktop.event",
+                    "kind": "popup_or_menu_opened",
+                    "reason": noteStr
+                ])
+            }
+        }
+        guard AXObserverCreate(pid, callback, &obs) == .success, let observer = obs else { return }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXObserverAddNotification(observer, appEl, kAXMenuOpenedNotification as CFString, nil)
+        AXObserverAddNotification(observer, appEl, kAXSheetCreatedNotification as CFString, nil)
+        AXObserverAddNotification(observer, appEl, kAXFocusedUIElementChangedNotification as CFString, nil)
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        withLock {
+            _popupAXObserver = observer
+            _popupObservedPID = pid
+        }
+    }
+
+    func startFocusContextMonitor() {
+        registerWorkspaceActivationObserverIfNeeded()
+        if let front = NSWorkspace.shared.frontmostApplication {
+            enableAXForApp(pid: front.processIdentifier)
+            registerPopupObserver(for: front.processIdentifier)
+        }
+        let alreadyRunning = withLock { _focusPollTimer != nil }
+        if alreadyRunning { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 0.3, repeating: 0.45)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            guard self.onOSFocusContextChanged != nil else { return }
+            let ctx = self.probeFocusedElementContext(includeHumanCursor: false)
+            let shouldPush = self.withLock { () -> Bool in
+                let now = CFAbsoluteTimeGetCurrent()
+                if self._lastFocusContext != ctx && (now - self._lastFocusPushTs) >= 0.12 {
+                    self._lastFocusContext = ctx
+                    self._lastFocusPushTs = now
+                    return true
+                }
+                return false
+            }
+            if shouldPush {
+                self.onOSFocusContextChanged?(ctx)
+            }
+        }
+        timer.resume()
+        withLock { _focusPollTimer = timer }
+    }
+
+    private func axStringAttribute(_ el: AXUIElement, _ attr: String) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let val = ref else {
+            return nil
+        }
+        return val as? String
+    }
+
+    private func axRangeSubstring(_ el: AXUIElement, location: Int, length: Int) -> String? {
+        guard length > 0, location >= 0 else { return "" }
+        var range = CFRange(location: location, length: length)
+        guard let rangeVal = AXValueCreate(.cfRange, &range) else { return nil }
+        var outRef: CFTypeRef?
+        let err = AXUIElementCopyParameterizedAttributeValue(
+            el,
+            kAXStringForRangeParameterizedAttribute as CFString,
+            rangeVal,
+            &outRef
+        )
+        guard err == .success, let s = outRef as? String else { return nil }
+        return s
+    }
+
+    func probeFocusedElementContext(includeHumanCursor: Bool = true) -> OSFocusContext {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontName = frontApp?.localizedName ?? "Unknown"
+        let frontPID = frontApp?.processIdentifier ?? -1
+        let activeURL: String = BrowserBridge.isSupportedBrowser(frontName)
+            ? ((BrowserBridge.shared.getActiveURLSync(appName: frontName, preferredPID: frontPID)["url"] as? String) ?? "")
+            : ""
+        let winTitle = findFrontmostWindowViaCG(pid: frontPID, frontName: frontName)?.title ?? ""
+
+        var cursorXY: [Int]? = nil
+        if includeHumanCursor, let loc = CGEvent(source: nil)?.location {
+            let rect = latestCaptureRect
+            if rect.width > 0 && rect.height > 0 {
+                let nx = max(0, min(1000, Int(((loc.x - rect.origin.x) / rect.width * 1000.0).rounded())))
+                let ny = max(0, min(1000, Int(((loc.y - rect.origin.y) / rect.height * 1000.0).rounded())))
+                cursorXY = [nx, ny]
+            }
+        }
+
+        guard AXIsProcessTrusted() else {
+            return OSFocusContext(
+                frontmost_app: frontName,
+                frontmost_pid: frontPID,
+                window_title: winTitle,
+                focused_role: "",
+                focused_subrole: "",
+                focused_element_hash: 0,
+                is_editable: false,
+                is_single_line: false,
+                is_secure: false,
+                selected_range_loc: nil,
+                selected_range_len: nil,
+                selected_text: "",
+                prefix_context: "",
+                suffix_context: "",
+                active_url: activeURL,
+                human_cursor_xy: cursorXY
+            )
+        }
+
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.05)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef,
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            return OSFocusContext(
+                frontmost_app: frontName,
+                frontmost_pid: frontPID,
+                window_title: winTitle,
+                focused_role: "",
+                focused_subrole: "",
+                focused_element_hash: 0,
+                is_editable: false,
+                is_single_line: false,
+                is_secure: false,
+                selected_range_loc: nil,
+                selected_range_len: nil,
+                selected_text: "",
+                prefix_context: "",
+                suffix_context: "",
+                active_url: activeURL,
+                human_cursor_xy: cursorXY
+            )
+        }
+
+        let el = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(el, 0.05)
+        let role = axStringAttribute(el, kAXRoleAttribute) ?? ""
+        let subrole = axStringAttribute(el, kAXSubroleAttribute) ?? ""
+
+        var frame: CGRect? = nil
+        var posRef: CFTypeRef?
+        var szRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+           AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &szRef) == .success,
+           let pv = posRef, let sv = szRef {
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(pv as! AXValue, .cgPoint, &pt) && AXValueGetValue(sv as! AXValue, .cgSize, &sz) {
+                frame = CGRect(origin: pt, size: sz)
+            }
+        }
+        let elHash = Self.computeElementHash(pid: frontPID, role: role, subrole: subrole, frame: frame)
+
+        // 1.5s secure cache per (pid, elementHash)
+        let now = CFAbsoluteTimeGetCurrent()
+        let cachedSecure: Bool? = withLock {
+            if _secureCachePID == frontPID && _secureCacheHash == elHash && (now - _secureCacheTs) <= 1.5 {
+                return _secureCacheValue
+            }
+            return nil
+        }
+        let isSecure: Bool
+        if let cs = cachedSecure {
+            isSecure = cs
+        } else {
+            let computed = Self.isElementOrAncestorSecure(el)
+            withLock {
+                _secureCachePID = frontPID
+                _secureCacheHash = elHash
+                _secureCacheValue = computed
+                _secureCacheTs = now
+            }
+            isSecure = computed
+        }
+
+        var editableAttr: CFTypeRef?
+        let hasAXEditable = (AXUIElementCopyAttributeValue(el, "AXEditable" as CFString, &editableAttr) == .success)
+            && ((editableAttr as? Bool) == true)
+
+        var rangeRef: CFTypeRef?
+        var selLoc: Int? = nil
+        var selLen: Int? = nil
+        let hasRange = (AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success)
+        if hasRange, let rv = rangeRef {
+            var cfRange = CFRange(location: 0, length: 0)
+            if AXValueGetValue(rv as! AXValue, .cfRange, &cfRange) {
+                selLoc = max(0, cfRange.location)
+                selLen = max(0, cfRange.length)
+            }
+        }
+
+        var lineRef: CFTypeRef?
+        let hasLineNum = (AXUIElementCopyAttributeValue(el, "AXInsertionPointLineNumber" as CFString, &lineRef) == .success)
+
+        let cls = Self.classifyFocusEditability(
+            role: role,
+            subrole: subrole,
+            hasAXEditable: hasAXEditable,
+            hasSelectedTextRange: hasRange,
+            hasInsertionLineNumber: hasLineNum,
+            isSecure: isSecure
+        )
+
+        var selectedText = ""
+        var prefixContext = ""
+        var suffixContext = ""
+        if !isSecure {
+            if let rawSel = axStringAttribute(el, kAXSelectedTextAttribute), !rawSel.isEmpty {
+                selectedText = String(rawSel.prefix(2000))
+            }
+            if let loc = selLoc {
+                let preStart = max(0, loc - 500)
+                let preLen = loc - preStart
+                if preLen > 0, let pre = axRangeSubstring(el, location: preStart, length: preLen) {
+                    prefixContext = String(pre.suffix(500))
+                }
+                let sufStart = loc + (selLen ?? 0)
+                if let suf = axRangeSubstring(el, location: sufStart, length: 200) {
+                    suffixContext = String(suf.prefix(200))
+                }
+            }
+            if prefixContext.isEmpty && suffixContext.isEmpty && selectedText.isEmpty,
+               let fullVal = axStringAttribute(el, kAXValueAttribute), !fullVal.isEmpty,
+               fullVal.count <= 8000 {
+                if let loc = selLoc, loc <= fullVal.utf16.count {
+                    let utf16 = fullVal.utf16
+                    let idx = utf16.index(utf16.startIndex, offsetBy: loc, limitedBy: utf16.endIndex) ?? utf16.endIndex
+                    let pre = String(utf16[..<idx]) ?? ""
+                    let suf = String(utf16[idx...]) ?? ""
+                    prefixContext = String(pre.suffix(500))
+                    suffixContext = String(suf.prefix(200))
+                } else {
+                    prefixContext = String(fullVal.suffix(500))
+                }
+            }
+        }
+
+        return OSFocusContext(
+            frontmost_app: frontName,
+            frontmost_pid: frontPID,
+            window_title: winTitle,
+            focused_role: role,
+            focused_subrole: subrole,
+            focused_element_hash: elHash,
+            is_editable: cls.isEditable,
+            is_single_line: cls.isSingleLine,
+            is_secure: isSecure,
+            selected_range_loc: isSecure ? nil : selLoc,
+            selected_range_len: isSecure ? nil : selLen,
+            selected_text: selectedText,
+            prefix_context: prefixContext,
+            suffix_context: suffixContext,
+            active_url: activeURL,
+            human_cursor_xy: cursorXY
+        )
+    }
+
     func focusedElementIsSecure() -> Bool {
         guard AXIsProcessTrusted() else { return false }
         let sys = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sys, 0.12)
+        AXUIElementSetMessagingTimeout(sys, 0.08)
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
               let focused = focusedRef,
               CFGetTypeID(focused) == AXUIElementGetTypeID() else {
             return false
         }
-        return Self.isElementOrAncestorSecure(focused as! AXUIElement)
+        let el = focused as! AXUIElement
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let role = axStringAttribute(el, kAXRoleAttribute) ?? ""
+        let subrole = axStringAttribute(el, kAXSubroleAttribute) ?? ""
+        let h = Self.computeElementHash(pid: frontPID, role: role, subrole: subrole, frame: nil)
+        let now = CFAbsoluteTimeGetCurrent()
+        if let cached = withLock({ () -> Bool? in
+            if _secureCachePID == frontPID && _secureCacheHash == h && (now - _secureCacheTs) <= 1.5 {
+                return _secureCacheValue
+            }
+            return nil
+        }) {
+            return cached
+        }
+        let secure = Self.isElementOrAncestorSecure(el)
+        withLock {
+            _secureCachePID = frontPID
+            _secureCacheHash = h
+            _secureCacheValue = secure
+            _secureCacheTs = now
+        }
+        return secure
     }
 
     func validateLiveActionTarget(expectedPID: pid_t? = nil, expectedEpoch: UInt64? = nil) -> (valid: Bool, reason: String?) {
@@ -720,10 +1243,14 @@ final class ScreenObserver: @unchecked Sendable {
         return body()
     }
 
-    func startLiveStream() async {
+    func startLiveStream(targetDisplayID: CGDirectDisplayID? = nil) async {
         guard hasScreenCapturePermission() else { return }
+        let desiredID = targetDisplayID ?? withLock { _currentStreamDisplayID }
         let shouldStart = withLock { () -> Bool in
-            if _isStreaming || _isStartingStream {
+            if _isStartingStream {
+                return false
+            }
+            if _isStreaming && _currentStreamDisplayID == desiredID {
                 return false
             }
             _isStartingStream = true
@@ -735,20 +1262,41 @@ final class ScreenObserver: @unchecked Sendable {
             withLock { _isStartingStream = false }
         }
 
+        // If switching display, tear down old stream cleanly first
+        let oldStream = withLock { () -> SCStream? in
+            if _isStreaming {
+                let s = _scStream
+                _scStream = nil
+                _streamOutput = nil
+                _isStreaming = false
+                _latestStreamPixelBuffer = nil
+                _latestStreamThumb = nil
+                _obsCacheDirty = true
+                return s
+            }
+            return nil
+        }
+        if let oldStream {
+            try? await oldStream.stopCapture()
+        }
+
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let mainID = CGMainDisplayID()
-            guard let mainDisplay = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+            let chosenDisplay = content.displays.first(where: { $0.displayID == desiredID })
+                ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? content.displays.first
+            guard let targetDisplay = chosenDisplay else {
                 return
             }
-            let mainBounds = CGDisplayBounds(mainID)
+            let displayID = targetDisplay.displayID
+            let displayBounds = CGDisplayBounds(displayID)
             let myPID = ProcessInfo.processInfo.processIdentifier
             let excludedApps = content.applications.filter { $0.processID == myPID }
-            let filter = SCContentFilter(display: mainDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+            let filter = SCContentFilter(display: targetDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
-            let targetWidth = min(1440, max(1, Int(mainBounds.width.rounded())))
-            let scale = Double(targetWidth) / max(1.0, Double(mainBounds.width))
-            let targetHeight = max(1, Int((Double(mainBounds.height) * scale).rounded()))
+            let targetWidth = min(1440, max(1, Int(displayBounds.width.rounded())))
+            let scale = Double(targetWidth) / max(1.0, Double(displayBounds.width))
+            let targetHeight = max(1, Int((Double(displayBounds.height) * scale).rounded()))
 
             let cfg = SCStreamConfiguration()
             cfg.width = targetWidth
@@ -775,11 +1323,27 @@ final class ScreenObserver: @unchecked Sendable {
                 _scStream = stream
                 _streamOutput = handler
                 _isStreaming = true
+                _currentStreamDisplayID = displayID
+                _currentStreamBounds = displayBounds
             }
             registerWorkspaceActivationObserverIfNeeded()
-            fputs("[ScreenObserver] Live SCStream started (\(targetWidth)x\(targetHeight) @ 12fps)\n", stderr)
+            fputs("[ScreenObserver] Live SCStream started on display \(displayID) (\(targetWidth)x\(targetHeight) @ 12fps)\n", stderr)
         } catch {
             fputs("[ScreenObserver] Failed to start SCStream: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    func rebindStreamIfNeeded(for windowRect: CGRect) {
+        let targetID = Self.displayIDContaining(rect: windowRect)
+        let curID = withLock { _currentStreamDisplayID }
+        guard targetID != curID else { return }
+        onDesktopEvent?([
+            "type": "desktop.event",
+            "kind": "active_display_changed",
+            "display_id": targetID
+        ])
+        Task { [weak self] in
+            await self?.startLiveStream(targetDisplayID: targetID)
         }
     }
 
@@ -845,6 +1409,25 @@ final class ScreenObserver: @unchecked Sendable {
             queue: nil
         ) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if let pid = app?.processIdentifier {
+                self?.invalidateSecureCache()
+                self?.clearLastPopupBounds()
+                self?.enableAXForApp(pid: pid)
+                DispatchQueue.main.async {
+                    self?.registerPopupObserver(for: pid)
+                }
+                if let name = app?.localizedName,
+                   let winInfo = self?.findFrontmostWindowViaCG(pid: pid, frontName: name) {
+                    self?.rebindStreamIfNeeded(for: winInfo.rect)
+                }
+                if let ctx = self?.probeFocusedElementContext(includeHumanCursor: false) {
+                    self?.withLock {
+                        self?._lastFocusContext = ctx
+                        self?._lastFocusPushTs = CFAbsoluteTimeGetCurrent()
+                    }
+                    self?.onOSFocusContextChanged?(ctx)
+                }
+            }
             self?.preindexFrontmostWindowAsync(reason: "app_activate", activatedPID: app?.processIdentifier)
         }
         withLock {
@@ -941,6 +1524,7 @@ final class ScreenObserver: @unchecked Sendable {
             _latestStreamThumb = thumb
             _latestActiveTiles = activeTiles
             _latestGlobalDiff = globalDiff
+            _lastFrameDiffScore = globalDiff
             _streamFrameSeq &+= 1
             if activeTiles > 0 || globalDiff >= 0.004 {
                 _dirtyMotionFrames += 1
@@ -2333,21 +2917,33 @@ final class ScreenObserver: @unchecked Sendable {
         return data.base64EncodedString()
     }
 
-    func captureAndObserve(roiFocus: (x: Double, y: Double)? = nil) async throws -> ObservationResult {
-        let mainID = CGMainDisplayID()
-        let mainBounds = CGDisplayBounds(mainID)
+    func captureAndObserve(
+        roiFocus: (x: Double, y: Double)? = nil,
+        somModeOverride: String? = nil,
+        regionUnionPopup: Bool = false
+    ) async throws -> ObservationResult {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontName = frontApp?.localizedName ?? "Unknown"
         let frontPID = frontApp?.processIdentifier ?? -1
         let forceFullscreen = ProcessInfo.processInfo.environment["SKYDIVE_CAPTURE_FULLSCREEN"] == "1"
         let checkTs = CFAbsoluteTimeGetCurrent()
+        let activePopup = regionUnionPopup ? latestPopupRect() : nil
 
-        if roiFocus == nil,
+        // Determine active window display dynamically
+        let winPreview = forceFullscreen ? nil : findFrontmostWindowViaCG(pid: frontPID, frontName: frontName)
+        let activeDisplayID = winPreview.map { Self.displayIDContaining(rect: $0.rect) } ?? withLock { _currentStreamDisplayID }
+        let activeDisplayBounds = CGDisplayBounds(activeDisplayID)
+        if let wp = winPreview {
+            rebindStreamIfNeeded(for: wp.rect)
+        }
+
+        if roiFocus == nil, activePopup == nil, somModeOverride == nil,
            let cached = withLock({ () -> ObservationResult? in
                guard _isStreaming,
                      !_obsCacheDirty,
                      _dirtyMotionFrames == 0,
                      frontPID == _cachedObsPID,
+                     activeDisplayID == _currentStreamDisplayID,
                      (checkTs - _cachedObsTime) <= 2.0,
                      let obs = _cachedObservation else {
                    return nil
@@ -2359,7 +2955,7 @@ final class ScreenObserver: @unchecked Sendable {
 
         // Check live SCStream ring buffer first (0ms capture)
         let streamSnap = withLock {
-            (running: _isStreaming, pixelBuffer: _latestStreamPixelBuffer, ts: _latestStreamTime)
+            (running: _isStreaming, pixelBuffer: _latestStreamPixelBuffer, ts: _latestStreamTime, dispID: _currentStreamDisplayID, dispBounds: _currentStreamBounds)
         }
         let streamRunning = streamSnap.running
         let streamPixelBuffer = streamSnap.pixelBuffer
@@ -2369,51 +2965,56 @@ final class ScreenObserver: @unchecked Sendable {
         let frameAgeSec = nowTs - streamTs
 
         var cgImage: CGImage?
-        var captureRect = mainBounds
+        var captureRect = activeDisplayBounds
         var captureMode = "display"
         var windowTitle = ""
         var activeFilter: SCContentFilter? = latestFilterSnapshot()
         var usedStream = false
         var frameAgeMs = streamRunning && streamTs > 0 ? max(0, Int((frameAgeSec * 1000.0).rounded())) : -1
 
-        if streamRunning, frameAgeSec < 0.85,
+        if streamRunning, streamSnap.dispID == activeDisplayID, frameAgeSec < 0.85,
            let livePB = streamPixelBuffer,
            let liveImg = makeCGImage(from: livePB) {
-            if !forceFullscreen, let winInfo = findFrontmostWindowViaCG(pid: frontPID, frontName: frontName) {
-                let winMid = CGPoint(x: winInfo.rect.midX, y: winInfo.rect.midY)
-                if mainBounds.contains(winMid) {
+            if !forceFullscreen, let winInfo = winPreview {
+                let effectiveRect = Self.unionWindowAndPopupRect(windowRect: winInfo.rect, popupRect: activePopup, displayBounds: streamSnap.dispBounds)
+                let winMid = CGPoint(x: effectiveRect.midX, y: effectiveRect.midY)
+                if streamSnap.dispBounds.contains(winMid) {
                     usedStream = true
-                    captureRect = winInfo.rect
+                    captureRect = effectiveRect
                     windowTitle = winInfo.title
-                    captureMode = "window"
-                    let scaleX = Double(liveImg.width) / max(1.0, Double(mainBounds.width))
-                    let scaleY = Double(liveImg.height) / max(1.0, Double(mainBounds.height))
-                    let relX = (winInfo.rect.origin.x - mainBounds.origin.x) * scaleX
-                    let relY = (winInfo.rect.origin.y - mainBounds.origin.y) * scaleY
-                    let cropW = winInfo.rect.width * scaleX
-                    let cropH = winInfo.rect.height * scaleY
+                    captureMode = (activePopup != nil) ? "window_union_popup" : "window"
+                    let scaleX = Double(liveImg.width) / max(1.0, Double(streamSnap.dispBounds.width))
+                    let scaleY = Double(liveImg.height) / max(1.0, Double(streamSnap.dispBounds.height))
+                    let relX = (effectiveRect.origin.x - streamSnap.dispBounds.origin.x) * scaleX
+                    let relY = (effectiveRect.origin.y - streamSnap.dispBounds.origin.y) * scaleY
+                    let cropW = effectiveRect.width * scaleX
+                    let cropH = effectiveRect.height * scaleY
                     let maxRect = CGRect(x: 0, y: 0, width: liveImg.width, height: liveImg.height)
                     let clamped = CGRect(x: relX, y: relY, width: cropW, height: cropH).intersection(maxRect).integral
                     if !clamped.isNull && clamped.width >= 60 && clamped.height >= 60,
                        let cropped = liveImg.cropping(to: clamped) {
                         cgImage = cropped
                     } else {
-                        captureRect = mainBounds
+                        captureRect = streamSnap.dispBounds
                         captureMode = "display"
                         cgImage = liveImg
                     }
                 }
             } else {
                 usedStream = true
+                captureRect = streamSnap.dispBounds
                 cgImage = liveImg
             }
         }
 
         if cgImage == nil {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let mainDisplay = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+            guard let targetDisplay = content.displays.first(where: { $0.displayID == activeDisplayID })
+                    ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                    ?? content.displays.first else {
                 throw NSError(domain: "ScreenObserver", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display found"])
             }
+            let targetBounds = CGDisplayBounds(targetDisplay.displayID)
             let candidateWindow: SCWindow? = {
                 guard !forceFullscreen, frontName != "Finder" else { return nil }
                 let matchingWindows = content.windows.filter {
@@ -2431,7 +3032,7 @@ final class ScreenObserver: @unchecked Sendable {
             }()
 
             let filter: SCContentFilter
-            if let win = candidateWindow {
+            if let win = candidateWindow, activePopup == nil {
                 filter = SCContentFilter(desktopIndependentWindow: win)
                 captureRect = win.frame
                 captureMode = "window"
@@ -2439,12 +3040,18 @@ final class ScreenObserver: @unchecked Sendable {
             } else {
                 let myPID = ProcessInfo.processInfo.processIdentifier
                 let excludedApps = content.applications.filter { $0.processID == myPID }
-                filter = SCContentFilter(display: mainDisplay, excludingApplications: excludedApps, exceptingWindows: [])
-                captureRect = mainBounds
-                captureMode = "display"
-                windowTitle = content.windows.first(where: {
-                    $0.owningApplication?.processID == frontPID && $0.isOnScreen && ($0.title?.isEmpty == false)
-                })?.title ?? ""
+                filter = SCContentFilter(display: targetDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+                if let win = candidateWindow, let pop = activePopup {
+                    captureRect = Self.unionWindowAndPopupRect(windowRect: win.frame, popupRect: pop, displayBounds: targetBounds)
+                    captureMode = "window_union_popup"
+                    windowTitle = win.title ?? ""
+                } else {
+                    captureRect = targetBounds
+                    captureMode = "display"
+                    windowTitle = content.windows.first(where: {
+                        $0.owningApplication?.processID == frontPID && $0.isOnScreen && ($0.title?.isEmpty == false)
+                    })?.title ?? ""
+                }
             }
             activeFilter = filter
 
@@ -2459,6 +3066,14 @@ final class ScreenObserver: @unchecked Sendable {
             config.height = targetHeight
             config.showsCursor = true
             config.pixelFormat = kCVPixelFormatType_32BGRA
+            if captureMode == "window_union_popup" {
+                config.sourceRect = CGRect(
+                    x: captureRect.origin.x - targetBounds.origin.x,
+                    y: captureRect.origin.y - targetBounds.origin.y,
+                    width: captureRect.width,
+                    height: captureRect.height
+                )
+            }
 
             cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             frameAgeMs = 0
@@ -2469,7 +3084,7 @@ final class ScreenObserver: @unchecked Sendable {
         }
         withLock { _latestFullResCGImage = capturedCG }
 
-        let backend = ProcessInfo.processInfo.environment["SKYDIVE_VLM_BACKEND"]?.lowercased() ?? "mlx"
+        let backend = ProcessInfo.processInfo.environment["SKYDIVE_VLM_BACKEND"]?.lowercased() ?? "openai"
         let isRemoteBackend = (backend == "vllm" || backend == "openai")
         let defaultVlmWidth = isRemoteBackend ? 960 : 768
         let vlmMaxWidth = Int(ProcessInfo.processInfo.environment["SKYDIVE_VLM_IMAGE_WIDTH"] ?? "") ?? defaultVlmWidth
@@ -2482,7 +3097,7 @@ final class ScreenObserver: @unchecked Sendable {
         }
 
         let useFastOCR = ProcessInfo.processInfo.environment["SKYDIVE_OCR_FAST"] == "1"
-        let somMode = (ProcessInfo.processInfo.environment["SKYDIVE_SOM_MODE"] ?? "ax_only")
+        let somMode = (somModeOverride ?? ProcessInfo.processInfo.environment["SKYDIVE_SOM_MODE"] ?? "clean")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         let axElements = extractAXElements(pid: frontPID, captureRect: captureRect)
@@ -2578,14 +3193,16 @@ final class ScreenObserver: @unchecked Sendable {
             ],
             frontmost_app: frontName,
             window_title: windowTitle,
-            screen_width: Int(mainBounds.width),
-            screen_height: Int(mainBounds.height),
+            screen_width: Int(activeDisplayBounds.width),
+            screen_height: Int(activeDisplayBounds.height),
             installed_apps: installedApps,
             ui_elements: merged,
             ocr_elements: ocrOnly,
             observation_epoch: snapState.epoch,
             frontmost_pid: frontPID,
-            active_url: activeURL
+            active_url: activeURL,
+            frame_diff_score: withLock { _lastFrameDiffScore },
+            display_id: activeDisplayID
         )
         if roiFocus == nil {
             withLock {
@@ -2657,14 +3274,30 @@ final class ScreenObserver: @unchecked Sendable {
         }
 
         if streamSnap.active && streamSnap.age < 0.8 {
+            var sawChange = false
+            var quietSince: CFAbsoluteTime? = nil
             while Int(Date().timeIntervalSince(start) * 1000.0) < maxWaitMs {
+                let now = CFAbsoluteTimeGetCurrent()
                 let stats = withLock {
                     (tiles: _latestActiveTiles, diff: _latestGlobalDiff, seq: _streamFrameSeq)
                 }
-                if stats.seq >= 2 && (stats.tiles <= 2 || stats.diff < (2.5 / 255.0)) {
-                    return true
+                if stats.tiles >= 3 || stats.diff >= (3.5 / 255.0) {
+                    sawChange = true
+                    quietSince = nil
+                } else if stats.seq >= 2 {
+                    if quietSince == nil {
+                        quietSince = now
+                    }
+                    // Avoid false settle on blank skeletons: require either observed change + 160ms quiet,
+                    // or >= 320ms continuous stillness past minWaitMs.
+                    if let qs = quietSince {
+                        let quietMs = (now - qs) * 1000.0
+                        if (sawChange && quietMs >= 160.0) || (!sawChange && quietMs >= 320.0) {
+                            return true
+                        }
+                    }
                 }
-                try? await Task.sleep(nanoseconds: 70_000_000)
+                try? await Task.sleep(nanoseconds: 50_000_000)
             }
             return false
         }
@@ -2673,13 +3306,22 @@ final class ScreenObserver: @unchecked Sendable {
         if let cached = latestFilterSnapshot() {
             filter = cached
         } else {
+            let activeDispID: CGDirectDisplayID = {
+                if let front = NSWorkspace.shared.frontmostApplication,
+                   let win = findFrontmostWindowViaCG(pid: front.processIdentifier, frontName: front.localizedName ?? "") {
+                    return Self.displayIDContaining(rect: win.rect)
+                }
+                return withLock { _currentStreamDisplayID }
+            }()
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-                  let mainDisplay = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
+                  let targetDisplay = content.displays.first(where: { $0.displayID == activeDispID })
+                    ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                    ?? content.displays.first else {
                 return false
             }
             let myPID = ProcessInfo.processInfo.processIdentifier
             let excludedApps = content.applications.filter { $0.processID == myPID }
-            filter = SCContentFilter(display: mainDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+            filter = SCContentFilter(display: targetDisplay, excludingApplications: excludedApps, exceptingWindows: [])
         }
 
         let cfg = SCStreamConfiguration()
@@ -2689,18 +3331,30 @@ final class ScreenObserver: @unchecked Sendable {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
 
         var prevThumb: [UInt8]? = nil
+        var sawChange = false
+        var quietSince: CFAbsoluteTime? = nil
         while Int(Date().timeIntervalSince(start) * 1000.0) < maxWaitMs {
             if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg),
                let curr = grayscaleThumbBytes(img) {
+                let now = CFAbsoluteTimeGetCurrent()
                 if let prev = prevThumb, prev.count == curr.count {
                     let stats = computeTileDiffStats(prev: prev, curr: curr)
-                    if stats.activeTiles <= 2 || stats.globalDiff < (2.5 / 255.0) {
-                        return true
+                    if stats.activeTiles >= 3 || stats.globalDiff >= (3.5 / 255.0) {
+                        sawChange = true
+                        quietSince = nil
+                    } else {
+                        if quietSince == nil { quietSince = now }
+                        if let qs = quietSince {
+                            let quietMs = (now - qs) * 1000.0
+                            if (sawChange && quietMs >= 160.0) || (!sawChange && quietMs >= 320.0) {
+                                return true
+                            }
+                        }
                     }
                 }
                 prevThumb = curr
             }
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
         return false
     }

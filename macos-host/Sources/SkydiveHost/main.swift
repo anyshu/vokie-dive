@@ -3,6 +3,58 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
+struct ObservationEnvelope: Codable {
+    let type: String
+    let request_id: String
+    let screenshot_path: String
+    let raw_screenshot_path: String
+    let screenshot_b64: String
+    let roi_b64: String
+    let active_tiles: Int
+    let stream_active: Bool
+    let frame_age_ms: Int
+    let capture_mode: String
+    let capture_rect: [Int]
+    let frontmost_app: String
+    let window_title: String
+    let screen_width: Int
+    let screen_height: Int
+    let installed_apps: [String]
+    let ui_elements: [UIElement]
+    let ocr_elements: [UIElement]
+    let observation_epoch: UInt64
+    let frontmost_pid: Int32
+    let active_url: String
+    let frame_diff_score: Double
+    let display_id: UInt32
+
+    init(requestID: String, obs: ObservationResult) {
+        self.type = "observe_response"
+        self.request_id = requestID
+        self.screenshot_path = obs.screenshot_path
+        self.raw_screenshot_path = obs.raw_screenshot_path
+        self.screenshot_b64 = obs.screenshot_b64
+        self.roi_b64 = obs.roi_b64
+        self.active_tiles = obs.active_tiles
+        self.stream_active = obs.stream_active
+        self.frame_age_ms = obs.frame_age_ms
+        self.capture_mode = obs.capture_mode
+        self.capture_rect = obs.capture_rect
+        self.frontmost_app = obs.frontmost_app
+        self.window_title = obs.window_title
+        self.screen_width = obs.screen_width
+        self.screen_height = obs.screen_height
+        self.installed_apps = obs.installed_apps
+        self.ui_elements = obs.ui_elements
+        self.ocr_elements = obs.ocr_elements
+        self.observation_epoch = obs.observation_epoch
+        self.frontmost_pid = obs.frontmost_pid
+        self.active_url = obs.active_url
+        self.frame_diff_score = obs.frame_diff_score
+        self.display_id = obs.display_id
+    }
+}
+
 final class HostAppController: NSObject, NSApplicationDelegate {
     private let wsURL: URL
     private let speechEngine = SpeechEngine()
@@ -12,6 +64,9 @@ final class HostAppController: NSObject, NSApplicationDelegate {
     private var reconnectScheduled = false
     private let aiRunningLock = NSLock()
     private var aiRunningSnapshot = false
+    private var suppressLocalInstantFromSession = false
+    private var currentSoftHoldMs = 250
+    private var lastSpeechOnsetMs: Int64 = 0
 
     init(wsURL: URL) {
         self.wsURL = wsURL
@@ -70,10 +125,56 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         }
         OverlayHUD.shared.onPhysicalMouseTakeover = { [weak self] in
             ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
-            self?.sendJSON(["type": "emergency_stop", "reason": "human_mouse_takeover"])
+            self?.sendJSON([
+                "type": "human_yield_start",
+                "reason": "mouse_move",
+                "human_cursor_xy": [500, 500],
+                "frontmost_pid": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            ])
             OverlayHUD.shared.hideCursorPill()
-            OverlayHUD.shared.updateConnectionStatus("Vokie Dive · ✋ 已手动接管鼠标")
-            OverlayHUD.shared.playFeedbackSound("stopped")
+            OverlayHUD.shared.updateConnectionStatus("Vokie Dive · ✋ 已软让权")
+            OverlayHUD.shared.playFeedbackSound("yielded")
+        }
+        OverlayHUD.shared.onHumanYield = { [weak self] reason, xy, frontPID in
+            if reason != "user_typing_hud" {
+                ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
+                OverlayHUD.shared.hideCursorPill()
+                OverlayHUD.shared.updateSessionState(mode: "yielded", badge: "✋ 已让权", activeApp: "", docTitle: "", speedProfile: nil)
+                OverlayHUD.shared.playFeedbackSound("yielded")
+            }
+            self?.sendJSON([
+                "type": "human_yield_start",
+                "reason": reason,
+                "human_cursor_xy": xy,
+                "frontmost_pid": frontPID
+            ])
+        }
+        OverlayHUD.shared.onSubmitUserTextTurn = { [weak self] text, mode, returnPID in
+            self?.sendJSON([
+                "type": "user_text_turn",
+                "text": text,
+                "mode": mode,
+                "return_focus_pid": returnPID
+            ])
+        }
+        OverlayHUD.shared.onSelectSpeedProfile = { [weak self] profile in
+            ActionExecutor.shared.setSpeedProfile(profile)
+            self?.sendJSON(["type": "set_mode", "speed_profile": profile])
+        }
+        OverlayHUD.shared.onExitWritingMode = { [weak self] in
+            self?.sendJSON(["type": "set_mode", "session_mode": "command"])
+        }
+        OverlayHUD.shared.onResetMemory = { [weak self] in
+            self?.sendJSON(["type": "reset_memory"])
+        }
+        OverlayHUD.shared.onTTSSpeakingState = { [weak self] active, text, startedAt in
+            self?.sendJSON([
+                "type": "desktop.event",
+                "kind": "tts_speaking_state",
+                "active": active,
+                "tts_text": text,
+                "started_at": startedAt
+            ])
         }
         OverlayHUD.shared.onToggleMute = { [weak self] muted in
             self?.speechEngine.setMuted(muted)
@@ -193,22 +294,47 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             }
         }
 
+        ScreenObserver.shared.onOSFocusContextChanged = { [weak self] ctx in
+            self?.sendEncodable(type: "context.os_state", payload: ctx)
+        }
+        ScreenObserver.shared.onDesktopEvent = { [weak self] eventDict in
+            self?.sendJSON(eventDict)
+        }
+        ScreenObserver.shared.startFocusContextMonitor()
+
         speechEngine.onTranscript = { [weak self] text, isFinal in
             guard let self else { return }
             let mode = self.speechEngine.currentVoiceEngineMode
             Task { @MainActor in
                 OverlayHUD.shared.updateTranscript(text)
             }
+            let onset = self.aiRunningLock.withLock { self.lastSpeechOnsetMs }
             self.sendJSON([
                 "type": "asr",
                 "text": text,
                 "is_final": isFinal,
                 "engine": mode.rawValue,
-                "endpoint_final": isFinal && mode == .localDuplex
+                "endpoint_final": isFinal && mode == .localDuplex,
+                "vad_onset_ms": onset
             ])
         }
 
-        speechEngine.onLocalVAD = { prob, inSpeech in
+        speechEngine.onLocalVAD = { [weak self] prob, inSpeech in
+            if inSpeech {
+                let holdMs = self?.aiRunningLock.withLock { self?.currentSoftHoldMs ?? 250 } ?? 250
+                ActionExecutor.shared.setSoftHold(active: true, maxHoldMs: holdMs)
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+                self?.aiRunningLock.withLock {
+                    if self?.lastSpeechOnsetMs == 0 {
+                        self?.lastSpeechOnsetMs = nowMs
+                    }
+                }
+            } else {
+                ActionExecutor.shared.setSoftHold(active: false)
+                self?.aiRunningLock.withLock {
+                    self?.lastSpeechOnsetMs = 0
+                }
+            }
             Task { @MainActor in
                 OverlayHUD.shared.updateVAD(speechProb: prob, inSpeech: inSpeech)
             }
@@ -231,7 +357,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             guard let self else { return false }
             self.aiRunningLock.lock()
             defer { self.aiRunningLock.unlock() }
-            return self.aiRunningSnapshot
+            return self.aiRunningSnapshot || self.suppressLocalInstantFromSession
         }
 
         speechEngine.onVoiceEngineModeChanged = { [weak self] mode in
@@ -299,9 +425,19 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         sendJSON([
             "type": "hello",
             "installed_apps": ScreenObserver.shared.installedApps,
-            "capabilities": ["browser_control", "scroll_until", "voice_engine_switch"],
+            "capabilities": [
+                "os_focus_context",
+                "anchor_write",
+                "soft_yield",
+                "desktop_events",
+                "browser_control",
+                "scroll_until",
+                "voice_engine_switch"
+            ],
             "voice_engine": speechEngine.currentVoiceEngineMode.rawValue
         ])
+        let initialFocus = ScreenObserver.shared.probeFocusedElementContext(includeHumanCursor: true)
+        sendEncodable(type: "context.os_state", payload: initialFocus)
         Task { @MainActor [weak self] in
             if OverlayHUD.shared.isStopped {
                 self?.sendJSON(["type": "set_listening", "paused": true])
@@ -389,6 +525,51 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 }
             }
 
+        case "session.state":
+            let mode = json["mode"] as? String ?? "command"
+            let badge = json["badge"] as? String ?? ""
+            let activeApp = json["active_app"] as? String ?? ""
+            let docTitle = json["doc_title"] as? String ?? ""
+            let speedProfile = json["speed_profile"] as? String
+            let suppressInstant = json["suppress_local_instant"] as? Bool ?? (mode == "co_writing" || mode == "dictation" || mode == "guide")
+            let holdMs = json["soft_hold_ms"] as? Int ?? 250
+            aiRunningLock.lock()
+            suppressLocalInstantFromSession = suppressInstant
+            currentSoftHoldMs = max(50, min(1500, holdMs))
+            aiRunningLock.unlock()
+            Task { @MainActor in
+                OverlayHUD.shared.updateSessionState(
+                    mode: mode,
+                    badge: badge,
+                    activeApp: activeApp,
+                    docTitle: docTitle,
+                    speedProfile: speedProfile
+                )
+            }
+
+        case "rollback_speculative":
+            let reqId = json["request_id"] as? String ?? ""
+            let txID = json["tx_id"] as? String ?? ""
+            Task {
+                let res = await ActionExecutor.shared.rollbackSpeculative(txID: txID)
+                self.sendJSON([
+                    "type": "rpc_response",
+                    "request_id": reqId,
+                    "result": res
+                ])
+            }
+
+        case "probe_selection":
+            let reqId = json["request_id"] as? String ?? ""
+            Task {
+                let sel = await ActionExecutor.shared.probeSelectionViaCopyIfEmpty()
+                self.sendJSON([
+                    "type": "rpc_response",
+                    "request_id": reqId,
+                    "result": ["selected_text": sel]
+                ])
+            }
+
         case "hud_state":
             let speechProb = json["speech_prob"] as? Double ?? 0.0
             let inSpeech = json["in_speech"] as? Bool ?? false
@@ -402,6 +583,9 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             let vpEnrolled = json["voiceprint_enrolled"] as? Bool ?? false
             let vpArmed = json["voiceprint_armed"] as? Bool ?? false
             let pendingConfirm = json["pending_confirmation"] as? String
+            let sessionMode = json["session_mode"] as? String
+            let sessionBadge = json["session_badge"] as? String
+            let speedProfile = json["speed_profile"] as? String
             ScreenObserver.shared.setPreindexSuppressed(
                 (running != nil && !running!.isEmpty) || (pendingConfirm != nil && !pendingConfirm!.isEmpty)
             )
@@ -422,6 +606,17 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 OverlayHUD.shared.updateVoiceprint(enrolled: vpEnrolled, armed: vpArmed)
                 if let raw = voiceEngineRaw, let mode = VoiceEngineMode.parse(raw) {
                     OverlayHUD.shared.updateVoiceEngineMode(mode)
+                }
+                if let sm = sessionMode {
+                    OverlayHUD.shared.updateSessionState(
+                        mode: sm,
+                        badge: sessionBadge ?? "",
+                        activeApp: "",
+                        docTitle: "",
+                        speedProfile: speedProfile
+                    )
+                } else if let sp = speedProfile {
+                    OverlayHUD.shared.updateSpeedProfile(sp)
                 }
                 OverlayHUD.shared.updateModes(
                     cursorless: cursorless,
@@ -507,6 +702,8 @@ final class HostAppController: NSObject, NSApplicationDelegate {
 
         case "observe_request":
             let reqId = json["request_id"] as? String ?? ""
+            let somModeOverride = json["som_mode"] as? String
+            let regionUnionPopup = (json["region_union_popup"] as? Bool) ?? false
             var roiTuple: (x: Double, y: Double)? = nil
             if let roiArr = json["roi_focus"] as? [Any], roiArr.count >= 2,
                let rx = (roiArr[0] as? NSNumber)?.doubleValue,
@@ -517,12 +714,17 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             Task {
                 await ScreenObserver.shared.awaitPendingPreindex()
                 do {
-                    let obs = try await ScreenObserver.shared.captureAndObserve(roiFocus: capturedRoi)
-                    let encoded = try JSONEncoder().encode(obs)
-                    var payload = (try JSONSerialization.jsonObject(with: encoded) as? [String: Any]) ?? [:]
-                    payload["type"] = "observe_response"
-                    payload["request_id"] = reqId
-                    self.sendJSON(payload)
+                    let obs = try await ScreenObserver.shared.captureAndObserve(
+                        roiFocus: capturedRoi,
+                        somModeOverride: somModeOverride,
+                        regionUnionPopup: regionUnionPopup
+                    )
+                    // Single-pass Codable serialization (eliminates double JSON round-trip)
+                    let envelope = ObservationEnvelope(requestID: reqId, obs: obs)
+                    let encoded = try JSONEncoder().encode(envelope)
+                    if let str = String(data: encoded, encoding: .utf8) {
+                        self.sendRawText(str)
+                    }
                 } catch {
                     self.sendJSON([
                         "type": "observe_response",
@@ -539,18 +741,26 @@ final class HostAppController: NSObject, NSApplicationDelegate {
 
         case "execute_action":
             let reqId = json["request_id"] as? String ?? ""
-            let actionObj = json["action"] as? [String: Any] ?? [:]
+            let epochVal = json["epoch"]
+            var actionObj = json["action"] as? [String: Any] ?? [:]
+            if let txID = json["tx_id"] as? String, !txID.isEmpty, actionObj["tx_id"] == nil {
+                actionObj["tx_id"] = txID
+            }
             Task {
                 var res = await ActionExecutor.shared.execute(actionObj)
                 res["active_tiles"] = ScreenObserver.shared.latestActiveTiles
                 res["frontmost_app"] = await MainActor.run {
                     NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
                 }
-                self.sendJSON([
+                var reply: [String: Any] = [
                     "type": "execute_result",
                     "request_id": reqId,
                     "result": res
-                ])
+                ]
+                if let ep = epochVal {
+                    reply["epoch"] = ep
+                }
+                self.sendJSON(reply)
             }
 
         case "browser_control":
@@ -567,6 +777,21 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         default:
             break
         }
+    }
+
+    private func sendRawText(_ str: String) {
+        guard isConnected, let task = webSocketTask else { return }
+        task.send(.string(str)) { _ in }
+    }
+
+    private func sendEncodable<T: Encodable>(type: String, payload: T) {
+        guard isConnected, let task = webSocketTask,
+              let bodyData = try? JSONEncoder().encode(payload),
+              let bodyStr = String(data: bodyData, encoding: .utf8) else {
+            return
+        }
+        let msg = "{\"type\":\"\(type)\",\"data\":\(bodyStr)}"
+        task.send(.string(msg)) { _ in }
     }
 
     private func sendJSON(_ dict: [String: Any]) {
@@ -932,6 +1157,74 @@ func runSelfTest() -> Never {
             && ScreenObserver.shouldPreindex(isStreaming: true, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0.8, now: 1.0, activatedPID: 200, ownPID: 100) == false
             && ScreenObserver.shouldPreindex(isStreaming: false, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0, now: 1.0, activatedPID: 200, ownPID: 100) == false
 
+        // v3.0 Self-Test 1: OSFocusContext editability, single-line guard & secure classification
+        let clsSearch = ScreenObserver.classifyFocusEditability(
+            role: "AXTextField", subrole: "AXSearchField", hasAXEditable: true, hasSelectedTextRange: true, hasInsertionLineNumber: false, isSecure: false
+        )
+        let clsMulti = ScreenObserver.classifyFocusEditability(
+            role: "AXTextArea", subrole: "", hasAXEditable: true, hasSelectedTextRange: true, hasInsertionLineNumber: true, isSecure: false
+        )
+        let clsSec = ScreenObserver.classifyFocusEditability(
+            role: "AXTextField", subrole: "AXSecureTextField", hasAXEditable: true, hasSelectedTextRange: true, hasInsertionLineNumber: false, isSecure: true
+        )
+        let focusCtx = ScreenObserver.shared.probeFocusedElementContext(includeHumanCursor: false)
+        let osFocusContextPassed = clsSearch.isEditable && clsSearch.isSingleLine
+            && clsMulti.isEditable && !clsMulti.isSingleLine
+            && clsSec.isEditable && clsSec.isSingleLine
+            && (!focusCtx.is_secure || (focusCtx.selected_text.isEmpty && focusCtx.prefix_context.isEmpty && focusCtx.suffix_context.isEmpty))
+
+        // v3.0 Self-Test 2: Anchor suffix matching, smart punctuation normalization & multiline Cmd+A ban
+        let exactSuffix = ActionExecutor.matchAnchorSuffix(livePrefix: "今年我是第一次负责跨端产品项目。", expectedOld: "跨端产品项目。")
+        let smartSuffix = ActionExecutor.matchAnchorSuffix(livePrefix: "他说“你好”…", expectedOld: "“你好”...")
+        let movedMismatch = ActionExecutor.matchAnchorSuffix(livePrefix: "用户在三分钟后点击了别处", expectedOld: "跨端产品项目")
+        let anchorMutationPassed = (exactSuffix == "跨端产品项目。")
+            && (smartSuffix != nil)
+            && (movedMismatch == nil)
+            && !ActionExecutor.shouldAllowCmdA(writeMode: "append", isSingleLine: true, targetIsSecure: false)
+            && !ActionExecutor.shouldAllowCmdA(writeMode: "replace_field", isSingleLine: false, targetIsSecure: false)
+            && ActionExecutor.shouldAllowCmdA(writeMode: "replace_field", isSingleLine: true, targetIsSecure: false)
+
+        // v3.0 Self-Test 3: PasteboardVault multi-type snapshot & transient markers
+        let sampleItem = NSPasteboardItem()
+        sampleItem.setData(Data("hello-rtf".utf8), forType: .rtf)
+        sampleItem.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        sampleItem.setString("fallback-text", forType: .string)
+        let (snapItems, snapBytes) = PasteboardVault.snapshotItems(from: [sampleItem])
+        let (cappedItems, cappedBytes) = PasteboardVault.snapshotItems(from: [sampleItem], maxBytes: 4)
+        let pasteboardVaultPassed = snapItems.count == 1
+            && snapItems[0].entries.count == 3
+            && snapBytes > 0
+            && cappedItems.count <= 1
+            && cappedBytes <= 4
+            && PasteboardVault.transientType.rawValue == "org.nspasteboard.TransientType"
+            && PasteboardVault.autoGeneratedType.rawValue == "org.nspasteboard.AutoGeneratedType"
+            && PasteboardVault.concealedType.rawValue == "org.nspasteboard.ConcealedType"
+
+        // v3.0 Self-Test 4: Multi-display coordinate helpers & popup union crop + frame diff
+        let winR = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let popR = CGRect(x: 820, y: 120, width: 240, height: 300)
+        let dispR = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let unioned = ScreenObserver.unionWindowAndPopupRect(windowRect: winR, popupRect: popR, displayBounds: dispR)
+        let diffZero = ScreenObserver.frameDiffScore(prev: [10, 20, 30], curr: [10, 20, 30])
+        let diffNonZero = ScreenObserver.frameDiffScore(prev: [0, 0, 0], curr: [255, 255, 255])
+        let multiDisplayAndPopupPassed = unioned.width == 960
+            && unioned.height == 600
+            && diffZero == 0.0
+            && diffNonZero == 1.0
+            && ScreenObserver.displayIDContaining(rect: winR) != 0
+
+        // v3.0 Self-Test 5: Human takeover trusts only aiEventTag (no 0.06s dead zone)
+        let softYieldAndOptionDPassed = OverlayHUD.shouldIgnoreEventForTakeover(eventTag: OverlayHUD.aiEventTag) == true
+            && OverlayHUD.shouldIgnoreEventForTakeover(eventTag: 0) == false
+            && OverlayHUD.shouldIgnoreEventForTakeover(eventTag: 12345) == false
+
+        // v3.0 Self-Test 6: Secure field forces typeUnicodeDirect even for >20-char passwords
+        let longPassword = "Str0ng!LongPassword#2027WithMoreThan20Chars"
+        let secureFieldPostHealPassed =
+            ActionExecutor.shouldUseUnicodeDirect(text: longPassword, targetIsSecure: true, typeMode: "paste") == true
+            && ActionExecutor.shouldUseUnicodeDirect(text: longPassword, targetIsSecure: false, typeMode: "auto") == false
+            && ActionExecutor.shouldUseUnicodeDirect(text: "abc", targetIsSecure: false, typeMode: "auto") == true
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -975,6 +1268,12 @@ func runSelfTest() -> Never {
             "dirtyRectOCRPassed": dirtyRectOCRPassed,
             "frameHashPassed": frameHashPassed,
             "preindexGatePassed": preindexGatePassed,
+            "osFocusContextPassed": osFocusContextPassed,
+            "anchorMutationPassed": anchorMutationPassed,
+            "pasteboardVaultPassed": pasteboardVaultPassed,
+            "multiDisplayAndPopupPassed": multiDisplayAndPopupPassed,
+            "softYieldAndOptionDPassed": softYieldAndOptionDPassed,
+            "secureFieldPostHealPassed": secureFieldPostHealPassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -1011,6 +1310,12 @@ func runSelfTest() -> Never {
             && dirtyRectOCRPassed
             && frameHashPassed
             && preindexGatePassed
+            && osFocusContextPassed
+            && anchorMutationPassed
+            && pasteboardVaultPassed
+            && multiDisplayAndPopupPassed
+            && softYieldAndOptionDPassed
+            && secureFieldPostHealPassed
         ) ? 0 : 1
         sem.signal()
     }
@@ -1237,7 +1542,7 @@ if let liveIdx = args.firstIndex(of: "--verify-vokie-live"), liveIdx + 1 < args.
     runVokieLiveSmokeTest(wavPath: args[liveIdx + 1])
 }
 
-let wsEndpoint = ProcessInfo.processInfo.environment["SKYDIVE_ORCHESTRATOR_WS"] ?? "ws://127.0.0.1:18762/host"
+let wsEndpoint = ProcessInfo.processInfo.environment["SKYDIVE_ORCHESTRATOR_WS"] ?? "ws://127.0.0.1:18762/live/v1"
 guard let url = URL(string: wsEndpoint) else {
     fputs("Invalid WS URL: \(wsEndpoint)\n", stderr)
     exit(1)

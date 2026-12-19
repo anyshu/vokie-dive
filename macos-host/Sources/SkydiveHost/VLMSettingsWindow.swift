@@ -35,17 +35,21 @@ final class VLMSettingsWindow: NSObject, WKUIDelegate, NSWindowDelegate {
     }
 
     private func buildWindow() {
-        let size = NSSize(width: 820, height: 620)
+        let size = NSSize(width: 980, height: 700)
+        let obsidian = NSColor(calibratedRed: 0.027, green: 0.035, blue: 0.059, alpha: 1.0) // #07090F
         let win = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        win.title = "Vokie Dive · VLM 大脑与语音设置"
+        win.title = "Vokie Dive · Neural Control Center"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
         win.appearance = NSAppearance(named: .darkAqua)
-        win.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.09, alpha: 1.0)
-        win.minSize = NSSize(width: 680, height: 480)
+        win.backgroundColor = obsidian
+        win.isOpaque = false
+        win.minSize = NSSize(width: 780, height: 540)
         win.isReleasedWhenClosed = false
         win.level = .floating
         win.collectionBehavior = [.moveToActiveSpace]
@@ -58,7 +62,7 @@ final class VLMSettingsWindow: NSObject, WKUIDelegate, NSWindowDelegate {
         wv.uiDelegate = self
         wv.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12.0, *) {
-            wv.underPageBackgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.09, alpha: 1.0)
+            wv.underPageBackgroundColor = obsidian
         }
         win.contentView = wv
 
