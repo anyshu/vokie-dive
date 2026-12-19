@@ -154,6 +154,14 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
         voiceEngineSubmenu = veSub
         rebuildVoiceEngineSubmenu()
 
+        let vlmSettingsItem = NSMenuItem(
+            title: "🧠 VLM 大脑设置...",
+            action: #selector(handleMenuOpenVLMSettings),
+            keyEquivalent: ","
+        )
+        vlmSettingsItem.target = self
+        menu.addItem(vlmSettingsItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let cursorlessItem = NSMenuItem(
@@ -475,6 +483,19 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate {
 
     @objc private func handleMenuTogglePanel() {
         togglePanelVisibility()
+    }
+
+    @objc private func handleMenuOpenVLMSettings() {
+        let ws = ProcessInfo.processInfo.environment["SKYDIVE_ORCHESTRATOR_WS"] ?? "ws://127.0.0.1:18762/host"
+        var settingsURLString = "http://127.0.0.1:18762/settings"
+        if let comps = URLComponents(string: ws), let host = comps.host {
+            let scheme = (comps.scheme == "wss") ? "https" : "http"
+            let portPart = comps.port.map { ":\($0)" } ?? ""
+            settingsURLString = "\(scheme)://\(host)\(portPart)/settings"
+        }
+        if let url = URL(string: settingsURLString) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func handleMenuToggleCursorless() {

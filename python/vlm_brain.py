@@ -35,6 +35,131 @@ from turbo_engine import (
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MODELS_JSON = ROOT_DIR / ".models.json"
+ENV_FILE = ROOT_DIR / ".env"
+VLM_PROFILES_JSON = ROOT_DIR / ".vlm_profiles.json"
+
+
+def _mask_api_key(key: str) -> str:
+    s = (key or "").strip()
+    if not s or s.upper() == "EMPTY":
+        return ""
+    if len(s) <= 8:
+        return "*" * len(s)
+    return f"{s[:4]}***{s[-4:]}"
+
+
+def update_dotenv_values(updates: dict[str, str | None], env_path: Path | None = None) -> None:
+    """Update or remove keys in .env while preserving comments and unrelated keys."""
+    path = env_path or ENV_FILE
+    existing_lines: list[str] = []
+    if path.exists():
+        existing_lines = path.read_text(encoding="utf-8").splitlines()
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for raw_line in existing_lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            new_lines.append(raw_line)
+            continue
+        k, _ = stripped.split("=", 1)
+        k = k.strip()
+        if k in remaining:
+            val = remaining.pop(k)
+            if val is not None and str(val).strip() != "":
+                new_lines.append(f"{k}={str(val).strip()}")
+            # if val is None or empty string, omit the line to clear the key
+        else:
+            new_lines.append(raw_line)
+
+    for k, val in remaining.items():
+        if val is not None and str(val).strip() != "":
+            new_lines.append(f"{k}={str(val).strip()}")
+
+    content = "\n".join(new_lines).rstrip("\n") + "\n"
+    path.write_text(content, encoding="utf-8")
+
+
+def _default_vlm_profiles() -> dict[str, Any]:
+    cur_backend = (os.environ.get("SKYDIVE_VLM_BACKEND", "").strip().lower()
+                   or ("vllm" if os.environ.get("SKYDIVE_VLM_URL", "").strip() else "mlx"))
+    cur_url = (os.environ.get("SKYDIVE_VLM_URL", "").strip()
+               or os.environ.get("OPENAI_BASE_URL", "").strip())
+    cur_model = os.environ.get("SKYDIVE_VLM_MODEL", "").strip()
+    cur_key = (os.environ.get("VLLM_API_KEY", "").strip()
+               or os.environ.get("OPENAI_API_KEY", "").strip())
+    if cur_key.upper() == "EMPTY":
+        cur_key = ""
+
+    profiles: list[dict[str, Any]] = []
+    active_id = "local-mlx"
+    if cur_backend in ("vllm", "openai") and cur_url:
+        active_id = "default-remote"
+        profiles.append({
+            "id": "default-remote",
+            "name": f"默认远端 ({cur_model or cur_backend})",
+            "backend": cur_backend,
+            "url": cur_url,
+            "model": cur_model or "auto",
+            "api_key": cur_key,
+        })
+    profiles.append({
+        "id": "local-mlx",
+        "name": "本机 MLX (Qwen3-VL-4B)",
+        "backend": "mlx",
+        "url": "",
+        "model": "",
+        "api_key": "",
+    })
+    return {"active_id": active_id, "profiles": profiles}
+
+
+def load_vlm_profiles(profiles_path: Path | None = None) -> dict[str, Any]:
+    path = profiles_path or VLM_PROFILES_JSON
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+                return {
+                    "active_id": str(data.get("active_id") or ""),
+                    "profiles": [p for p in data["profiles"] if isinstance(p, dict) and p.get("id")],
+                }
+        except Exception:
+            pass
+    seeded = _default_vlm_profiles()
+    try:
+        save_vlm_profiles(seeded, profiles_path=path)
+    except Exception:
+        pass
+    return seeded
+
+
+def save_vlm_profiles(data: dict[str, Any], profiles_path: Path | None = None) -> None:
+    path = profiles_path or VLM_PROFILES_JSON
+    payload = {
+        "active_id": str(data.get("active_id") or ""),
+        "profiles": data.get("profiles") or [],
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def sanitize_vlm_profiles_for_ui(data: dict[str, Any]) -> dict[str, Any]:
+    sanitized: list[dict[str, Any]] = []
+    for p in data.get("profiles") or []:
+        raw_key = str(p.get("api_key") or "")
+        sanitized.append({
+            "id": str(p.get("id") or ""),
+            "name": str(p.get("name") or p.get("id") or "未命名"),
+            "backend": str(p.get("backend") or "vllm"),
+            "url": str(p.get("url") or ""),
+            "model": str(p.get("model") or ""),
+            "has_api_key": bool(raw_key and raw_key.upper() != "EMPTY"),
+            "api_key_masked": _mask_api_key(raw_key),
+        })
+    return {
+        "active_id": str(data.get("active_id") or ""),
+        "profiles": sanitized,
+    }
 
 
 def load_dotenv_file(env_path: Path | None = None) -> None:
@@ -234,6 +359,170 @@ class VLMBrain:
         except Exception as exc:
             print(f"[vlm_brain] Remote pool prewarm skipped ({exc})", flush=True)
 
+    def get_config_snapshot(self) -> dict[str, Any]:
+        url = (
+            os.environ.get("SKYDIVE_VLM_URL", "").strip()
+            or os.environ.get("OPENAI_BASE_URL", "").strip()
+        )
+        model = os.environ.get("SKYDIVE_VLM_MODEL", "").strip()
+        raw_key = self._remote_api_key()
+        has_key = bool(raw_key and raw_key.upper() != "EMPTY")
+        in_cooldown = time.monotonic() < self._remote_cooldown_until
+        return {
+            "backend": self.backend,
+            "is_remote": self.is_remote,
+            "url": url if self.is_remote else "",
+            "model": model if self.is_remote else self._resolve_vlm_path(),
+            "cached_remote_model": self._cached_remote_model or "",
+            "has_api_key": has_key,
+            "api_key_masked": _mask_api_key(raw_key) if has_key else "",
+            "remote_in_cooldown": in_cooldown,
+            "history_mode": self._history_mode(),
+            "max_turns": self._max_history_turns(),
+        }
+
+    async def apply_config(
+        self,
+        *,
+        backend: str,
+        url: str = "",
+        model: str = "",
+        api_key: str | None = None,
+        persist_env: bool = True,
+        env_path: Path | None = None,
+    ) -> dict[str, Any]:
+        norm_backend = (backend or "").strip().lower()
+        if norm_backend not in ("vllm", "openai", "mlx"):
+            raise ValueError(f"Unsupported VLM backend: {backend!r} (expected vllm, openai, or mlx)")
+
+        clean_url = (url or "").strip()
+        clean_model = (model or "").strip()
+        if norm_backend in ("vllm", "openai") and not clean_url:
+            raise ValueError("远端模式（vllm / openai）必须填写 Base URL")
+
+        self.backend = norm_backend
+        os.environ["SKYDIVE_VLM_BACKEND"] = norm_backend
+
+        env_updates: dict[str, str | None] = {"SKYDIVE_VLM_BACKEND": norm_backend}
+        if norm_backend in ("vllm", "openai"):
+            os.environ["SKYDIVE_VLM_URL"] = clean_url
+            env_updates["SKYDIVE_VLM_URL"] = clean_url
+            if clean_model:
+                os.environ["SKYDIVE_VLM_MODEL"] = clean_model
+                env_updates["SKYDIVE_VLM_MODEL"] = clean_model
+            else:
+                os.environ.pop("SKYDIVE_VLM_MODEL", None)
+                env_updates["SKYDIVE_VLM_MODEL"] = None
+            if api_key is not None:
+                clean_key = api_key.strip()
+                if clean_key and clean_key.upper() != "EMPTY":
+                    os.environ["OPENAI_API_KEY"] = clean_key
+                    os.environ["VLLM_API_KEY"] = clean_key
+                    env_updates["OPENAI_API_KEY"] = clean_key
+                else:
+                    os.environ.pop("OPENAI_API_KEY", None)
+                    os.environ.pop("VLLM_API_KEY", None)
+                    env_updates["OPENAI_API_KEY"] = None
+                    env_updates["VLLM_API_KEY"] = None
+        else:
+            # Local MLX mode
+            os.environ.pop("SKYDIVE_VLM_URL", None)
+            os.environ.pop("SKYDIVE_VLM_MODEL", None)
+            env_updates["SKYDIVE_VLM_URL"] = None
+            env_updates["SKYDIVE_VLM_MODEL"] = None
+
+        # Reset cached remote state & HTTP pools so new endpoint takes effect immediately
+        self._cached_remote_model = None
+        self._remote_cooldown_until = 0.0
+        self._last_prewarm_apps_key = ""
+        self._last_prewarm_prefix_ts = 0.0
+        if self._http_client is not None:
+            with contextlib.suppress(Exception):
+                self._http_client.close()
+            self._http_client = None
+        if self._async_http_client is not None and not self._async_http_client.is_closed:
+            with contextlib.suppress(Exception):
+                await self._async_http_client.aclose()
+            self._async_http_client = None
+
+        if persist_env:
+            update_dotenv_values(env_updates, env_path=env_path)
+
+        print(
+            f"[vlm_brain] Hot-switched VLM config: backend={self.backend} url={clean_url or '(local mlx)'} model={clean_model or 'auto'}",
+            flush=True,
+        )
+        return self.get_config_snapshot()
+
+    async def test_connection(
+        self,
+        *,
+        backend: str,
+        url: str = "",
+        model: str = "",
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        norm_backend = (backend or "").strip().lower()
+        t0 = time.monotonic()
+        if norm_backend == "mlx":
+            vlm_path = self._resolve_vlm_path()
+            exists = Path(vlm_path).exists() or "/" in vlm_path
+            return {
+                "ok": bool(exists),
+                "backend": "mlx",
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "models": [vlm_path],
+                "selected_model": vlm_path,
+                "message": f"本机 MLX 模型路径可用：{vlm_path}" if exists else f"未找到本地模型：{vlm_path}",
+            }
+
+        raw_url = (url or "").strip().rstrip("/")
+        if not raw_url:
+            return {
+                "ok": False,
+                "backend": norm_backend,
+                "latency_ms": 0.0,
+                "models": [],
+                "selected_model": "",
+                "message": "请先填写 Base URL（例如 http://<IP>:8000/v1）",
+            }
+        if not raw_url.endswith("/v1"):
+            raw_url = f"{raw_url}/v1"
+
+        effective_key = (api_key or "").strip() if api_key else self._remote_api_key()
+        headers = {"Authorization": f"Bearer {effective_key or 'EMPTY'}"}
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)) as client:
+                resp = await client.get(f"{raw_url}/models", headers=headers)
+                latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                resp.raise_for_status()
+                payload = resp.json()
+                raw_models = payload.get("data") if isinstance(payload, dict) else []
+                models = [
+                    str(m["id"])
+                    for m in (raw_models or [])
+                    if isinstance(m, dict) and m.get("id")
+                ]
+                selected = (model or "").strip() or (models[0] if models else "")
+                return {
+                    "ok": True,
+                    "backend": norm_backend,
+                    "latency_ms": latency_ms,
+                    "models": models,
+                    "selected_model": selected,
+                    "message": f"连接成功（{latency_ms} ms），发现 {len(models)} 个模型",
+                }
+        except Exception as exc:
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            return {
+                "ok": False,
+                "backend": norm_backend,
+                "latency_ms": latency_ms,
+                "models": [],
+                "selected_model": "",
+                "message": f"连接失败（{latency_ms} ms）：{exc}",
+            }
+
     async def _resolve_remote_model_async(self) -> str:
         configured = os.environ.get("SKYDIVE_VLM_MODEL", "").strip()
         if configured and configured.lower() != "auto":
@@ -290,8 +579,8 @@ class VLMBrain:
                 return data["vlm"]
         return "mlx-community/Qwen3-VL-4B-Instruct-4bit"
 
-    def _ensure_loaded_on_worker(self) -> None:
-        if self.is_remote:
+    def _ensure_loaded_on_worker(self, force_local: bool = False) -> None:
+        if self.is_remote and not force_local:
             return
         if self._model is None:
             import mlx.core as mx
@@ -1168,7 +1457,7 @@ class VLMBrain:
         return actions[0]
 
     def _decide_mlx_on_worker(self, user_prompt: str, screenshot_path: str | None) -> list[dict[str, Any]]:
-        self._ensure_loaded_on_worker()
+        self._ensure_loaded_on_worker(force_local=True)
         import mlx.core as mx
         from mlx_vlm import generate
         from mlx_vlm.prompt_utils import apply_chat_template

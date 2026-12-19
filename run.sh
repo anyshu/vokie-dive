@@ -9,8 +9,16 @@ if [[ -f "$ROOT_DIR/.env" ]]; then
   set +a
 fi
 
-PY="/opt/homebrew/anaconda3/envs/skydive-mvp/bin/python"
+if [[ -n "${SKYDIVE_PYTHON:-}" ]]; then
+  PY="$SKYDIVE_PYTHON"
+elif [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+  PY="$ROOT_DIR/.venv/bin/python"
+else
+  PY="/opt/homebrew/anaconda3/envs/skydive-mvp/bin/python"
+fi
 HOST_BIN="$ROOT_DIR/macos-host/.build/release/SkydiveHost"
+HOST_PLIST="$ROOT_DIR/macos-host/Info.plist"
+HOST_APP="$ROOT_DIR/macos-host/.build/release/SkydiveHost.app"
 
 HEADLESS=0
 if [[ "${1:-}" == "--headless-services" ]]; then
@@ -18,13 +26,31 @@ if [[ "${1:-}" == "--headless-services" ]]; then
 fi
 
 if [[ ! -x "$PY" ]]; then
-  echo "Missing Conda env python at $PY" >&2
+  echo "Missing Python runtime at $PY (set SKYDIVE_PYTHON or create .venv)" >&2
   exit 1
 fi
 
-if [[ $HEADLESS -eq 0 && ! -x "$HOST_BIN" ]]; then
-  echo "Building SkydiveHost..."
-  (cd "$ROOT_DIR/macos-host" && swift build -c release)
+if [[ $HEADLESS -eq 0 ]]; then
+  NEED_BUILD=0
+  if [[ ! -x "$HOST_BIN" ]]; then
+    NEED_BUILD=1
+  elif [[ -n "$(find "$ROOT_DIR/macos-host/Sources" "$ROOT_DIR/macos-host/Package.swift" "$HOST_PLIST" -newer "$HOST_BIN" -print -quit 2>/dev/null)" ]]; then
+    NEED_BUILD=1
+  fi
+  if [[ $NEED_BUILD -eq 1 ]]; then
+    echo "Building SkydiveHost..."
+    (cd "$ROOT_DIR/macos-host" && swift build -c release)
+  fi
+
+  APP_BIN="$HOST_APP/Contents/MacOS/SkydiveHost"
+  APP_PLIST="$HOST_APP/Contents/Info.plist"
+  if [[ ! -x "$APP_BIN" || "$HOST_BIN" -nt "$APP_BIN" || ! -f "$APP_PLIST" || "$HOST_PLIST" -nt "$APP_PLIST" ]]; then
+    echo "Packaging SkydiveHost.app..."
+    mkdir -p "$HOST_APP/Contents/MacOS"
+    cp "$HOST_BIN" "$APP_BIN"
+    cp "$HOST_PLIST" "$APP_PLIST"
+    codesign --force --deep --sign - "$HOST_APP" >/dev/null 2>&1 || true
+  fi
 fi
 
 JEV_PID=""
@@ -81,6 +107,15 @@ if [[ $HEADLESS -eq 1 ]]; then
   echo "[run.sh] Headless services running. Press Ctrl+C to stop."
   wait "$ORCH_PID"
 else
-  echo "[run.sh] Launching SkydiveHost HUD..."
-  "$HOST_BIN"
+  echo "[run.sh] Launching SkydiveHost.app HUD (log: /tmp/skydive_host.log)..."
+  OPEN_ENV_ARGS=()
+  while IFS='=' read -r k v; do
+    case "$k" in
+      SKYDIVE_*|VOKIE_*|OPENAI_*|PATH)
+        OPEN_ENV_ARGS+=(--env "${k}=${v}")
+        ;;
+    esac
+  done < <(env)
+  : > /tmp/skydive_host.log
+  open -W -n --stdout /tmp/skydive_host.log --stderr /tmp/skydive_host.log "${OPEN_ENV_ARGS[@]}" "$HOST_APP"
 fi

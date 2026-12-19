@@ -1,5 +1,11 @@
 // swift-tools-version: 5.10
+import Foundation
 import PackageDescription
+
+let infoPlistPath = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent("Info.plist")
+    .path
 
 let package = Package(
     name: "SkydiveHost",
@@ -26,6 +32,12 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("ScriptingBridge"),
+                .unsafeFlags([
+                    "-Xlinker", "-sectcreate",
+                    "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist",
+                    "-Xlinker", infoPlistPath,
+                ]),
             ]
         )
     ]

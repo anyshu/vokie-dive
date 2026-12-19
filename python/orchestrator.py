@@ -12,6 +12,7 @@ from typing import Any, AsyncIterator
 import uvicorn
 import websockets
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 import httpx
 import numpy as np
 from PIL import Image
@@ -53,7 +54,13 @@ from turbo_engine import (
     parse_compound_lookup_and_write,
     try_zero_observe_preflight,
 )
-from vlm_brain import VLMBrain
+from settings_ui import SETTINGS_HTML
+from vlm_brain import (
+    VLMBrain,
+    load_vlm_profiles,
+    sanitize_vlm_profiles_for_ui,
+    save_vlm_profiles,
+)
 
 app = FastAPI(title="Skydive MVP Orchestrator")
 brain = VLMBrain()
@@ -246,6 +253,8 @@ def snapshot_dict() -> dict[str, Any]:
         "jev_connected": state.jev_ws is not None,
         "host_connected": state.host_ws is not None,
         "vlm_backend": brain.backend,
+        "vlm_url": brain.get_config_snapshot().get("url", ""),
+        "vlm_model": brain.get_config_snapshot().get("model", ""),
         "voice_engine": state.voice_engine,
         "speech_prob": state.speech_prob,
         "in_speech": state.in_speech,
@@ -3641,6 +3650,148 @@ async def post_mode(body: ModeBody) -> dict[str, Any]:
         "continuous_execution": state.continuous_execution,
         "voice_engine": state.voice_engine,
     }
+
+
+def _vlm_config_response() -> dict[str, Any]:
+    profiles_data = sanitize_vlm_profiles_for_ui(load_vlm_profiles())
+    return {
+        "ok": True,
+        "config": brain.get_config_snapshot(),
+        "active_id": profiles_data["active_id"],
+        "profiles": profiles_data["profiles"],
+        "voice_engine": state.voice_engine,
+    }
+
+
+@app.get("/settings", response_class=HTMLResponse)
+async def get_settings_page() -> HTMLResponse:
+    return HTMLResponse(content=SETTINGS_HTML)
+
+
+@app.get("/vlm-config")
+async def get_vlm_config() -> dict[str, Any]:
+    return _vlm_config_response()
+
+
+class VLMConfigBody(BaseModel):
+    profile_id: str | None = None
+    profile_name: str | None = None
+    backend: str | None = None
+    url: str = ""
+    model: str = ""
+    api_key: str | None = None
+    save_profile: bool = True
+    activate_only: bool = False
+
+
+@app.post("/vlm-config")
+async def post_vlm_config(body: VLMConfigBody) -> dict[str, Any]:
+    store = load_vlm_profiles()
+    profiles: list[dict[str, Any]] = store["profiles"]
+
+    if body.activate_only:
+        target = next((p for p in profiles if p.get("id") == body.profile_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"未找到预设: {body.profile_id}")
+        try:
+            await brain.apply_config(
+                backend=str(target.get("backend") or "vllm"),
+                url=str(target.get("url") or ""),
+                model=str(target.get("model") or ""),
+                api_key=str(target.get("api_key") or ""),
+                persist_env=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store["active_id"] = str(target["id"])
+        save_vlm_profiles(store)
+        record_trace_event("vlm_config_switch", detail=f"{target.get('name')} ({brain.backend})")
+        asyncio.create_task(brain.aensure_loaded())
+        await broadcast_hud_state(force=True)
+        return _vlm_config_response()
+
+    backend = (body.backend or "").strip().lower()
+    if backend not in ("vllm", "openai", "mlx"):
+        raise HTTPException(status_code=400, detail="backend 必须为 vllm、openai 或 mlx")
+
+    existing = next((p for p in profiles if body.profile_id and p.get("id") == body.profile_id), None)
+    effective_key = body.api_key
+    if effective_key is None and existing is not None:
+        effective_key = str(existing.get("api_key") or "")
+
+    try:
+        await brain.apply_config(
+            backend=backend,
+            url=body.url,
+            model=body.model,
+            api_key=effective_key,
+            persist_env=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if body.save_profile:
+        pid = (body.profile_id or "").strip() or f"vlm-{uuid.uuid4().hex[:8]}"
+        default_name = "本机 MLX" if backend == "mlx" else (body.model.strip() or body.url.strip() or pid)
+        pname = (body.profile_name or "").strip() or (existing.get("name") if existing else default_name)
+        new_entry = {
+            "id": pid,
+            "name": pname,
+            "backend": backend,
+            "url": "" if backend == "mlx" else body.url.strip(),
+            "model": "" if backend == "mlx" else body.model.strip(),
+            "api_key": "" if backend == "mlx" else (effective_key or "").strip(),
+        }
+        if existing is not None:
+            existing.update(new_entry)
+        else:
+            profiles.append(new_entry)
+        store["active_id"] = pid
+        save_vlm_profiles(store)
+
+    record_trace_event("vlm_config_switch", detail=f"{backend} {body.url or '(local mlx)'}")
+    asyncio.create_task(brain.aensure_loaded())
+    await broadcast_hud_state(force=True)
+    return _vlm_config_response()
+
+
+class VLMTestBody(BaseModel):
+    backend: str = "vllm"
+    url: str = ""
+    model: str = ""
+    api_key: str | None = None
+    profile_id: str | None = None
+
+
+@app.post("/vlm-config/test")
+async def post_vlm_config_test(body: VLMTestBody) -> dict[str, Any]:
+    effective_key = body.api_key
+    if not effective_key and body.profile_id:
+        store = load_vlm_profiles()
+        existing = next((p for p in store["profiles"] if p.get("id") == body.profile_id), None)
+        if existing is not None:
+            effective_key = str(existing.get("api_key") or "")
+    return await brain.test_connection(
+        backend=body.backend,
+        url=body.url,
+        model=body.model,
+        api_key=effective_key,
+    )
+
+
+@app.delete("/vlm-config/profiles/{profile_id}")
+async def delete_vlm_profile(profile_id: str) -> dict[str, Any]:
+    if profile_id == "local-mlx":
+        raise HTTPException(status_code=400, detail="内置本机 MLX 预设不可删除")
+    store = load_vlm_profiles()
+    before = len(store["profiles"])
+    store["profiles"] = [p for p in store["profiles"] if p.get("id") != profile_id]
+    if len(store["profiles"]) == before:
+        raise HTTPException(status_code=404, detail=f"未找到预设: {profile_id}")
+    if store["active_id"] == profile_id:
+        store["active_id"] = store["profiles"][0]["id"] if store["profiles"] else ""
+    save_vlm_profiles(store)
+    return _vlm_config_response()
 
 
 @app.get("/voiceprint")

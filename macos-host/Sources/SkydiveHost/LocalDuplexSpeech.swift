@@ -631,9 +631,23 @@ final class AppleLocalDictation: @unchecked Sendable {
     private var emittedAnyFinal = false
     private var activeReport: (@Sendable (String, Bool) -> Void)?
 
+    /// Resolves the user's real speech locale without being skewed by an `.app`
+    /// bundle's `CFBundleDevelopmentRegion` when `.lproj` folders are absent.
+    static func preferredSpeechLocale() -> Locale {
+        if let override = ProcessInfo.processInfo.environment["SKYDIVE_SPEECH_LOCALE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return Locale(identifier: override)
+        }
+        if let preferred = Locale.preferredLanguages.first, !preferred.isEmpty {
+            return Locale(identifier: preferred)
+        }
+        return Locale.current
+    }
+
     static func prewarm() {
         LocalSpeechContextCatalog.warm()
-        let currentID = Locale.current.identifier
+        let currentID = preferredSpeechLocale().identifier
         let alreadyWarm = cacheLock.withLock {
             if let warmCache, warmCache.localeID == currentID,
                ProcessInfo.processInfo.systemUptime - warmCache.timestamp < 60 {
@@ -663,14 +677,27 @@ final class AppleLocalDictation: @unchecked Sendable {
     }
 
     private static func resolveLocaleAndFormat() async -> (Locale, AVAudioFormat)? {
-        let currentID = Locale.current.identifier
+        let targetLocale = preferredSpeechLocale()
+        let currentID = targetLocale.identifier
         if let cached = cacheLock.withLock({ warmCache }),
            cached.localeID == currentID,
            ProcessInfo.processInfo.systemUptime - cached.timestamp < 60 {
             return (cached.locale, cached.format)
         }
-        guard let locale = await DictationTranscriber.supportedLocale(equivalentTo: Locale.current),
-              await DictationTranscriber.installedLocales.contains(where: { $0.identifier == locale.identifier }) else {
+        let installed = await DictationTranscriber.installedLocales
+        var resolvedLocale = await DictationTranscriber.supportedLocale(equivalentTo: targetLocale)
+        if resolvedLocale == nil || !installed.contains(where: { $0.identifier == resolvedLocale!.identifier }) {
+            // Fallback: try other preferred languages in order before giving up
+            for lang in Locale.preferredLanguages {
+                if let cand = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: lang)),
+                   installed.contains(where: { $0.identifier == cand.identifier }) {
+                    resolvedLocale = cand
+                    break
+                }
+            }
+        }
+        guard let locale = resolvedLocale,
+              installed.contains(where: { $0.identifier == locale.identifier }) else {
             return nil
         }
         let probe = DictationTranscriber(locale: locale, preset: .progressiveShortDictation)
@@ -1000,7 +1027,20 @@ final class LocalFullDuplexAsrManager: @unchecked Sendable {
     }
 
     private func startSFSpeechFallback(deviceName: String, generation: Int) {
-        let recognizer = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+        let preferredLocale: Locale = {
+            if let override = ProcessInfo.processInfo.environment["SKYDIVE_SPEECH_LOCALE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !override.isEmpty {
+                return Locale(identifier: override)
+            }
+            if let lang = Locale.preferredLanguages.first, !lang.isEmpty {
+                return Locale(identifier: lang)
+            }
+            return Locale.current
+        }()
+        let recognizer = SFSpeechRecognizer(locale: preferredLocale)
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+            ?? SFSpeechRecognizer(locale: Locale.current)
         guard let recognizer, recognizer.isAvailable else {
             onStatusChange?("本机语音识别不可用（请检查系统语音识别权限与语言包）")
             return
