@@ -24,8 +24,6 @@ from browser_bridge import (
     get_active_browser_url,
     get_browser_dom_snapshot,
     is_supported_browser,
-    is_youtube_watch_url,
-    parse_play_first_video_intent,
     parse_playback_intent,
     parse_video_seek_intent,
     set_active_browser_url,
@@ -330,7 +328,6 @@ def _infer_recent_browser_app(
             if (
                 parse_playback_intent(last_inst) is not None
                 or parse_video_seek_intent(last_inst) is not None
-                or parse_play_first_video_intent(last_inst)
                 or any(tok in last_sum for tok in ("播放", "跳转", "已打开"))
             ):
                 return ctx_app
@@ -1132,8 +1129,6 @@ def format_step_label(step_idx: int, action_obj: dict[str, Any]) -> str:
             return f"Step {step_idx}: 浏览器暂停播放"
         if op == "play":
             return f"Step {step_idx}: 浏览器继续播放"
-        if op == "play_first_video":
-            return f"Step {step_idx}: 浏览器打开第一条视频"
         return f"Step {step_idx}: 浏览器媒体控制 ({op})"
     if act == "click_id":
         return f"Step {step_idx}: 点击 #{action_obj.get('id', '?')}"
@@ -1929,20 +1924,6 @@ async def task_runner_loop() -> None:
                     _update_browser_context(browser_app, str(out.get("url") or url), preferred_pid)
                 return out
 
-            async def _bridge_find_first_video(browser_app: str, preferred_pid: int = 0) -> dict[str, Any]:
-                if "browser_control" in state.host_capabilities:
-                    try:
-                        resp = await host_rpc(
-                            "browser_control",
-                            {"op": "find_first_video", "app": browser_app, "pid": preferred_pid},
-                            timeout=2.5,
-                        )
-                        res = resp.get("result", resp) if isinstance(resp, dict) else None
-                        return res if isinstance(res, dict) else {"ok": False, "error": "invalid_response"}
-                    except Exception as exc:
-                        return {"ok": False, "error": str(exc)}
-                return {"ok": False, "error": "unsupported"}
-
             async def _bridge_exec_js(browser_app: str, js: str, preferred_pid: int = 0) -> dict[str, Any]:
                 if "browser_control" in state.host_capabilities:
                     try:
@@ -1989,9 +1970,6 @@ async def task_runner_loop() -> None:
                 async def _url_set(app: str, target_url: str) -> dict[str, Any]:
                     return await _bridge_set_url(app, target_url, preferred_pid=preferred_pid)
 
-                async def _find_first_video(app: str) -> dict[str, Any]:
-                    return await _bridge_find_first_video(app, preferred_pid=preferred_pid)
-
                 res = await execute_browser_media_action_async(
                     browser_app,
                     active_url,
@@ -2000,12 +1978,9 @@ async def task_runner_loop() -> None:
                     delta=delta,
                     js_executor_async=_js_exec,
                     url_setter_async=_url_set,
-                    first_video_finder_async=_find_first_video,
                 )
                 if res.get("method") == "browser_url_seek" and res.get("needs_reload_settle"):
                     await asyncio.sleep(2.2)
-                elif res.get("method") == "browser_ax_dom" and res.get("needs_reload_settle"):
-                    await asyncio.sleep(2.0)
                 elif res.get("method") == "browser_hotkey_fallback" and res.get("hotkey"):
                     try:
                         if browser_app and canonical_browser_app(last_frontmost_app) != browser_app:
@@ -2174,40 +2149,6 @@ async def task_runner_loop() -> None:
                             }
                         )
                         return await _complete_preflight_done(str(pb_res.get("summary", "已执行播放控制")), target_inst)
-
-                if parse_play_first_video_intent(target_inst) and hint_browser and active_url and not is_youtube_watch_url(active_url):
-                    pv_action = {"action": "browser_media", "op": "play_first_video"}
-                    task.current_step = step_idx
-                    if step_idx == 1:
-                        task.observe_ms = 0
-                    task.step_text = format_step_label(step_idx, pv_action)
-                    await broadcast_hud_state(force=True)
-                    if not ttfa_recorded:
-                        task.ttfa_ms = max(0, int((time.monotonic() - t_task_start) * 1000))
-                        ttfa_recorded = True
-                    t_exec0 = time.monotonic()
-                    pv_res = await _run_browser_media_action(pv_action, hint_browser, active_url, preferred_pid=preflight_pid)
-                    if not pv_res.get("ok") and pv_res.get("fallback_vlm"):
-                        await asyncio.sleep(1.2)
-                        pv_res = await _run_browser_media_action(pv_action, hint_browser, active_url, preferred_pid=preflight_pid)
-                    task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
-                    if pv_res.get("ok"):
-                        state.prefetched_obs = None
-                        last_frontmost_app = hint_browser
-                        task.fast_hits += 1
-                        for tag in ("zero_observe", "browser_native"):
-                            if tag not in task.accel_tags:
-                                task.accel_tags.append(tag)
-                        history.append(
-                            {
-                                "step": step_idx,
-                                "action": pv_action,
-                                "result": pv_res,
-                                "ui_elements": last_ui_elements,
-                            }
-                        )
-                        return await _complete_preflight_done(str(pv_res.get("summary", "已打开第一条视频")), target_inst)
-                    return False
 
                 matched_inst = target_inst
                 preflight = try_zero_observe_preflight(

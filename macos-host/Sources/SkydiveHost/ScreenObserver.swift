@@ -16,6 +16,29 @@ struct UIElement: Codable, Sendable {
     let y: Int           // 0..1000 center Y relative to captureRect
     let w: Int           // 0..1000 width relative to captureRect
     let h: Int           // 0..1000 height relative to captureRect
+    let href: String?
+
+    init(
+        id: Int,
+        source: String,
+        role: String,
+        text: String,
+        x: Int,
+        y: Int,
+        w: Int,
+        h: Int,
+        href: String? = nil
+    ) {
+        self.id = id
+        self.source = source
+        self.role = role
+        self.text = text
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.href = href
+    }
 }
 
 struct ObservationResult: Codable {
@@ -898,6 +921,64 @@ final class ScreenObserver: @unchecked Sendable {
         return (false, label)
     }
 
+    static func compactHref(_ rawURL: String) -> String? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("javascript:") || lower.hasPrefix("about:") {
+            return nil
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        let essentialKeys: Set<String> = ["v", "q", "search_query", "keyword", "t", "list"]
+        let keptItems = (components.queryItems ?? []).filter {
+            essentialKeys.contains($0.name) && !($0.value ?? "").isEmpty
+        }
+        let path = components.path
+        if (path.isEmpty || path == "/") && keptItems.isEmpty {
+            return String(trimmed.prefix(48))
+        }
+        var result = path.isEmpty ? "/" : path
+        if !keptItems.isEmpty {
+            var queryComp = URLComponents()
+            queryComp.queryItems = keptItems
+            if let encodedQuery = queryComp.percentEncodedQuery, !encodedQuery.isEmpty {
+                result += "?\(encodedQuery)"
+            }
+        }
+        return String(result.prefix(48))
+    }
+
+    private static func isVideoWatchHref(_ href: String?) -> Bool {
+        guard let href = href?.trimmingCharacters(in: .whitespacesAndNewlines), !href.isEmpty else {
+            return false
+        }
+        if BrowserBridge.isVideoWatchURL(href) {
+            return true
+        }
+        return href.hasPrefix("/watch?v=") || href.hasPrefix("/video/")
+    }
+
+    private static func viewportPriority(_ el: UIElement) -> Int {
+        if el.role == "input" || el.role == "search" {
+            return 0
+        }
+        let hasHref = !(el.href?.isEmpty ?? true)
+        if el.role == "link" && hasHref {
+            if isVideoWatchHref(el.href) {
+                return el.x >= 180 ? 1 : 2
+            }
+            return el.x >= 180 ? 2 : 4
+        }
+        if el.role != "text" || el.text.count <= 10 {
+            return 3
+        }
+        return 5
+    }
+
     private func axRoleShort(_ role: String) -> String? {
         switch role {
         case "AXButton": return "button"
@@ -1120,6 +1201,18 @@ final class ScreenObserver: @unchecked Sendable {
                             && ((normW <= 22 && normH >= 260) || (normH <= 14 && normW >= 320))
                         // Skip giant unlabeled rows, scrollbar slivers & verbose non-interactive static blocks
                         if !(shortRole == "row" && clipped.isEmpty && (normW > 650 || normH > 180)) && !skipStaticText && !isScrollbarSliver {
+                            var linkHref: String? = nil
+                            if shortRole == "link" {
+                                var urlRef: CFTypeRef?
+                                if AXUIElementCopyAttributeValue(current, "AXURL" as CFString, &urlRef) == .success,
+                                   let val = urlRef {
+                                    if let u = val as? URL {
+                                        linkHref = Self.compactHref(u.absoluteString)
+                                    } else if let s = val as? String {
+                                        linkHref = Self.compactHref(s)
+                                    }
+                                }
+                            }
                             let el = UIElement(
                                 id: 0,
                                 source: "ax",
@@ -1128,7 +1221,8 @@ final class ScreenObserver: @unchecked Sendable {
                                 x: normX,
                                 y: normY,
                                 w: normW,
-                                h: normH
+                                h: normH,
+                                href: linkHref
                             )
                             rawAX.append((element: el, ref: current))
                         }
@@ -1300,11 +1394,18 @@ final class ScreenObserver: @unchecked Sendable {
             }
             let selectedViewport: [(element: UIElement, ref: AXUIElement?)]
             if viewportOrInput.count > vpCount {
-                let vpPrimary = viewportOrInput.filter { $0.element.role != "text" || $0.element.text.count <= 10 }
-                let vpSecondary = viewportOrInput.filter { $0.element.role == "text" && $0.element.text.count > 10 }
-                let primaryTake = min(vpPrimary.count, vpCount)
-                let secondaryTake = min(vpSecondary.count, vpCount - primaryTake)
-                selectedViewport = Array(vpPrimary.prefix(primaryTake)) + Array(vpSecondary.prefix(secondaryTake))
+                var buckets: [[(element: UIElement, ref: AXUIElement?)]] = Array(repeating: [], count: 6)
+                for item in viewportOrInput {
+                    buckets[Self.viewportPriority(item.element)].append(item)
+                }
+                var picked: [(element: UIElement, ref: AXUIElement?)] = []
+                picked.reserveCapacity(vpCount)
+                for bucket in buckets {
+                    let need = vpCount - picked.count
+                    if need <= 0 { break }
+                    picked.append(contentsOf: bucket.prefix(need))
+                }
+                selectedViewport = picked
             } else {
                 selectedViewport = viewportOrInput
             }
@@ -1325,7 +1426,8 @@ final class ScreenObserver: @unchecked Sendable {
                 x: el.x,
                 y: el.y,
                 w: el.w,
-                h: el.h
+                h: el.h,
+                href: el.href
             ))
             if let r = item.ref {
                 finalRefs[newID] = r
@@ -1418,7 +1520,8 @@ final class ScreenObserver: @unchecked Sendable {
                     x: el.x,
                     y: el.y,
                     w: el.w,
-                    h: el.h
+                    h: el.h,
+                    href: el.href
                 )
             }
         }
@@ -1456,7 +1559,8 @@ final class ScreenObserver: @unchecked Sendable {
                         x: old.x,
                         y: old.y,
                         w: old.w,
-                        h: old.h
+                        h: old.h,
+                        href: old.href
                     )
                 }
             } else {
@@ -1497,7 +1601,8 @@ final class ScreenObserver: @unchecked Sendable {
                         x: old.x,
                         y: old.y,
                         w: old.w,
-                        h: old.h
+                        h: old.h,
+                        href: old.href
                     )
                 }
             } else {

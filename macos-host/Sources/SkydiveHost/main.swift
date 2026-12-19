@@ -668,6 +668,8 @@ func runSelfTest() -> Never {
             && BrowserBridge.isVideoWatchURL("https://www.bilibili.com/video/BV1xx411c7mD") == true
             && BrowserBridge.isVideoWatchURL("https://www.youtube.com/@DonaldJTrumpforPresident") == false
             && BrowserBridge.isVideoWatchURL("https://www.youtube.com/results?search_query=test") == false
+            && ScreenObserver.compactHref("https://www.youtube.com/watch?v=abc123&pp=xyz") == "/watch?v=abc123"
+            && ScreenObserver.compactHref("https://www.youtube.com/@DonaldJTrumpforPresident") == "/@DonaldJTrumpforPresident"
 
         let report: [String: Any] = [
             "permissions": [

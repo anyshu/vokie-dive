@@ -62,7 +62,7 @@ You may output ONE action object, OR a micro-batch {"actions": [action1, action2
 Allowed actions:
 - {"action": "open_app", "name": "Antigravity"}
 - {"action": "open_url", "url": "https://..."}
-- {"action": "browser_media", "op": "seek", "seconds": 300} (or "op": "pause" / "play" / "play_first_video"; browser-native DOM/URL video control)
+- {"action": "browser_media", "op": "seek", "seconds": 300} (or "op": "pause" / "play"; browser-native DOM/URL video control)
 - {"action": "click_id", "id": 12, "count": 1}
 - {"action": "hover", "id": 12}                                      (or {"action": "hover", "x": 400, "y": 300}; reveals hover-only buttons like play icons on song rows)
 - {"action": "right_click", "id": 12}                                (or {"action": "right_click", "x": 400, "y": 300})
@@ -88,7 +88,8 @@ Rules:
 - When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.
 - On a video watch page (e.g. YouTube/Bilibili) where the player is black/paused with a centered play icon ▶, click the exact center of the ▶ button OR press {"action": "hotkey", "keys": ["space"]} / ["k"] instead of clicking blank dark areas. Never repeat tiny +/-25px coordinate nudges on an unresponsive region.
 - On video search results, click an actual video thumbnail/title (rectangular preview with duration timestamp like 12:34), NOT a channel avatar/profile card or Subscribe button.
-- On browser video search/listing pages (e.g. Active URL contains /results or /search), prefer {"action": "browser_media", "op": "play_first_video"} FIRST to open the first real video cleanly (skipping channel cards); ONLY use browser_media seek/pause/play AFTER Active URL is an actual video watch page (e.g. /watch or /video/). If browser_media returns fallback_vlm: true, fall back to visual clicks or keyboard shortcuts.
+- When browser link elements include a target path (-> /watch?v=..., -> /@channel, -> /video/...), inspect the target path to choose the exact kind of link requested — for playing a video, pick an actual video link (-> /watch?v=... or -> /video/...) and NEVER click a channel profile (-> /@...).
+- On browser video watch pages (where Active URL is /watch or /video/), prefer browser_media for timestamp seeking (seconds) or pausing/resuming playback; if it returns fallback_vlm: true, fall back to visual player controls or keyboard shortcuts.
 - When user asks to show/guide/point out where something is ("在哪", "指给我看", "教我怎么", "先别点"), output {"actions": [{"action": "annotate", "id": <id>, "label": "..."}, {"action": "done", "summary": "已标出位置"}]}.
 - When user asks a question about what is currently on screen without requesting any click/input (e.g. "现在是在暂停吗", "这是哪一集"), answer directly without clicking: {"action": "done", "summary": "<简洁中文回答>", "speak": true}.
 - If the utterance is obvious unrelated background chatter with no desktop control or screen-Q&A intent, output {"action": "done", "summary": "ignored_chatter", "ignored": true} without opening apps or clicking.
@@ -454,10 +455,12 @@ class VLMBrain:
             role = role.lower() or "text"
             x = el.get("x", 0)
             y = el.get("y", 0)
+            href = str(el.get("href") or "").replace("\n", " ").strip()[:48]
+            suffix = f" -> {href}" if href else ""
             if t:
-                lines.append(f'[{el_id}] {role} "{t}" @({x},{y})')
+                lines.append(f'[{el_id}] {role} "{t}" @({x},{y}){suffix}')
             else:
-                lines.append(f"[{el_id}] {role} @({x},{y})")
+                lines.append(f"[{el_id}] {role} @({x},{y}){suffix}")
         return "\n".join(lines) if lines else "(no UI elements)"
 
     @staticmethod
