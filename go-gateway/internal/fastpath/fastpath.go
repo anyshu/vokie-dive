@@ -300,6 +300,24 @@ func (e *Engine) DeleteSkill(app, goal string) {
 	delete(e.skills, skillKey(app, goal))
 }
 
+// UtteranceMentionsApp reports whether utterance mentions canonicalApp or any of its aliases (case-insensitive).
+func UtteranceMentionsApp(utterance, canonicalApp string) bool {
+	u := strings.ToLower(strings.TrimSpace(utterance))
+	canon := strings.ToLower(strings.TrimSpace(canonicalApp))
+	if u == "" || canon == "" {
+		return false
+	}
+	if strings.Contains(u, canon) {
+		return true
+	}
+	for alias, mapped := range AppAliases {
+		if strings.EqualFold(mapped, canonicalApp) && strings.Contains(u, strings.ToLower(alias)) {
+			return true
+		}
+	}
+	return false
+}
+
 func skillKey(app, goal string) string {
 	return strings.ToLower(strings.TrimSpace(app)) + "::" + strings.ToLower(strings.TrimSpace(goal))
 }

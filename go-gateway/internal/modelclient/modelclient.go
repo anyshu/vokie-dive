@@ -39,13 +39,13 @@ const LiveDirectorSystemPrompt = `你是 Vokie Dive 的实时多模态会话总�
 const ComposerSystemPrompt = `你是 Vokie Dive 的长文写作与划词改写引擎 (Composer)。只输出改写或创作后的最终正文文本，不要加引号、不要解释、不要客套。`
 
 const VisualActorSystemPrompt = `你是 Vokie Dive 的视觉 GUI 操作执行器 (Visual Actor)。根据当前无遮挡屏幕截图与元素坐标表，输出单个严格 JSON 动作对象：
-{"action":"click|click_id|type_text|hotkey|scroll|annotate|done","id":0,"x":500,"y":500,"text":"","keys":[],"label":"","style":"circle|box|arrow_callout","step_badge":"","summary":""}
+{"action":"click|click_id|click_sequence|type_text|hotkey|scroll|annotate|done","id":0,"ids":[],"x":500,"y":500,"text":"","keys":[],"label":"","style":"circle|box|arrow_callout","step_badge":"","summary":""}
 严禁输出任何 Markdown 代码块或多余文字。`
 
 const SemanticGUISystemPrompt = `你是 Vokie Dive 的 AX+OCR 语义 GUI 规划引擎 (Semantic Grounder)。
 当外部像素视觉模型未挂载时，你直接基于结构化桌面语义上下文（frontmost_app、window_title、active_url、ui_elements、ocr_elements、step_history）为目标 (goal) 规划唯一的一步动作。
 只输出严格单行 JSON 对象（不要任何解释或 Markdown 代码块）：
-{"action":"click_id|click_text|click|type_text|hotkey|scroll|scroll_until|browser_control|annotate|done","id":0,"x":500,"y":500,"text":"","keys":[],"direction":"down","query":"","op":"set_url|exec_js|get_dom","url":"","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"","summary":"","high_risk":false,"risk_reason":""}
+{"action":"click_id|click_sequence|click_text|click|open_app|type_text|hotkey|scroll|scroll_until|browser_control|annotate|done","id":0,"ids":[],"name":"","x":500,"y":500,"text":"","keys":[],"direction":"down","query":"","op":"set_url|exec_js|get_dom","url":"","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"","summary":"","high_risk":false,"risk_reason":""}
 
 严格规则：
 1. 若 ui_elements 中存在目标控件，优先输出 click_id 并填精确整数 id（不猜测坐标）。
@@ -54,7 +54,9 @@ const SemanticGUISystemPrompt = `你是 Vokie Dive 的 AX+OCR 语义 GUI 规划�
 4. 若列表里暂未看到目标且需要滚动查找，输出 scroll_until（query 为目标关键词，direction 为 down/up）或 scroll。
 5. 若 guide_only=true，必须输出 action="annotate"（附带目标 id 或 x/y、简洁中文 label、style="arrow_callout"），绝不代点。
 6. 若 step_history 显示目标已完成或无需继续，输出 action="done" 并写简洁 summary。
-7. 若本步动作属于不可逆高危操作（删除、移除、清空、格式化、卸载、支付、付款、转账、购买、发送、提交订单、注销、Cmd+Q），设 high_risk=true 并写 risk_reason；普通打开、查看、点击导出按钮等只读/导航操作保持 high_risk=false。`
+7. 若本步动作属于不可逆高危操作（删除、移除、清空、格式化、卸载、支付、付款、转账、购买、发送、提交订单、注销、Cmd+Q），设 high_risk=true 并写 risk_reason；普通打开、查看、点击导出按钮等只读/导航操作保持 high_risk=false。
+8. 同一窗口内连续点击计算器/数字键盘时，优先使用 click_sequence 传入完整有序 ids 数组（多位数的每一位数字必须完整包含，例如 100 -> [id(1),id(0),id(0)]、50 -> [id(5),id(0)]、20 -> [id(2),id(0)]，严禁漏掉 0），并在下一步核对 ocr_elements 显示区数值与预期一致后才输出 done。
+9. 若 goal 要求打开的应用并非当前 frontmost_app，先输出 {"action":"open_app","name":"应用名"}。`
 
 var ErrOpenAIOfficialBlocked = errors.New("forbidden_openai_official_endpoint: calls to openai.com are strictly banned")
 var ErrUnusableVisualModel = errors.New("unusable_visual_model: qwen3-vl is known broken/disabled; use AX+OCR semantic mode or connect external Visual Actor module")

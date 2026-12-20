@@ -68,6 +68,14 @@ func (g *Guardrail) ShouldAbortMicroBatch(changedTiles int, popupEvent bool) (bo
 
 // CheckRepeatBreaker trips after 3 identical consecutive mutating actions.
 func (g *Guardrail) CheckRepeatBreaker(signature string) (tripped bool, count int) {
+	return g.CheckRepeatBreakerWithLimit(signature, 3)
+}
+
+// CheckRepeatBreakerWithLimit trips after limit identical consecutive mutating actions.
+func (g *Guardrail) CheckRepeatBreakerWithLimit(signature string, limit int) (tripped bool, count int) {
+	if limit <= 0 {
+		limit = 3
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if signature == "" {
@@ -79,7 +87,7 @@ func (g *Guardrail) CheckRepeatBreaker(signature string) (tripped bool, count in
 		g.lastActionSig = signature
 		g.repeatCount = 1
 	}
-	return g.repeatCount >= 3, g.repeatCount
+	return g.repeatCount >= limit, g.repeatCount
 }
 
 func (g *Guardrail) ResetRepeat() {
@@ -230,6 +238,17 @@ func (g *Guardrail) clearPendingLocked() {
 
 // ClassifyHighRiskAction detects irreversible or destructive GUI actions requiring explicit user confirmation.
 func ClassifyHighRiskAction(action map[string]any, elements []protocol.UIElement, goal string) (bool, string) {
+	return ClassifyHighRiskActionForApp(action, elements, goal, "")
+}
+
+func isCalculatorAppName(app string) bool {
+	l := strings.ToLower(strings.TrimSpace(app))
+	return l == "计算器" || l == "calculator" || strings.Contains(l, "calculator") || strings.Contains(l, "计算器")
+}
+
+// ClassifyHighRiskActionForApp detects irreversible or destructive GUI actions requiring explicit user confirmation,
+// applying app-scoped safe exemptions (e.g., Calculator "删除"/"清空" keypad buttons).
+func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIElement, goal, frontmostApp string) (bool, string) {
 	if len(action) == 0 {
 		return false, ""
 	}
@@ -270,24 +289,57 @@ func ClassifyHighRiskAction(action map[string]any, elements []protocol.UIElement
 		}
 	}
 
-	var candidates []string
+	isCalc := isCalculatorAppName(frontmostApp)
+	var targetIDs []int
 	if targetID, ok := extractInt(action["id"]); ok && targetID > 0 {
+		targetIDs = append(targetIDs, targetID)
+	}
+	targetIDs = append(targetIDs, extractIntSlice(action["ids"])...)
+
+	var elementTexts []string
+	if len(targetIDs) > 0 {
+		elMap := make(map[int]string, len(elements))
 		for _, el := range elements {
-			if el.ID == targetID && strings.TrimSpace(el.Text) != "" {
-				candidates = append(candidates, el.Text)
+			if strings.TrimSpace(el.Text) != "" {
+				elMap[el.ID] = el.Text
+			}
+		}
+		for _, tid := range targetIDs {
+			if txt, ok := elMap[tid]; ok {
+				elementTexts = append(elementTexts, txt)
 			}
 		}
 	}
+
+	for _, text := range elementTexts {
+		for _, kw := range highRiskZHKeywords {
+			if isCalc && (kw == "删除" || kw == "清空") {
+				continue
+			}
+			if strings.Contains(text, kw) {
+				return true, "high_risk_keyword: " + kw
+			}
+		}
+		if m := reHighRiskEN.FindStringSubmatch(text); len(m) >= 2 {
+			matched := strings.ToLower(m[1])
+			if isCalc && matched == "delete" && strings.EqualFold(strings.TrimSpace(text), "delete") {
+				continue
+			}
+			return true, "high_risk_keyword: " + matched
+		}
+	}
+
+	var actionAndGoalCandidates []string
 	for _, field := range []string{"text", "query", "label", "js"} {
 		if s, ok := action[field].(string); ok && strings.TrimSpace(s) != "" {
-			candidates = append(candidates, s)
+			actionAndGoalCandidates = append(actionAndGoalCandidates, s)
 		}
 	}
 	if strings.TrimSpace(goal) != "" {
-		candidates = append(candidates, goal)
+		actionAndGoalCandidates = append(actionAndGoalCandidates, goal)
 	}
 
-	for _, text := range candidates {
+	for _, text := range actionAndGoalCandidates {
 		for _, kw := range highRiskZHKeywords {
 			if strings.Contains(text, kw) {
 				return true, "high_risk_keyword: " + kw
@@ -298,6 +350,53 @@ func ClassifyHighRiskAction(action map[string]any, elements []protocol.UIElement
 		}
 	}
 	return false, ""
+}
+
+func extractIntSlice(raw any) []int {
+	switch v := raw.(type) {
+	case []int:
+		out := make([]int, 0, len(v))
+		for _, id := range v {
+			if id > 0 {
+				out = append(out, id)
+			}
+		}
+		return out
+	case []int32:
+		out := make([]int, 0, len(v))
+		for _, id := range v {
+			if id > 0 {
+				out = append(out, int(id))
+			}
+		}
+		return out
+	case []int64:
+		out := make([]int, 0, len(v))
+		for _, id := range v {
+			if id > 0 {
+				out = append(out, int(id))
+			}
+		}
+		return out
+	case []float64:
+		out := make([]int, 0, len(v))
+		for _, id := range v {
+			if int(id) > 0 {
+				out = append(out, int(id))
+			}
+		}
+		return out
+	case []any:
+		out := make([]int, 0, len(v))
+		for _, item := range v {
+			if id, ok := extractInt(item); ok && id > 0 {
+				out = append(out, id)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func extractStringSlice(raw any) []string {

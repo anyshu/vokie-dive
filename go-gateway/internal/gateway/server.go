@@ -398,6 +398,9 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 		if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
 			s.emitRollbackSpeculative(entry, "emergency_stop")
 		}
+		if s.hasHostConn() {
+			_ = s.sendWS(map[string]any{"type": "commit_utterance"})
+		}
 		s.RecordTrace("emergency_stop", reason, nil)
 		s.PushSessionAndHUD()
 
@@ -434,6 +437,9 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 			return
 		}
 		if s.Duplex.ShouldSuppressEcho(text, false) {
+			if isFinal {
+				_ = s.sendWS(map[string]any{"type": "commit_utterance"})
+			}
 			if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
 				s.emitRollbackSpeculative(entry, "echo_suppressed")
 			}
@@ -447,6 +453,7 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 			s.handlePartialASRSpeculation(text)
 			return
 		}
+		_ = s.sendWS(map[string]any{"type": "commit_utterance"})
 		go func() {
 			if s.Guard.HasPendingConfirm() {
 				if handled, _, _ := s.tryResolvePendingConfirm(context.Background(), text); handled {
@@ -600,6 +607,15 @@ func (s *Server) handlePartialASRSpeculation(partial string) {
 	}
 }
 
+func hasPartialCorrectionCue(text string) bool {
+	for _, kw := range []string{"算了", "不对", "别开", "不要开", "不是", "取消", "换成", "改成", "撤销刚才"} {
+		if strings.Contains(text, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) reconcilePartialS1OnFinal(finalText string) {
 	activeApp, hasActive := s.Duplex.ActivePartialApp()
 	if !hasActive {
@@ -613,6 +629,11 @@ func (s *Server) reconcilePartialS1OnFinal(finalText string) {
 				return
 			}
 		}
+	}
+	if !hasPartialCorrectionCue(finalText) && fastpath.UtteranceMentionsApp(finalText, activeApp) {
+		_, _ = s.Duplex.ClearActivePartialS1()
+		s.RecordTrace("partial_s1_retained_compound", finalText, map[string]any{"app": activeApp})
+		return
 	}
 	if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
 		s.Kernel.BumpEpoch("partial_s1_diverged")
@@ -962,7 +983,7 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 					s.dispatchExecute(ctx, epoch, "", duplex.ClassifySpeculativeTier(fp.Action), fp.Action)
 				}
 			} else if dispatchToHost {
-				detail, ms, usedModel, loopErr := s.runMultiStepGUILoop(ctx, epoch, dec.Goal, false, 6)
+				detail, ms, usedModel, loopErr := s.runMultiStepGUILoopWithUtterance(ctx, epoch, dec.Goal, effectiveUtterance, false, 12)
 				task.LatencyMs += ms
 				if usedModel != "" {
 					task.Model = dec.SourceModel + "+" + usedModel
@@ -980,7 +1001,7 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 	case protocol.IntentGUIGrounding, protocol.IntentScreenGuideOrQA:
 		guideOnly := dec.Intent == protocol.IntentScreenGuideOrQA
 		if dispatchToHost {
-			detail, ms, usedModel, loopErr := s.runMultiStepGUILoop(ctx, epoch, dec.Goal, guideOnly, 8)
+			detail, ms, usedModel, loopErr := s.runMultiStepGUILoopWithUtterance(ctx, epoch, dec.Goal, effectiveUtterance, guideOnly, 16)
 			task.LatencyMs += ms
 			if usedModel != "" {
 				task.Model = dec.SourceModel + "+" + usedModel
@@ -1012,11 +1033,12 @@ func (s *Server) hasHostConn() bool {
 // runMultiStepGUILoop executes a bounded closed-loop ReAct cycle (observe -> plan -> guard -> execute)
 // using external Visual Actor when VisualReady() is true, or AX+OCR Semantic Grounder (qwen4-35b-a3b) on standby.
 func (s *Server) runMultiStepGUILoop(ctx context.Context, epoch uint64, goal string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
+	return s.runMultiStepGUILoopWithUtterance(ctx, epoch, goal, "", guideOnly, maxSteps)
+}
+
+func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uint64, goal, rawUtterance string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
 	if maxSteps <= 0 {
-		maxSteps = 8
-	}
-	if s.Router == nil {
-		return "", 0, "", errors.New("model_router_unconfigured")
+		maxSteps = 12
 	}
 
 	snap := s.Kernel.Snapshot()
@@ -1043,18 +1065,19 @@ func (s *Server) runMultiStepGUILoop(ctx context.Context, epoch uint64, goal str
 	}
 
 	s.Guard.ResetRepeat()
+	s.Guard.ConsumePopupAbort()
 	var stepHistory []string
 	var executedSteps int
 	var lastSingleAction map[string]any
 	var lastWasHighRisk bool
+	calcFastExecuted := false
 
 	for step := 1; step <= maxSteps; step++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "cancelled", totalMs, modelUsed, ctxErr
 		}
-		if abort, reason := s.Guard.ShouldAbortMicroBatch(0, false); abort {
-			s.RecordTrace("react_aborted", reason, map[string]any{"step": step})
-			return "aborted: " + reason, totalMs, modelUsed, nil
+		if s.Guard.ConsumePopupAbort() {
+			s.RecordTrace("popup_reobserve", "re-observing after popup/menu event", map[string]any{"step": step})
 		}
 
 		// Observe latest screen state
@@ -1090,6 +1113,97 @@ func (s *Server) runMultiStepGUILoop(ctx context.Context, epoch uint64, goal str
 		}
 		if obs.FrontmostPID == 0 {
 			obs.FrontmostPID = osCtx.FrontmostPID
+		}
+
+		if !guideOnly && executedSteps == 0 && !fastpath.IsCalculatorApp(obs.FrontmostApp) && (fastpath.WantsCalculatorApp(goal) || fastpath.WantsCalculatorApp(rawUtterance)) {
+			openAct := map[string]any{"action": "open_app", "name": "Calculator", "wait_settle": true}
+			outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, openAct, step, maxSteps)
+			if outcome.highRiskArmed {
+				lastWasHighRisk = true
+			}
+			if outcome.repeatTripped {
+				return "repeat_breaker_tripped: " + outcome.repeatSig, totalMs, modelUsed, nil
+			}
+			if outcome.dryRunPreviewed {
+				return fmt.Sprintf("dry_run_preview(open_app): %s", outcome.repeatSig), totalMs, modelUsed, nil
+			}
+			if outcome.highRiskCancelled {
+				return "cancelled_high_risk", totalMs, modelUsed, nil
+			}
+			executedSteps++
+			lastSingleAction = openAct
+			stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=open_app name=Calculator ok=%v detail=%s", step, outcome.stepOK, outcome.stepDetail))
+			continue
+		}
+
+		if !guideOnly && !calcFastExecuted && fastpath.IsCalculatorApp(obs.FrontmostApp) {
+			plan, ok := fastpath.CompileCalculatorSequence(goal, obs.FrontmostApp, obs.UIElements)
+			if !ok && strings.TrimSpace(rawUtterance) != "" {
+				plan, ok = fastpath.CompileCalculatorSequence(rawUtterance, obs.FrontmostApp, obs.UIElements)
+			}
+			if ok {
+				calcFastExecuted = true
+				seqAct := map[string]any{
+					"action":      "click_sequence",
+					"ids":         plan.ButtonIDs,
+					"wait_settle": true,
+				}
+				outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, seqAct, step, maxSteps)
+				if outcome.highRiskArmed {
+					lastWasHighRisk = true
+				}
+				if outcome.repeatTripped {
+					return "repeat_breaker_tripped: " + outcome.repeatSig, totalMs, modelUsed, nil
+				}
+				if outcome.dryRunPreviewed {
+					return fmt.Sprintf("dry_run_preview(click_sequence): %s", outcome.repeatSig), totalMs, modelUsed, nil
+				}
+				if outcome.highRiskCancelled {
+					return "cancelled_high_risk", totalMs, modelUsed, nil
+				}
+				if outcome.stepOK {
+					if plan.ClearOnly {
+						return "计算器已清零 (AC)", totalMs, "calc-deterministic-ax", nil
+					}
+					if !s.hasHostConn() || plan.Expected == "" {
+						return fmt.Sprintf("已完成计算: %s = %s", plan.Expression, plan.Expected), totalMs, "calc-deterministic-ax", nil
+					}
+					var verifyObs protocol.ObservationResponse
+					if vResp, vErr := s.HostRPC(ctx, map[string]any{
+						"type":               "observe_request",
+						"epoch":              epoch,
+						"som_mode":           "clean",
+						"region_union_popup": true,
+					}, 4*time.Second); vErr == nil {
+						if b, mErr := json.Marshal(vResp); mErr == nil {
+							_ = json.Unmarshal(b, &verifyObs)
+						}
+					}
+					var observedTexts []string
+					for _, el := range verifyObs.OCRElements {
+						norm := normalizeCalcDisplay(el.Text)
+						if norm != "" {
+							observedTexts = append(observedTexts, norm)
+						}
+						if norm == plan.Expected {
+							return fmt.Sprintf("已完成计算: %s = %s (display_verified)", plan.Expression, plan.Expected), totalMs, "calc-deterministic-ax", nil
+						}
+					}
+					executedSteps++
+					lastSingleAction = seqAct
+					stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=click_sequence expr=%s expected=%s observed_ocr=%v ok=true detail=%s",
+						step, plan.Expression, plan.Expected, observedTexts, outcome.stepDetail))
+					continue
+				}
+				executedSteps++
+				lastSingleAction = seqAct
+				stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=click_sequence ok=false detail=%s", step, outcome.stepDetail))
+				continue
+			}
+		}
+
+		if s.Router == nil {
+			return "", 0, "", errors.New("model_router_unconfigured")
 		}
 
 		// Plan next step
@@ -1275,17 +1389,21 @@ func (s *Server) guardAndExecuteGUIStep(
 	act map[string]any,
 	step, maxSteps int,
 ) guardedStepOutcome {
-	actName, _ := act["action"].(string)
-	sig := buildActionSignature(act)
-	if tripped, cnt := s.Guard.CheckRepeatBreaker(sig); tripped {
-		s.RecordTrace("repeat_breaker", fmt.Sprintf("tripped after %d repeats: %s", cnt, sig), nil)
-		return guardedStepOutcome{repeatTripped: true, repeatSig: sig}
-	}
-
 	snap := s.Kernel.Snapshot()
 	allEls := make([]protocol.UIElement, 0, len(obs.UIElements)+len(obs.OCRElements))
 	allEls = append(allEls, obs.UIElements...)
 	allEls = append(allEls, obs.OCRElements...)
+
+	actName, _ := act["action"].(string)
+	sig := buildActionSignature(act)
+	repeatLimit := 3
+	if isSingleDigitClickID(act, allEls) {
+		repeatLimit = 6
+	}
+	if tripped, cnt := s.Guard.CheckRepeatBreakerWithLimit(sig, repeatLimit); tripped {
+		s.RecordTrace("repeat_breaker", fmt.Sprintf("tripped after %d repeats: %s", cnt, sig), nil)
+		return guardedStepOutcome{repeatTripped: true, repeatSig: sig}
+	}
 
 	if snap.Working.DryRun {
 		s.sendDryRunPreview(ctx, sessionEpoch, act, allEls)
@@ -1293,7 +1411,7 @@ func (s *Server) guardAndExecuteGUIStep(
 	}
 
 	out := guardedStepOutcome{stepOK: true, stepDetail: actName}
-	if isHighRisk, riskReason := guard.ClassifyHighRiskAction(act, allEls, goal); isHighRisk {
+	if isHighRisk, riskReason := guard.ClassifyHighRiskActionForApp(act, allEls, goal, obs.FrontmostApp); isHighRisk {
 		out.highRiskArmed = true
 		confirmID := s.nextReqID("confirm")
 		desc := fmt.Sprintf("高危操作确认: %s (%s)", goal, riskReason)
@@ -1450,9 +1568,30 @@ func (s *Server) sendDryRunPreview(ctx context.Context, epoch uint64, act map[st
 }
 
 func findPreviewElementMap(act map[string]any, elements []protocol.UIElement) map[string]any {
+	targetIDInt := 0
 	if targetID, ok := extractFloat(act["id"]); ok && int(targetID) > 0 {
+		targetIDInt = int(targetID)
+	} else {
+		switch ids := act["ids"].(type) {
+		case []int:
+			if len(ids) > 0 && ids[0] > 0 {
+				targetIDInt = ids[0]
+			}
+		case []float64:
+			if len(ids) > 0 && int(ids[0]) > 0 {
+				targetIDInt = int(ids[0])
+			}
+		case []any:
+			if len(ids) > 0 {
+				if first, ok := extractFloat(ids[0]); ok && int(first) > 0 {
+					targetIDInt = int(first)
+				}
+			}
+		}
+	}
+	if targetIDInt > 0 {
 		for _, el := range elements {
-			if el.ID == int(targetID) {
+			if el.ID == targetIDInt {
 				return map[string]any{
 					"id":     el.ID,
 					"source": el.Source,
@@ -1500,8 +1639,44 @@ func extractFloat(v any) (float64, bool) {
 }
 
 func buildActionSignature(act map[string]any) string {
-	return fmt.Sprintf("%v|id=%v|x=%v|y=%v|text=%v|keys=%v|op=%v|url=%v|q=%v",
-		act["action"], act["id"], act["x"], act["y"], act["text"], act["keys"], act["op"], act["url"], act["query"])
+	return fmt.Sprintf("%v|id=%v|ids=%v|x=%v|y=%v|text=%v|keys=%v|op=%v|url=%v|q=%v",
+		act["action"], act["id"], act["ids"], act["x"], act["y"], act["text"], act["keys"], act["op"], act["url"], act["query"])
+}
+
+func isSingleDigitClickID(act map[string]any, elements []protocol.UIElement) bool {
+	actName, _ := act["action"].(string)
+	if actName != "click_id" {
+		return false
+	}
+	idFloat, ok := extractFloat(act["id"])
+	if !ok || int(idFloat) <= 0 {
+		return false
+	}
+	targetID := int(idFloat)
+	for _, el := range elements {
+		if el.ID == targetID {
+			t := strings.TrimSpace(el.Text)
+			return len(t) == 1 && t[0] >= '0' && t[0] <= '9'
+		}
+	}
+	return false
+}
+
+func normalizeCalcDisplay(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n', ',', '\u200B', '\u200C', '\u200D', '\u200E', '\u200F', '\uFEFF':
+			return -1
+		default:
+			if r >= '\u202A' && r <= '\u202E' {
+				return -1
+			}
+			if r >= '\u2066' && r <= '\u2069' {
+				return -1
+			}
+			return r
+		}
+	}, s)
 }
 
 func (s *Server) dispatchExecute(ctx context.Context, epoch uint64, txID, tier string, action map[string]any) map[string]any {
@@ -1515,7 +1690,11 @@ func (s *Server) dispatchExecute(ctx context.Context, epoch uint64, txID, tier s
 	if txID != "" {
 		msg["tx_id"] = txID
 	}
-	resp, err := s.HostRPC(ctx, msg, 4*time.Second)
+	rpcTimeout := 4 * time.Second
+	if actName, _ := action["action"].(string); actName == "click_sequence" {
+		rpcTimeout = 8 * time.Second
+	}
+	resp, err := s.HostRPC(ctx, msg, rpcTimeout)
 	if err != nil {
 		s.RecordTrace("execute_rpc_error", err.Error(), nil)
 		return nil
@@ -2087,6 +2266,9 @@ func (s *Server) handleSessionReset(w http.ResponseWriter, r *http.Request) {
 	s.Kernel.ResetMemory(body.ClearPreferences)
 	if body.ClearSkills {
 		s.Fastpath.DeleteSkill("", "")
+	}
+	if s.hasHostConn() {
+		_ = s.sendWS(map[string]any{"type": "commit_utterance"})
 	}
 	s.PushSessionAndHUD()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session": s.Kernel.Snapshot()})

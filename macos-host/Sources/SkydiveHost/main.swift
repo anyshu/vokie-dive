@@ -1260,6 +1260,21 @@ func runSelfTest() -> Never {
             afterSpan: "的说明",
             replacement: "更好的词。"
         ) == "更好的词。"
+        let bidiSanitized = ScreenObserver.sanitizeAXLabel(
+            role: "AXStaticText",
+            subrole: nil,
+            title: nil,
+            desc: nil,
+            placeholder: nil,
+            value: "\u{200E}100\u{200E}-\u{200E}2"
+        ).label == "100-2"
+        let axStaticRetained = ScreenObserver.shared.mergeSeparatedElements(
+            ax: [
+                UIElement(id: 0, source: "ax", role: "button", text: "7", x: 150, y: 500, w: 200, h: 120),
+                UIElement(id: 0, source: "ax", role: "text", text: "80", x: 850, y: 220, w: 120, h: 60)
+            ],
+            ocr: []
+        ).ocrOnly.contains(where: { $0.text == "80" && $0.source == "ax" })
         let axDirectAndUTF16SplicePassed =
             spliceInsert.result == "Hello你好👋🚀世界!" && spliceInsert.newCursorUTF16 == 11
             && spliceReplace.result == "Hello你好🎉AB世界!" && spliceReplace.newCursorUTF16 == 11
@@ -1267,6 +1282,7 @@ func runSelfTest() -> Never {
             && spliceClamp.result == "Hello你好👋世界!X" && spliceClamp.newCursorUTF16 == 13
             && !effTarget.name.isEmpty && effTarget.pid != ownPID
             && punctCase1 && punctCase2 && punctCase3 && punctCase4
+            && bidiSanitized && axStaticRetained
 
         let report: [String: Any] = [
             "permissions": [

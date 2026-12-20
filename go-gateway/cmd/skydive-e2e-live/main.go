@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -186,12 +187,32 @@ func main() {
 	os.Exit(run())
 }
 
+func pickFreePort(preferred int) int {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", preferred))
+	if err == nil {
+		_ = ln.Close()
+		return preferred
+	}
+	ln2, err2 := net.Listen("tcp", "127.0.0.1:0")
+	if err2 != nil {
+		return preferred
+	}
+	defer ln2.Close()
+	if addr, ok := ln2.Addr().(*net.TCPAddr); ok && addr.Port > 0 {
+		return addr.Port
+	}
+	return preferred
+}
+
 func run() int {
 	rootDir := resolveRepoRoot()
+	jevPort := pickFreePort(18761)
+	gwPort := pickFreePort(18762)
+	fmt.Printf("Allocated E2E ports: jev_worker=127.0.0.1:%d skydive-gateway=127.0.0.1:%d\n", jevPort, gwPort)
 	r := &runner{
 		rootDir:    rootDir,
-		jevURL:     "http://127.0.0.1:18761",
-		gwURL:      "http://127.0.0.1:18762",
+		jevURL:     fmt.Sprintf("http://127.0.0.1:%d", jevPort),
+		gwURL:      fmt.Sprintf("http://127.0.0.1:%d", gwPort),
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 	}
 	defer r.cleanup()
@@ -223,20 +244,21 @@ func run() int {
 		return 1
 	}
 
-	// 1. Process 1: python/jev_worker.py (:18761)
+	// 1. Process 1: python/jev_worker.py
 	s1Start := time.Now()
+	jevProcName := fmt.Sprintf("Process1: jev_worker (:%d)", jevPort)
 	jevLog, _ := os.Create(filepath.Join(tempDataDir, "jev_worker.log"))
 	jevCmd := exec.Command(pythonBin, filepath.Join(rootDir, "python", "jev_worker.py"))
 	jevCmd.Dir = rootDir
 	jevCmd.Env = append(os.Environ(),
 		"SKYDIVE_MODELS_JSON="+modelsJSON,
-		"JEV_PORT=18761",
+		"JEV_PORT="+strconv.Itoa(jevPort),
 		"PYTHONUNBUFFERED=1",
 	)
 	jevCmd.Stdout = jevLog
 	jevCmd.Stderr = jevLog
 	if err := jevCmd.Start(); err != nil {
-		r.record("Process1: jev_worker (:18761)", false, s1Start, "start failed: "+err.Error())
+		r.record(jevProcName, false, s1Start, "start failed: "+err.Error())
 		return 1
 	}
 	r.addCleanup(func() {
@@ -278,10 +300,11 @@ func run() int {
 			}
 		}
 	}
-	r.record("Process1: jev_worker (:18761)", jevOK, s1Start, jevMsg)
+	r.record(jevProcName, jevOK, s1Start, jevMsg)
 
-	// 2. Process 2: skydive-gateway (:18762)
+	// 2. Process 2: skydive-gateway
 	s2Start := time.Now()
+	gwProcName := fmt.Sprintf("Process2: skydive-gateway (:%d)", gwPort)
 	gwLog, _ := os.Create(filepath.Join(tempDataDir, "skydive-gateway.log"))
 	gwCmd := exec.Command(filepath.Join(goBinDir, "skydive-gateway"))
 	gwCmd.Dir = rootDir
@@ -289,12 +312,12 @@ func run() int {
 		"SKYDIVE_ENV_PATH="+envPath,
 		"SKYDIVE_JEV_URL="+r.jevURL,
 		"SKYDIVE_DATA_DIR="+tempDataDir,
-		"SKYDIVE_GATEWAY_ADDR=127.0.0.1:18762",
+		fmt.Sprintf("SKYDIVE_GATEWAY_ADDR=127.0.0.1:%d", gwPort),
 	)
 	gwCmd.Stdout = gwLog
 	gwCmd.Stderr = gwLog
 	if err := gwCmd.Start(); err != nil {
-		r.record("Process2: skydive-gateway (:18762)", false, s2Start, "start failed: "+err.Error())
+		r.record(gwProcName, false, s2Start, "start failed: "+err.Error())
 		return 1
 	}
 	r.addCleanup(func() {
@@ -314,7 +337,7 @@ func run() int {
 		}
 		return false, fmt.Sprintf("code=%d raw=%s", code, raw)
 	})
-	r.record("Process2: skydive-gateway (:18762)", gwOK, s2Start, gwMsg)
+	r.record(gwProcName, gwOK, s2Start, gwMsg)
 
 	// 3. Process 3: signed SkydiveHost.app
 	s3Start := time.Now()
@@ -322,7 +345,7 @@ func run() int {
 	hostCmd := exec.Command(hostBin)
 	hostCmd.Dir = rootDir
 	hostCmd.Env = append(os.Environ(),
-		"SKYDIVE_ORCHESTRATOR_WS=ws://127.0.0.1:18762/live/v1",
+		fmt.Sprintf("SKYDIVE_ORCHESTRATOR_WS=ws://127.0.0.1:%d/live/v1", gwPort),
 		"SKYDIVE_MUTE_ON_BOOT=1",
 		"SKYDIVE_VOICE_FEEDBACK=0",
 		"SKYDIVE_SOUND_FEEDBACK=0",
@@ -408,7 +431,7 @@ func run() int {
 	// 6. Real Desktop App E2E 1: Calculator.app
 	s6Start := time.Now()
 	calcOK, calcDetail := r.runCalculatorE2E(hostBin)
-	r.record("Desktop E2E 1: Calculator (7+8=15)", calcOK, s6Start, calcDetail)
+	r.record("Desktop E2E 1: Calculator (4 cases)", calcOK, s6Start, calcDetail)
 
 	// 7. Real Desktop App E2E 2: TextEdit.app 6-turn real document flow
 	s7Start := time.Now()
@@ -421,7 +444,7 @@ func run() int {
 	r.record("Security Negative Checks", secOK, s8Start, secDetail)
 
 	// 9. Summary table
-	fmt.Println("\n==================== VOKIE DIVE v3.2 LIVE E2E SUMMARY ====================")
+	fmt.Println("\n==================== VOKIE DIVE v3.3 LIVE E2E SUMMARY ====================")
 	allPass := true
 	for _, res := range r.results {
 		if res.Status != "PASS" {
@@ -564,6 +587,35 @@ func (r *runner) runMCPChecks(mcpBin string) (bool, string) {
 	return true, "initialize + 7 tools + status(host_connected=true) + set_mode(cursorless=true) + app_notes(add/list/clear)"
 }
 
+func normalizeE2ECalcDisplay(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n', ',', '\u200B', '\u200C', '\u200D', '\u200E', '\u200F', '\uFEFF':
+			return -1
+		default:
+			if r >= '\u202A' && r <= '\u202E' {
+				return -1
+			}
+			if r >= '\u2066' && r <= '\u2069' {
+				return -1
+			}
+			return r
+		}
+	}, s)
+}
+
+func extractOCRTexts(raw map[string]any) []string {
+	items, _ := raw["ocr_elements"].([]any)
+	var out []string
+	for _, it := range items {
+		m, _ := it.(map[string]any)
+		if txt, _ := m["text"].(string); strings.TrimSpace(txt) != "" {
+			out = append(out, txt)
+		}
+	}
+	return out
+}
+
 func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
 	// Ensure Calculator is open
 	_, _, _, _ = r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
@@ -589,25 +641,57 @@ func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
 	if int(uiCount) <= 5 {
 		return false, fmt.Sprintf("capture_mode=%s ui_elements_count=%d (<=5; OS AX elements unavailable, check screen lock / AX permissions)", capMode, int(uiCount))
 	}
+	dumpOCR := extractOCRTexts(dumpRep)
+	if len(dumpOCR) == 0 {
+		return false, fmt.Sprintf("dump-obs Calculator returned empty ocr_elements (capture_mode=%s)", capMode)
+	}
+	for _, txt := range dumpOCR {
+		if strings.ContainsRune(txt, '\u200E') {
+			return false, fmt.Sprintf("dump-obs Calculator ocr_elements still contains U+200E: %q", txt)
+		}
+	}
 
-	// Perform AC + 7 + 8 = via skydive-gateway AX+OCR semantic ReAct (idempotent across repeated runs)
-	code, enqResp, rawEnq, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
-		"instruction": "在计算器里先点击清除键(AC或C)归零，再依次点击 7、加、8、等于",
-		"source":      "e2e",
-	}, 45*time.Second)
-	if err != nil || code != 200 {
-		return false, fmt.Sprintf("enqueue Calculator failed: code=%d err=%v raw=%s", code, err, rawEnq)
+	cases := []struct {
+		instruction string
+		expected    string
+	}{
+		{"在计算器里先点击清除键(AC或C)归零，再依次点击 7、加、8、等于", "15"},
+		{"100 - 20", "80"},
+		{"100 - 50 - 20", "30"},
+		{"计算一千减二百五十加三十五等于几", "785"},
 	}
-	fmt.Printf("  [Calculator /enqueue] %v\n", enqResp)
 
-	_, obs, rawObs, err := r.httpJSON(http.MethodGet, r.gwURL+"/observe", nil, 8*time.Second)
-	if err != nil {
-		return false, "GET /observe failed: " + err.Error()
+	var verified []string
+	for _, tc := range cases {
+		code, enqResp, rawEnq, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+			"instruction": tc.instruction,
+			"source":      "e2e",
+		}, 45*time.Second)
+		if err != nil || code != 200 {
+			return false, fmt.Sprintf("enqueue Calculator %q failed: code=%d err=%v raw=%s", tc.instruction, code, err, rawEnq)
+		}
+		fmt.Printf("  [Calculator /enqueue %q] %v\n", tc.instruction, enqResp)
+
+		time.Sleep(150 * time.Millisecond)
+		_, obs, _, err := r.httpJSON(http.MethodGet, r.gwURL+"/observe", nil, 8*time.Second)
+		if err != nil {
+			return false, "GET /observe failed: " + err.Error()
+		}
+		ocrTexts := extractOCRTexts(obs)
+		matched := false
+		for _, txt := range ocrTexts {
+			if normalizeE2ECalcDisplay(txt) == tc.expected {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false, fmt.Sprintf("Calculator %q expected ocr_elements==%q, got %v", tc.instruction, tc.expected, ocrTexts)
+		}
+		verified = append(verified, tc.expected)
 	}
-	if strings.Contains(rawObs, "15") {
-		return true, fmt.Sprintf("capture_mode=%s ui_elements=%d result_contains=15", capMode, int(uiCount))
-	}
-	return false, fmt.Sprintf("capture_mode=%s ui_elements=%d result missing '15'; observe=%v", capMode, int(uiCount), obs["ocr_elements"])
+
+	return true, fmt.Sprintf("capture_mode=%s ui_elements=%d ocr_verified=%v", capMode, int(uiCount), verified)
 }
 
 func (r *runner) runTextEditE2E(tempDataDir string) (bool, string) {
@@ -632,7 +716,20 @@ func (r *runner) runTextEditE2E(tempDataDir string) (bool, string) {
 	if err := exec.Command("open", "-a", "TextEdit", tempDoc).Run(); err != nil {
 		return false, "open temp TextEdit doc failed: " + err.Error()
 	}
-	time.Sleep(600 * time.Millisecond)
+	_, _ = r.pollUntil(4*time.Second, 150*time.Millisecond, func() (bool, string) {
+		_, sResp, _, sErr := r.httpJSON(http.MethodGet, r.gwURL+"/session", nil, 2*time.Second)
+		if sErr != nil {
+			return false, sErr.Error()
+		}
+		sess, _ := sResp["session"].(map[string]any)
+		osCtx, _ := sess["last_os_context"].(map[string]any)
+		app, _ := osCtx["frontmost_app"].(string)
+		editable, _ := osCtx["is_editable"].(bool)
+		if (strings.Contains(strings.ToLower(app), "textedit") || strings.Contains(app, "文本编辑")) && editable {
+			return true, app
+		}
+		return false, fmt.Sprintf("app=%q editable=%v", app, editable)
+	})
 
 	// Switch to co_writing mode
 	_, _, _, _ = r.httpJSON(http.MethodPost, r.gwURL+"/session/mode", map[string]any{"mode": "co_writing"}, 5*time.Second)

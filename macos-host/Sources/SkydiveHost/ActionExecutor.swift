@@ -481,6 +481,7 @@ final class ActionExecutor {
         let hasTargetID = numberValue(actionDict["id"]) != nil
         let requiresFreshObservation = (
             action == "click_id"
+            || action == "click_sequence"
             || action == "click_text"
             || action == "click"
             || action == "right_click"
@@ -536,6 +537,12 @@ final class ActionExecutor {
             let cursorless = (actionDict["cursorless"] as? Bool) ?? false
             let preferAX = (actionDict["prefer_ax"] as? Bool) ?? (ProcessInfo.processInfo.environment["SKYDIVE_PREFER_AX_PRESS"] == "1")
             result = await clickByID(Int(idVal), count: max(1, min(3, count)), waitSettle: waitSettle, preferAX: preferAX, cursorless: cursorless)
+
+        case "click_sequence":
+            let ids = parseIDArray(actionDict["ids"])
+            let cursorless = (actionDict["cursorless"] as? Bool) ?? false
+            let seqWaitSettle = (actionDict["wait_settle"] as? Bool) ?? true
+            result = await clickSequence(ids: ids, waitSettle: seqWaitSettle, cursorless: cursorless)
 
         case "click_text":
             let query = (actionDict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -645,7 +652,7 @@ final class ActionExecutor {
         }
 
         let mutatingActions: Set<String> = [
-            "open_app", "open_url", "click", "click_id", "click_text",
+            "open_app", "open_url", "click", "click_id", "click_sequence", "click_text",
             "hover", "right_click", "drag", "type_text", "hotkey",
             "scroll", "scroll_until", "system_volume", "window_tile", "ax_select_range"
         ]
@@ -656,10 +663,31 @@ final class ActionExecutor {
     }
 
     private func numberValue(_ val: Any?) -> Double? {
+        if val is Bool { return nil }
         if let d = val as? Double { return d }
         if let i = val as? Int { return Double(i) }
+        if let n = val as? NSNumber { return n.doubleValue }
         if let s = val as? String, let d = Double(s) { return d }
         return nil
+    }
+
+    private func parseIDArray(_ raw: Any?) -> [Int] {
+        if let arr = raw as? [Int] {
+            return arr
+        }
+        if let arr = raw as? [Double] {
+            return arr.map { Int($0) }
+        }
+        if let arr = raw as? [NSNumber] {
+            return arr.filter { CFGetTypeID($0) != CFBooleanGetTypeID() }.map { $0.intValue }
+        }
+        if let arr = raw as? [Any] {
+            return arr.compactMap { item in
+                guard !(item is Bool), let v = numberValue(item) else { return nil }
+                return Int(v)
+            }
+        }
+        return []
     }
 
     private func stripAppModifiers(_ raw: String) -> String {
@@ -1153,6 +1181,98 @@ final class ActionExecutor {
             )
         }
         return ["ok": true, "detail": "annotated \(cleanLabel)", "settled": true]
+    }
+
+    private func clickSequence(ids: [Int], waitSettle: Bool, cursorless: Bool) async -> [String: Any] {
+        guard !ids.isEmpty else {
+            return ["ok": false, "error": "Empty ids for click_sequence"]
+        }
+        guard ids.count <= 40 else {
+            return ["ok": false, "error": "click_sequence exceeds max 40 steps"]
+        }
+        let gen = currentCancelGen()
+        let allElements = ScreenObserver.shared.latestUIElements
+        var labels: [String] = []
+        labels.reserveCapacity(ids.count)
+
+        for (idx, rawID) in ids.enumerated() {
+            if isCancelled(since: gen) {
+                return abortedResult()
+            }
+            if !(await waitWhileSoftHeld(since: gen)) {
+                return abortedResult()
+            }
+            var resolvedEl = ScreenObserver.shared.latestElement(for: rawID)
+            if resolvedEl == nil && rawID > allElements.count {
+                let idStr = "\(rawID)"
+                if let matched = allElements.first(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == idStr }) {
+                    resolvedEl = matched
+                }
+            }
+            guard let el = resolvedEl else {
+                return ["ok": false, "error": "UI element id \(rawID) not found in click_sequence at index \(idx)"]
+            }
+            let effectiveID = el.id
+            let label = el.text.isEmpty ? "#\(effectiveID)" : el.text
+            let pt = normalizedToScreenPoint(x: Double(el.x), y: Double(el.y))
+
+            var pressedViaAX = false
+            if let axRef = ScreenObserver.shared.latestAXRef(for: effectiveID) {
+                AXUIElementSetMessagingTimeout(axRef, 0.20)
+                if AXUIElementPerformAction(axRef, kAXPressAction as CFString) == .success {
+                    pressedViaAX = true
+                    if el.text == "清除" || el.text == "C" {
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                        if isCancelled(since: gen) {
+                            return abortedResult()
+                        }
+                        var descRef: CFTypeRef?
+                        var titleRef: CFTypeRef?
+                        let descStr = (AXUIElementCopyAttributeValue(axRef, kAXDescriptionAttribute as CFString, &descRef) == .success) ? (descRef as? String ?? "") : ""
+                        let titleStr = (AXUIElementCopyAttributeValue(axRef, kAXTitleAttribute as CFString, &titleRef) == .success) ? (titleRef as? String ?? "") : ""
+                        let tokens = [
+                            descStr.trimmingCharacters(in: .whitespacesAndNewlines),
+                            titleStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ]
+                        if tokens.contains(where: { $0 == "全部清除" || $0 == "AC" || $0 == "All Clear" }) {
+                            _ = AXUIElementPerformAction(axRef, kAXPressAction as CFString)
+                            try? await Task.sleep(nanoseconds: 20_000_000)
+                        }
+                    }
+                    await MainActor.run {
+                        OverlayHUD.shared.flashClickIndicator(at: pt)
+                        OverlayHUD.shared.updateCursorPill(at: pt, label: "连续点击 \(idx + 1)/\(ids.count): \(label)")
+                    }
+                }
+            }
+
+            if !pressedViaAX {
+                let stepRes = await clickByID(effectiveID, count: 1, waitSettle: false, preferAX: true, cursorless: cursorless, cancelGen: gen)
+                if (stepRes["ok"] as? Bool) != true {
+                    return stepRes
+                }
+                await MainActor.run {
+                    OverlayHUD.shared.updateCursorPill(at: pt, label: "连续点击 \(idx + 1)/\(ids.count): \(label)")
+                }
+            }
+
+            labels.append(label)
+            if idx + 1 < ids.count {
+                try? await Task.sleep(nanoseconds: 22_000_000)
+            }
+        }
+
+        ScreenObserver.shared.invalidateObservationCache()
+        ScreenObserver.shared.pushFocusContextNow()
+        var settled = false
+        if waitSettle {
+            settled = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 80, maxWaitMs: 320)
+        }
+        return [
+            "ok": true,
+            "detail": "clicked_sequence(\(ids.count)): " + labels.joined(separator: " -> "),
+            "settled": settled
+        ]
     }
 
     private func clickByID(

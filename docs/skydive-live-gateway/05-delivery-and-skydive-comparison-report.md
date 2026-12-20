@@ -1,6 +1,6 @@
-# 05 · Vokie Dive v3.2.1 深度补强交付总结与 OpenAI Skydive 对标报告
+# 05 · Vokie Dive v3.3 深度补强交付总结与 OpenAI Skydive 对标报告
 
-> **分支**：`feat/skydive-live-gateway`（修复分支 `fix/v321-unlocked-e2e-polish`）  
+> **分支**：`feat/skydive-live-gateway`（修复分支 `fix/v33-calculator-and-asr-slicing`，基线 `7cd61d5`）  
 > **日期**：2026-12-20  
 > **核心原则**：零 OpenAI 官方 API 调用（配置层 + HTTP `RoundTripper` 双层硬拦截 `openai.com` / `*.openai.com`）、硬性隔离 `qwen3-vl*`、可插拔外部视觉模块槽位 + `AX+OCR` 语义兜底、非模型推理零多余 Python（Swift + Go 1.24 原生静态二进制）、自主多门禁验收。
 
@@ -188,3 +188,36 @@ flowchart LR
   - `Desktop E2E 1: Calculator (7+8=15)`：**PASS**（`7655ms`，`capture_mode=window`，`ui_elements=25`，先点击 `AC` 归零再 `7+8=`，`result_contains=15`，规划模型 `qwen4-35b-a3b+qwen4-35b-a3b` `latency_ms=4669`）
   - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`5944ms`，`6 turns verified`，`final_snippet="我的生活\\n本年度，本人首次独立主导并负责一个完整的桌面语音智能体项目，感觉收获特别大。"`，零 `"。，"` / `"。。"` 双标点）
   - `Security Negative Checks`：**PASS**（`1ms`，`openai.com->403`、`qwen3-vl->400`、`/traces` 扫描 `1494` 字节 `raw_sk_leaks=0`）
+
+---
+
+## 九、v3.3 根因闭环修复与真机全量验证（6 项连锁缺陷彻底根治）
+
+### 1. 6 项实测连锁缺陷根因诊断与修复架构
+
+| 缺陷编号 | 根因诊断 | v3.3 修复架构与落点 |
+| :--- | :--- | :--- |
+| **1. `VokieUtteranceSlicer` 跨轮累积** | `go-gateway` 从未向宿主发送 `commit_utterance`，导致多轮语音话轮一直累积。 | `server.go` 在 `case "asr"`（`is_final == true`）、`case "emergency_stop"` 与 `handleSessionReset` 均主动推送 `{"type":"commit_utterance"}` 切分话轮。 |
+| **2. `kAXFocusedUIElementChangedNotification` 误中止 ReAct** | `ScreenObserver` 的 `AXObserver` 回调将焦点切换通知也上报为 `popup_or_menu_opened`，触发 ReAct 误中止。 | `ScreenObserver.swift` 回调内对 `kAXFocusedUIElementChangedNotification` 仅刷新缓存并 `pushFocusContextNow()` 后立即返回，仅菜单/Sheet 才发 `popup_or_menu_opened`；`server.go` 入口清陈旧标记，循环内改为 `popup_reobserve` 继续刷新观测。 |
+| **3. 复合句 `partial_s1` 误回滚** | Partial 触发 `S1` 打开计算器后，定稿为 `"打开计算器计算100-20+50等于几？"` 时因未命中纯 `open_app` 被判定分歧而回滚隐藏窗口。 | `fastpath.go` 新增 `UtteranceMentionsApp`；`server.go` `reconcilePartialS1OnFinal` 在无纠偏词且定稿仍提及同一应用时记 `partial_s1_retained_compound` 并保留已打开应用。 |
+| **4. 解锁桌面计算器显示区 `AXStaticText` 丢失** | 计算器含 25 个交互按钮导致 `needsOCR=false`，且 `mergeSeparatedElementsCore` 过滤所有非交互 `AXStaticText`，`AXStaticText` 内含 `\u{200E}` 不可见方向符。 | `ScreenObserver.swift` `sanitizeAXLabel` 剥离 `\u{200B}..\u{200F}/\u{202A}..\u{202E}/\u{2066}..\u{2069}/\u{FEFF}`；放宽 `skipStaticText` 至 `120` 字符；`aggregateContainerLabels` 追踪 `absorbedAXTextIndices`，未吸收且未与交互控件重叠的 `AXStaticText` 以 `source: "ax"` 追加至 `ocr_elements`。 |
+| **5. 计算器单步点击截断/漏 `0`/`C→AC`/熔断/高危误判** | `maxSteps=6/8` 不足、模型漏按 `0`（`100-2=98`）、`"清除"` 未二次升级 `"全部清除"`、连按 `0` 触发 `3` 次熔断、计算器 `"删除"`/`"清空"` 误弹 15s 高危确认。 | `ActionExecutor.swift` 新增原子 `click_sequence`（优先 `kAXPressAction`、自动探测 `C`/`清除` → `AC`/`全部清除` 二次全清）；新增 `fastpath/calc.go` 确定性中英文算式编译器（含 `LiveDirector` 口语重写回退原句编译）+ `server.go` 写后 `ocr_elements` 显示区核验（`display_verified`）；`maxSteps` 提至 `12/16`；`guard.go` 计算器豁免 `"删除"`/`"清空"` 且数字键连击熔断放宽至 `6`。 |
+| **6. `skydive-e2e-live` 端口冲突与校验不足** | E2E 写死 `:18762` 易与用户 `./run.sh` 进程冲突，且计算器仅测 `7+8=15` 并使用子串匹配。 | `skydive-e2e-live/main.go` 新增 `pickFreePort` 自动避让已占用端口（绝不干扰 `:18762` 用户进程）；升级为 4 组真实算例并精确校验 `ocr_elements` 显示值。 |
+
+### 2. v3.3 构建、单测、观测与 8/8 真机联调验证结果
+
+- **构建与门禁 (`./build.sh --release --test`)**：**PASS**
+  - Go `-race` 全绿：`skydive-mcp`（1/1）、`internal/fastpath`（`TestCompileCalculatorSequence` 13 组子用例 + `TestUtteranceMentionsApp`）、`internal/gateway`（**19/19 PASS**，含新增 `TestASRFinalEmitsCommitUtteranceAndRetainsCompoundS1` 与 `TestCalculatorMultiDigitClickSequenceAndBackspaceNotHighRisk`）。
+  - Swift Release 编译 0 错误 0 警告，签名完成，`SkydiveHost --self-test` **30/30** 全 `true`（含 `bidiSanitized` 与 `axStaticRetained`）。
+- **锁定目标观测 (`SkydiveHost --dump-obs --target-app Calculator`)**：**退出码 0（`observe_ms: 230ms`）**
+  - `frontmost_app: "计算器"`、`capture_mode: "window"`、`ui_elements_count: 25`、`ocr_elements_count: 2`（含 `"100-2"` 与 `"98"`，`source: "ax"`，无 `\u{200E}`）。
+- **真实 5 进程 + 解锁桌面 8/8 联调 (`skydive-e2e-live`，自动避让 `:18762` 分配 `:64601`)**：**8/8 PASS**
+  - `Process1: jev_worker (:18761)`：**PASS**（`3528ms`，`health=ok`，`buffered_bytes=5120`）
+  - `Process2: skydive-gateway (:64601)`：**PASS**（`264ms`，`visual=ax_ocr_semantic_standby`）
+  - `Process3: SkydiveHost.app`：**PASS**（`2413ms`，`host_connected=true`，`voice_engine=vokie`）
+  - `Process4: skydive-doctor --live-model`：**PASS**（`312ms`，`live_ok=true`，`ttft=258ms`，`blocked=[qwen3-vl]`，`raw_key_leak=false`）
+  - `Process5: skydive-mcp (JSON-RPC 2.0)`：**PASS**（`30ms`，7 工具 + `status` + `set_mode` + `app_notes`）
+  - `Desktop E2E 1: Calculator (4 cases)`：**PASS**（`7939ms`，`capture_mode=window`，`ui_elements=25`，4 组全部走 `calc-deterministic-ax` 并在写后 `ocr_elements` 精确核验 `display_verified`：`7+8=15` `522ms`、`100-20=80` `452ms`、`100-50-20=30` `480ms`、`一千减二百五十加三十五=785` `534ms`）
+  - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`5817ms`，`6 turns verified`，零双标点）
+  - `Security Negative Checks`：**PASS**（`0ms`，`openai.com->403`、`qwen3-vl->400`，`/traces` 扫描 `1836` 字节 `raw_sk_leaks=0`）
+

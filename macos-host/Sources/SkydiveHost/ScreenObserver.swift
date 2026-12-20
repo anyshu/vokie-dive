@@ -886,6 +886,11 @@ final class ScreenObserver: @unchecked Sendable {
         var obs: AXObserver?
         let callback: AXObserverCallback = { _, element, notification, _ in
             let noteStr = notification as String
+            if noteStr == (kAXFocusedUIElementChangedNotification as String) {
+                ScreenObserver.shared.invalidateObservationCache()
+                ScreenObserver.shared.pushFocusContextNow()
+                return
+            }
             var posVal: CFTypeRef?
             var sizeVal: CFTypeRef?
             var rect = CGRect.zero
@@ -2191,7 +2196,19 @@ final class ScreenObserver: @unchecked Sendable {
         let isSecure = (role == "AXSecureTextField" || subrole == "AXSecureTextField")
         func clean(_ s: String?) -> String? {
             guard let s else { return nil }
-            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            let strippedScalars = s.unicodeScalars.filter { scalar in
+                switch scalar.value {
+                case 0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
+                     0x202A...0x202E,
+                     0x2066...0x2069,
+                     0xFEFF:
+                    return false
+                default:
+                    return true
+                }
+            }
+            let stripped = String(String.UnicodeScalarView(strippedScalars))
+            let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
         if isSecure {
@@ -2480,9 +2497,10 @@ final class ScreenObserver: @unchecked Sendable {
                             placeholder: attrs[kAXPlaceholderValueAttribute] as? String,
                             value: attrs[kAXValueAttribute] as? String
                         )
-                        let clipped = String(sanitized.label.replacingOccurrences(of: "\n", with: " ").prefix(40))
+                        let singleLineLabel = sanitized.label.replacingOccurrences(of: "\n", with: " ")
+                        let clipped = String(singleLineLabel.prefix(shortRole == "text" ? 80 : 40))
 
-                        let skipStaticText = (shortRole == "text") && (clipped.isEmpty || clipped.count > 32 || size.height > 76)
+                        let skipStaticText = (shortRole == "text") && (clipped.isEmpty || singleLineLabel.count > 120 || size.height > 76)
                         let isScrollbarSliver = clipped.isEmpty
                             && shortRole != "input"
                             && shortRole != "search"
@@ -2729,10 +2747,11 @@ final class ScreenObserver: @unchecked Sendable {
         into dedupAX: inout [(element: UIElement, ref: AXUIElement?)],
         nonInteractiveAXTexts: [UIElement],
         ocr: [UIElement]
-    ) -> Set<Int> {
+    ) -> (absorbedOCRIndices: Set<Int>, absorbedAXTextIndices: Set<Int>) {
         var absorbedOCRIndices = Set<Int>()
+        var absorbedAXTextIndices = Set<Int>()
         guard !nonInteractiveAXTexts.isEmpty || !ocr.isEmpty else {
-            return absorbedOCRIndices
+            return (absorbedOCRIndices, absorbedAXTextIndices)
         }
 
         for idx in dedupAX.indices {
@@ -2748,12 +2767,13 @@ final class ScreenObserver: @unchecked Sendable {
 
             var candidates: [(element: UIElement, isAX: Bool)] = []
             var axTrimmedTexts = Set<String>()
-            for axTextEl in nonInteractiveAXTexts {
+            for (axTextIdx, axTextEl) in nonInteractiveAXTexts.enumerated() {
                 let trimmed = axTextEl.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
                 let tx = axTextEl.x
                 let ty = axTextEl.y
                 if tx >= minX && tx <= maxX && ty >= minY && ty <= maxY {
+                    absorbedAXTextIndices.insert(axTextIdx)
                     candidates.append((element: axTextEl, isAX: true))
                     axTrimmedTexts.insert(trimmed)
                 }
@@ -2815,7 +2835,7 @@ final class ScreenObserver: @unchecked Sendable {
             }
         }
 
-        return absorbedOCRIndices
+        return (absorbedOCRIndices, absorbedAXTextIndices)
     }
 
     private func mergeElementsCore(
@@ -2826,7 +2846,7 @@ final class ScreenObserver: @unchecked Sendable {
             .map(\.element)
             .filter { !Self.isInteractiveAX($0) && !$0.text.isEmpty }
         var dedupAX = deduplicateAX(ax)
-        let absorbedOCRIndices = aggregateContainerLabels(
+        let (absorbedOCRIndices, _) = aggregateContainerLabels(
             into: &dedupAX,
             nonInteractiveAXTexts: nonInteractiveAXTexts,
             ocr: ocr
@@ -2868,7 +2888,7 @@ final class ScreenObserver: @unchecked Sendable {
             .map(\.element)
             .filter { !Self.isInteractiveAX($0) && !$0.text.isEmpty }
         var dedupAX = deduplicateAX(ax.filter { Self.isInteractiveAX($0.element) })
-        let absorbedOCRIndices = aggregateContainerLabels(
+        let (absorbedOCRIndices, absorbedAXTextIndices) = aggregateContainerLabels(
             into: &dedupAX,
             nonInteractiveAXTexts: nonInteractiveAXTexts,
             ocr: ocr
@@ -2907,6 +2927,26 @@ final class ScreenObserver: @unchecked Sendable {
                 )
                 ocrCandidates.append((element: cleanOCR, ref: nil))
             }
+        }
+
+        for (axTextIdx, axTextEl) in nonInteractiveAXTexts.enumerated() {
+            if absorbedAXTextIndices.contains(axTextIdx) {
+                continue
+            }
+            if dedupAX.contains(where: { abs($0.element.x - axTextEl.x) < 30 && abs($0.element.y - axTextEl.y) < 22 }) {
+                continue
+            }
+            let cleanAXText = UIElement(
+                id: 0,
+                source: "ax",
+                role: "text",
+                text: String(axTextEl.text.prefix(80)),
+                x: axTextEl.x,
+                y: axTextEl.y,
+                w: axTextEl.w,
+                h: axTextEl.h
+            )
+            ocrCandidates.append((element: cleanAXText, ref: nil))
         }
 
         let interactiveResult = applyViewportQuotaAndAssignIDs(dedupAX)

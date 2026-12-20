@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1421,5 +1422,264 @@ func TestDebugAXLoopbackOnly(t *testing.T) {
 		if codeLoop != http.StatusServiceUnavailable || bodyLoop["error"] != "host_not_connected" {
 			t.Fatalf("expected 503 host_not_connected for %s without host, got %d (%v)", addr, codeLoop, bodyLoop)
 		}
+	}
+}
+
+func TestASRFinalEmitsCommitUtteranceAndRetainsCompoundS1(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		out := `{"intent":"gui_fast","goal":"打开计算器计算 100 - 20","next_mode":"command"}`
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockLLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockLLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	var mu sync.Mutex
+	var wsMsgs []map[string]any
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			mu.Lock()
+			wsMsgs = append(wsMsgs, msg)
+			mu.Unlock()
+			switch typ {
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 1,
+					"frontmost_app":     "Calculator",
+					"frontmost_pid":     404,
+					"ui_elements": []map[string]any{
+						{"id": 7, "source": "ax", "role": "button", "text": "全部清除"},
+						{"id": 18, "source": "ax", "role": "button", "text": "1"},
+						{"id": 19, "source": "ax", "role": "button", "text": "2"},
+						{"id": 23, "source": "ax", "role": "button", "text": "0"},
+						{"id": 17, "source": "ax", "role": "button", "text": "减"},
+						{"id": 25, "source": "ax", "role": "button", "text": "等于"},
+					},
+					"ocr_elements": []map[string]any{
+						{"id": 0, "source": "ax", "role": "text", "text": "80"},
+					},
+				})
+			case "execute_action":
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	_ = client.WriteJSON(map[string]any{
+		"type":           "hello",
+		"installed_apps": []string{"Calculator", "Notes"},
+	})
+	time.Sleep(30 * time.Millisecond)
+
+	// Partial S1 triggers Calculator launch
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开计算器", "is_final": false})
+	time.Sleep(40 * time.Millisecond)
+
+	// Final compound sentence mentions 计算器 -> must emit commit_utterance and NOT rollback_speculative
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开计算器计算 100 - 20", "is_final": true})
+	time.Sleep(150 * time.Millisecond)
+
+	mu.Lock()
+	sawCommit := false
+	sawOpenCalc := false
+	sawRollback := false
+	for _, m := range wsMsgs {
+		switch m["type"] {
+		case "commit_utterance":
+			sawCommit = true
+		case "rollback_speculative":
+			sawRollback = true
+		case "execute_action":
+			if act, _ := m["action"].(map[string]any); act["action"] == "open_app" && act["name"] == "Calculator" {
+				sawOpenCalc = true
+			}
+		}
+	}
+	mu.Unlock()
+
+	if !sawCommit {
+		t.Fatalf("expected asr is_final=true to emit commit_utterance")
+	}
+	if !sawOpenCalc {
+		t.Fatalf("expected partial S1 to open Calculator")
+	}
+	if sawRollback {
+		t.Fatalf("expected compound final utterance mentioning Calculator NOT to emit rollback_speculative")
+	}
+}
+
+func TestCalculatorMultiDigitClickSequenceAndBackspaceNotHighRisk(t *testing.T) {
+	srv := NewServer(Options{DataDir: t.TempDir(), ConfirmTimeout: 80 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	calcButtons := []map[string]any{
+		{"id": 1, "source": "ax", "role": "button", "text": "边栏"},
+		{"id": 2, "source": "ax", "role": "button", "text": "转换"},
+		{"id": 3, "source": "ax", "role": "button", "text": "基本"},
+		{"id": 4, "source": "ax", "role": "button", "text": "历史记录"},
+		{"id": 5, "source": "ax", "role": "button", "text": "科学"},
+		{"id": 6, "source": "ax", "role": "button", "text": "删除"},
+		{"id": 7, "source": "ax", "role": "button", "text": "全部清除"},
+		{"id": 8, "source": "ax", "role": "button", "text": "正负"},
+		{"id": 9, "source": "ax", "role": "button", "text": "百分比"},
+		{"id": 10, "source": "ax", "role": "button", "text": "除"},
+		{"id": 11, "source": "ax", "role": "button", "text": "7"},
+		{"id": 12, "source": "ax", "role": "button", "text": "8"},
+		{"id": 13, "source": "ax", "role": "button", "text": "9"},
+		{"id": 14, "source": "ax", "role": "button", "text": "乘"},
+		{"id": 15, "source": "ax", "role": "button", "text": "5"},
+		{"id": 16, "source": "ax", "role": "button", "text": "6"},
+		{"id": 17, "source": "ax", "role": "button", "text": "减"},
+		{"id": 18, "source": "ax", "role": "button", "text": "1"},
+		{"id": 19, "source": "ax", "role": "button", "text": "2"},
+		{"id": 20, "source": "ax", "role": "button", "text": "3"},
+		{"id": 21, "source": "ax", "role": "button", "text": "加"},
+		{"id": 22, "source": "ax", "role": "button", "text": "4"},
+		{"id": 23, "source": "ax", "role": "button", "text": "0"},
+		{"id": 24, "source": "ax", "role": "button", "text": "点"},
+		{"id": 25, "source": "ax", "role": "button", "text": "等于"},
+	}
+
+	var mu sync.Mutex
+	var dispatchedSequences [][]int
+	currentDisplay := "0"
+
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				mu.Lock()
+				disp := currentDisplay
+				mu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 2,
+					"frontmost_app":     "计算器",
+					"frontmost_pid":     505,
+					"ui_elements":       calcButtons,
+					"ocr_elements": []map[string]any{
+						{"id": 0, "source": "ax", "role": "text", "text": disp},
+					},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				if act["action"] == "click_sequence" {
+					var gotIDs []int
+					if rawIDs, ok := act["ids"].([]any); ok {
+						for _, item := range rawIDs {
+							if f, ok := item.(float64); ok {
+								gotIDs = append(gotIDs, int(f))
+							}
+						}
+					}
+					mu.Lock()
+					dispatchedSequences = append(dispatchedSequences, gotIDs)
+					if len(gotIDs) == 8 {
+						currentDisplay = "80"
+					} else if len(gotIDs) == 11 {
+						currentDisplay = "30"
+					}
+					mu.Unlock()
+				}
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Case 1: 100 - 20 -> [7,18,23,23,17,19,23,25]
+	d1, _, m1, err1 := srv.runMultiStepGUILoop(context.Background(), 1, "100 - 20", false, 12)
+	if err1 != nil || !strings.Contains(d1, "80") || !strings.Contains(d1, "display_verified") || m1 != "calc-deterministic-ax" {
+		t.Fatalf("expected 100 - 20 display_verified=80, got detail=%q model=%q err=%v", d1, m1, err1)
+	}
+
+	// Case 2: 100 - 50 - 20 -> [7,18,23,23,17,15,23,17,19,23,25]
+	d2, _, m2, err2 := srv.runMultiStepGUILoop(context.Background(), 1, "100 - 50 - 20", false, 12)
+	if err2 != nil || !strings.Contains(d2, "30") || !strings.Contains(d2, "display_verified") || m2 != "calc-deterministic-ax" {
+		t.Fatalf("expected 100 - 50 - 20 display_verified=30, got detail=%q model=%q err=%v", d2, m2, err2)
+	}
+
+	mu.Lock()
+	seqs := append([][]int(nil), dispatchedSequences...)
+	mu.Unlock()
+	want1 := []int{7, 18, 23, 23, 17, 19, 23, 25}
+	want2 := []int{7, 18, 23, 23, 17, 15, 23, 17, 19, 23, 25}
+	if len(seqs) != 2 || !reflect.DeepEqual(seqs[0], want1) || !reflect.DeepEqual(seqs[1], want2) {
+		t.Fatalf("dispatched sequences mismatch: got %v, want [%v, %v]", seqs, want1, want2)
+	}
+
+	// Case 3: Calculator button elementTexts "删除" (id=6) & "清空" MUST NOT trigger high-risk confirmation,
+	// while destructive goal ("删除文件"), explicit high_risk=true, or Cmd+Q MUST still trigger.
+	calcUI := []protocol.UIElement{
+		{ID: 6, Source: "ax", Role: "button", Text: "删除"},
+		{ID: 7, Source: "ax", Role: "button", Text: "清空"},
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(map[string]any{"action": "click_id", "id": 6}, calcUI, "退格修正", "计算器"); hr {
+		t.Fatalf("Calculator backspace button '删除' must not trigger high risk, got %q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(map[string]any{"action": "click_id", "id": 7}, calcUI, "归零", "Calculator"); hr {
+		t.Fatalf("Calculator button '清空' must not trigger high risk, got %q", reason)
+	}
+	if hr, _ := guard.ClassifyHighRiskActionForApp(map[string]any{"action": "click_id", "id": 6}, calcUI, "删除文件", "计算器"); !hr {
+		t.Fatalf("destructive goal '删除文件' must still trigger high risk even when Calculator is frontmost")
+	}
+	if hr, _ := guard.ClassifyHighRiskActionForApp(map[string]any{"action": "click_id", "id": 6, "high_risk": true}, calcUI, "退格", "Calculator"); !hr {
+		t.Fatalf("explicit high_risk=true must still trigger in Calculator")
+	}
+	if hr, _ := guard.ClassifyHighRiskActionForApp(map[string]any{"action": "hotkey", "keys": []string{"cmd", "q"}}, calcUI, "退出", "Calculator"); !hr {
+		t.Fatalf("Cmd+Q must still trigger high risk in Calculator")
 	}
 }
