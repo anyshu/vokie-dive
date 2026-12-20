@@ -581,13 +581,18 @@ func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
 	}
 	uiCount, _ := dumpRep["ui_elements_count"].(float64)
 	capMode, _ := dumpRep["capture_mode"].(string)
+	frontApp, _ := dumpRep["frontmost_app"].(string)
+	lowerFront := strings.ToLower(frontApp)
+	if !strings.Contains(lowerFront, "calculator") && !strings.Contains(frontApp, "计算器") {
+		return false, fmt.Sprintf("dump-obs --target-app Calculator returned wrong frontmost_app=%q", frontApp)
+	}
 	if int(uiCount) <= 5 {
 		return false, fmt.Sprintf("capture_mode=%s ui_elements_count=%d (<=5; OS AX elements unavailable, check screen lock / AX permissions)", capMode, int(uiCount))
 	}
 
-	// Perform 7 + 8 = via skydive-gateway AX+OCR semantic ReAct
+	// Perform AC + 7 + 8 = via skydive-gateway AX+OCR semantic ReAct (idempotent across repeated runs)
 	code, enqResp, rawEnq, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
-		"instruction": "在计算器里依次点击 7、加、8、等于",
+		"instruction": "在计算器里先点击清除键(AC或C)归零，再依次点击 7、加、8、等于",
 		"source":      "e2e",
 	}, 45*time.Second)
 	if err != nil || code != 200 {
@@ -730,6 +735,9 @@ func (r *runner) runTextEditE2E(tempDataDir string) (bool, string) {
 	}
 	if !strings.Contains(val6, "我的生活") || val6 == val5 {
 		return false, fmt.Sprintf("Turn 6 rewrite_selection check failed: %q", val6)
+	}
+	if strings.Contains(val6, "。，") || strings.Contains(val6, "。。") {
+		return false, fmt.Sprintf("Turn 6 punctuation dedup failed (double punctuation found): %q", val6)
 	}
 	return true, fmt.Sprintf("6 turns verified; final_snippet=%q", clipSnippet(val6, 90))
 }

@@ -263,6 +263,24 @@ final class ActionExecutor {
         return nil
     }
 
+    /// Removes redundant trailing punctuation when replacing an unpunctuated span right before existing punctuation, or deduplicates double periods.
+    static func normalizeReplacementPunctuation(oldSpan: String, afterSpan: String, replacement: String) -> String {
+        guard !replacement.isEmpty else { return replacement }
+        let clauseOrTerminalPunct: Set<Character> = ["。", ".", "！", "!", "？", "?", "，", ",", "；", ";", "、", "：", ":"]
+        var out = replacement
+        if let oldLast = oldSpan.last, !clauseOrTerminalPunct.contains(oldLast),
+           let afterFirst = afterSpan.first, clauseOrTerminalPunct.contains(afterFirst) {
+            while out.count > 1, let last = out.last, clauseOrTerminalPunct.contains(last) {
+                out.removeLast()
+            }
+        }
+        if let afterFirst = afterSpan.first, (afterFirst == "。" || afterFirst == "."),
+           out.count > 1, out.last == afterFirst {
+            out.removeLast()
+        }
+        return out
+    }
+
     static func shouldAllowCmdA(writeMode: String, isSingleLine: Bool, targetIsSecure: Bool) -> Bool {
         if targetIsSecure { return true }
         if writeMode == "append" || writeMode == "replace_last" || writeMode == "replace_selection" {
@@ -1702,24 +1720,25 @@ final class ActionExecutor {
                     "live_suffix": String(liveSuffix.prefix(80))
                 ]
             }
+            let normalizedText = Self.normalizeReplacementPunctuation(oldSpan: matched, afterSpan: liveSuffix, replacement: text)
             let matchedU16Len = (matched as NSString).length
             let replaceLoc = max(0, selRange.location - matchedU16Len)
-            guard writeAndVerify(spliceLoc: replaceLoc, spliceLen: matchedU16Len, replacement: text) else {
+            guard writeAndVerify(spliceLoc: replaceLoc, spliceLen: matchedU16Len, replacement: normalizedText) else {
                 return nil
             }
             ScreenObserver.shared.pushFocusContextNow()
             let newAnchor = LastDictationAnchor(
                 pid: pidForAnchor,
                 element_hash: elemHash,
-                injected_text: text,
-                grapheme_count: text.count,
-                utf16_len: text.utf16.count,
+                injected_text: normalizedText,
+                grapheme_count: normalizedText.count,
+                utf16_len: normalizedText.utf16.count,
                 timestamp: Date().timeIntervalSince1970
             )
             setLastAnchor(newAnchor)
             return [
                 "ok": true,
-                "detail": "ax_native_replace_last (\(matched.count) -> \(text.count) graphemes)",
+                "detail": "ax_native_replace_last (\(matched.count) -> \(normalizedText.count) graphemes)",
                 "anchor": [
                     "pid": newAnchor.pid,
                     "grapheme_count": newAnchor.grapheme_count,
@@ -1738,21 +1757,23 @@ final class ActionExecutor {
                     return ["ok": false, "error": "selection_changed"]
                 }
             }
-            guard writeAndVerify(spliceLoc: selRange.location, spliceLen: selRange.length, replacement: text) else {
+            let afterSelection = nsFull.substring(from: selRange.location + selRange.length)
+            let normalizedText = Self.normalizeReplacementPunctuation(oldSpan: currentSelText, afterSpan: afterSelection, replacement: text)
+            guard writeAndVerify(spliceLoc: selRange.location, spliceLen: selRange.length, replacement: normalizedText) else {
                 return nil
             }
             ScreenObserver.shared.pushFocusContextNow()
             var out: [String: Any] = [
                 "ok": true,
-                "detail": "ax_native_replace_selection (\(selRange.length) utf16 -> \(text.count) chars)"
+                "detail": "ax_native_replace_selection (\(selRange.length) utf16 -> \(normalizedText.count) chars)"
             ]
-            if !text.isEmpty {
+            if !normalizedText.isEmpty {
                 let newAnchor = LastDictationAnchor(
                     pid: pidForAnchor,
                     element_hash: elemHash,
-                    injected_text: text,
-                    grapheme_count: text.count,
-                    utf16_len: text.utf16.count,
+                    injected_text: normalizedText,
+                    grapheme_count: normalizedText.count,
+                    utf16_len: normalizedText.utf16.count,
                     timestamp: Date().timeIntervalSince1970
                 )
                 setLastAnchor(newAnchor)
@@ -1939,21 +1960,22 @@ final class ActionExecutor {
                 return ["ok": true, "detail": "deleted_last_anchor (\(steps) graphemes)"]
             }
             // Paste replacement directly over verified selection
-            let ok = await PasteboardVault.shared.pasteTextSafely(text) {
+            let normalizedText = Self.normalizeReplacementPunctuation(oldSpan: matched, afterSpan: liveFocus.suffix_context, replacement: text)
+            let ok = await PasteboardVault.shared.pasteTextSafely(normalizedText) {
                 await self.postModifierCombo(keyCode: 9, modifiers: .maskCommand, source: src)
             }
             let newAnchor = LastDictationAnchor(
                 pid: liveFocus.frontmost_pid,
                 element_hash: liveFocus.focused_element_hash,
-                injected_text: text,
-                grapheme_count: text.count,
-                utf16_len: text.utf16.count,
+                injected_text: normalizedText,
+                grapheme_count: normalizedText.count,
+                utf16_len: normalizedText.utf16.count,
                 timestamp: Date().timeIntervalSince1970
             )
             setLastAnchor(newAnchor)
             return [
                 "ok": ok,
-                "detail": "replaced_last_anchor (\(matched.count) -> \(text.count) graphemes)",
+                "detail": "replaced_last_anchor (\(matched.count) -> \(normalizedText.count) graphemes)",
                 "anchor": [
                     "pid": newAnchor.pid,
                     "grapheme_count": newAnchor.grapheme_count,
@@ -1972,10 +1994,11 @@ final class ActionExecutor {
             } else if liveFocus.selected_text.isEmpty {
                 return ["ok": false, "error": "selection_changed"]
             }
-            let ok = await PasteboardVault.shared.pasteTextSafely(text) {
+            let normalizedText = Self.normalizeReplacementPunctuation(oldSpan: liveFocus.selected_text, afterSpan: liveFocus.suffix_context, replacement: text)
+            let ok = await PasteboardVault.shared.pasteTextSafely(normalizedText) {
                 await self.postModifierCombo(keyCode: 9, modifiers: .maskCommand, source: src)
             }
-            return ["ok": ok, "detail": "replaced_selection (\(text.count) chars)"]
+            return ["ok": ok, "detail": "replaced_selection (\(normalizedText.count) chars)"]
         }
 
         var shouldReplace = replaceExplicit ?? false

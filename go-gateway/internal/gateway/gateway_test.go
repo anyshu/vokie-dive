@@ -1391,3 +1391,35 @@ func TestPartialASRSpeculationS0HoverS1DedupAndDivergeRollback(t *testing.T) {
 		t.Fatalf("after 12s expiry, MatchS1PartialOpenApp should be unlocked, got ok=%v app=%q", ok, app)
 	}
 }
+
+func TestDebugAXLoopbackOnly(t *testing.T) {
+	srv := NewServer(Options{DataDir: t.TempDir()})
+	h := srv.Handler()
+
+	sendDebug := func(remoteAddr string) (int, map[string]any) {
+		body := bytes.NewBufferString(`{"action":"ax_read_value"}`)
+		req := httptest.NewRequest(http.MethodPost, "/debug/ax", body)
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	codeNonLoop, bodyNonLoop := sendDebug("192.168.1.50:54321")
+	if codeNonLoop != http.StatusForbidden || bodyNonLoop["error"] != "loopback_only" {
+		t.Fatalf("expected 403 loopback_only for non-loopback addr, got %d (%v)", codeNonLoop, bodyNonLoop)
+	}
+
+	for _, addr := range []string{"127.0.0.1:54321", "[::1]:54321"} {
+		codeLoop, bodyLoop := sendDebug(addr)
+		if codeLoop == http.StatusForbidden {
+			t.Fatalf("expected loopback addr %s to pass loopback check, got 403 (%v)", addr, bodyLoop)
+		}
+		if codeLoop != http.StatusServiceUnavailable || bodyLoop["error"] != "host_not_connected" {
+			t.Fatalf("expected 503 host_not_connected for %s without host, got %d (%v)", addr, codeLoop, bodyLoop)
+		}
+	}
+}

@@ -1,7 +1,7 @@
-# 05 · Vokie Dive v3.1 深度补强交付总结与 OpenAI Skydive 对标报告
+# 05 · Vokie Dive v3.2.1 深度补强交付总结与 OpenAI Skydive 对标报告
 
-> **分支**：`fix/v31-deep-hardening`（基于 `feat/skydive-live-gateway` `8a5128d`）  
-> **日期**：2026-12-19  
+> **分支**：`feat/skydive-live-gateway`（修复分支 `fix/v321-unlocked-e2e-polish`）  
+> **日期**：2026-12-20  
 > **核心原则**：零 OpenAI 官方 API 调用（配置层 + HTTP `RoundTripper` 双层硬拦截 `openai.com` / `*.openai.com`）、硬性隔离 `qwen3-vl*`、可插拔外部视觉模块槽位 + `AX+OCR` 语义兜底、非模型推理零多余 Python（Swift + Go 1.24 原生静态二进制）、自主多门禁验收。
 
 ---
@@ -158,29 +158,33 @@ flowchart LR
 
 ---
 
-## 八、v3.2 真实 5 进程联调与 `macos-host` 三个生产缺陷修复
+## 八、v3.2 / v3.2.1 真实 5 进程 + 解锁桌面 GUI 全量 8/8 联调验收
 
-### 1. 根因分析与修复实现
+### 1. 根因分析与修复实现（v3.2 + v3.2.1）
 
-| 缺陷/模块 | 根因定位 | v3.2 修复方案 |
+| 缺陷/模块 | 根因定位 | v3.2 / v3.2.1 修复方案 |
 | :--- | :--- | :--- |
-| **Bug A (`main.swift`)** | `runDumpObs()` 未先调用 `_ = NSApplication.shared` 初始化 `SkyLight`/`ScreenCaptureKit`，且不支持指定后台目标应用。 | 在 `runDumpObs()` 入口初始化 `_ = NSApplication.shared`，新增 `--target-app <AppName>` 参数解析已运行 App 并调用 `setPreferredTargetPID(pid)`；`HostAppController` 支持 `SKYDIVE_MUTE_ON_BOOT=1` 启动静音；新增第 30 项自检门 `axDirectAndUTF16SplicePassed`。 |
-| **Bug B (`ScreenObserver.swift`)** | 显示器休眠或锁屏时 `frontmostApplication` 变为 `com.apple.loginwindow` 且 `SCShareableContent.displays` 为空，`captureAndObserve()` 直接抛出 `"No display found"` 中止，丢失 `AXUIElement` 感知。 | 新增 `_preferredTargetPID`、`setPreferredTargetPID`、`resolveEffectiveTargetApp()`（跳过 `ownPID` 与 `com.apple.loginwindow`）、`axPrimaryWindowInfo(pid:)`（`0.15s` 超时，支持 ≥160×120 窗口）、`resolveFocusedOrPrimaryEditableAXElement` 与 `pushFocusContextNow()`；`probeFocusedElementContext` 增加 UTF-16 `kAXSelectedTextRangeAttribute` 切片兜底；`captureAndObserve()` 在 `displays` 为空或截图异常时切入 `capture_mode = "ax_direct"`（生成中性深色占位图并执行 `extractAXElements`，且 `runAXBFS` 跳过 `AXApplication`/`AXMenuBar` 自环）。 |
+| **Bug A (`main.swift`)** | `runDumpObs()` 未先调用 `_ = NSApplication.shared` 初始化 `SkyLight`/`ScreenCaptureKit`，且不支持指定后台目标应用。 | 在 `runDumpObs()` 入口初始化 `_ = NSApplication.shared`，新增 `--target-app <AppName>` 参数解析已运行 App 并调用 `setPreferredTargetPID(pid, pin: true)`；`HostAppController` 支持 `SKYDIVE_MUTE_ON_BOOT=1` 启动静音；新增第 30 项自检门 `axDirectAndUTF16SplicePassed`。 |
+| **Bug B (`ScreenObserver.swift`)** | 显示器休眠或锁屏时 `frontmostApplication` 变为 `com.apple.loginwindow` 且 `SCShareableContent.displays` 为空，`captureAndObserve()` 直接抛出 `"No display found"` 中止，丢失 `AXUIElement` 感知。 | 新增 `_preferredTargetPID`、`setPreferredTargetPID(_:pin:)`、`resolveEffectiveTargetApp()`（跳过 `ownPID` 与 `com.apple.loginwindow`）、`axPrimaryWindowInfo(pid:)`（`0.15s` 超时，支持 ≥160×120 窗口）、`resolveFocusedOrPrimaryEditableAXElement` 与 `pushFocusContextNow()`；`probeFocusedElementContext` 增加 UTF-16 `kAXSelectedTextRangeAttribute` 切片兜底；`captureAndObserve()` 在 `displays` 为空或截图异常时切入 `capture_mode = "ax_direct"`（生成中性深色占位图并执行 `extractAXElements`，且 `runAXBFS` 跳过 `AXApplication`/`AXMenuBar` 自环）。 |
 | **Bug C (`ActionExecutor.swift`)** | `typeTextCore` 跳过协议 §3.2 Step B 原生 AX 原子文本修改，只走合成键鼠，导致 `cursorless` 或显示器休眠时无法可靠写入和局部替换 AppKit 文档。 | 实现纯函数 `ActionExecutor.spliceUTF16Text`（精确处理 ASCII + CJK + Emoji 代理对 UTF-16 偏移）及 Step B `tryNativeAXTextMutation`（支持 `append`/`replace_last`/`replace_selection`/`replace_field`、二次安全门禁 `isElementOrAncestorSecure`、写后回读校验与失败回退 Step C）；`clickByID` 在显示器休眠时优先走 `kAXPressAction`；新增受控只读/选区动作 `ax_read_value` 与 `ax_select_range`（严格校验 `is_secure` 脱敏，经 `server.go` `POST /debug/ax` 透传）。 |
 | **Worktree 隔离与 5 进程联调 (`python/jev_worker.py`, `go-gateway/cmd/skydive-e2e-live`)** | `jev_worker.py` 硬编码读取仓库根目录 `.models.json`；缺少同时拉起 5 个真实进程并驱动真实 macOS 应用的端到端执行器。 | `jev_worker.py` 支持 `SKYDIVE_MODELS_JSON`；新建 `skydive-e2e-live` 并接入 `build.sh` 编译，统一编排真实 `jev_worker.py (:18761)`、`skydive-gateway (:18762)`、签名版 `SkydiveHost.app`、`skydive-doctor --live-model`、`skydive-mcp`（stdio JSON-RPC 2.0）、`Calculator.app` 与 `TextEdit.app` 6 轮验证及安全负向检查，并在退出时自动清理全部子进程与临时文档。 |
+| **v3.2.1 Opt 1：共创边界标点智能去重 (`ActionExecutor.swift`, `main.swift`)** | Turn 6 `replace_selection` / `replace_last` 改写无尾标点选区且后续字符为 `，`/`。` 等标点时，模型常输出自带句号导致出现 `"。，"` 或 `"。。"` 双标点。 | 在 `ActionExecutor` 新增纯静态函数 `normalizeReplacementPunctuation(oldSpan:afterSpan:replacement:)`，在 `tryNativeAXTextMutation` 与 `typeTextCore` Step C 的 `replace_last`/`replace_selection` 四条路径统一调用并同步更新 `LastDictationAnchor` 与 `detail`；并在 `main.swift` 第 30 项自检 `axDirectAndUTF16SplicePassed` 覆盖 4 组边界标点用例。 |
+| **v3.2.1 Opt 2：`--target-app` Pin 优先级与 `loginwindow` 守卫 (`ScreenObserver.swift`, `main.swift`)** | 非 `pin` 模式下 `resolveEffectiveTargetApp()` 会优先采纳当前 `frontmostApplication`（如 IDE/终端），导致 `--dump-obs --target-app Calculator` 观测错目标。 | 在 `ScreenObserver` 新增 `_pinnedTargetPID` 与 `setPreferredTargetPID(_:pin:)`，`resolveEffectiveTargetApp()` 在 `pin == true` 时优先锁定非 `loginwindow`/非 `ownPID` 目标；`resolveFocusedOrPrimaryEditableAXElement` 追加 `com.apple.loginwindow` 守卫；`runDumpObs(targetAppName:)` 显式以 `pin: true` 锁定目标。 |
+| **v3.2.1 Opt 3：`POST /debug/ax` 回环硬拦截与 E2E 幂等/标点断言 (`server.go`, `gateway_test.go`, `skydive-e2e-live`)** | `POST /debug/ax` 缺少源 IP 回环校验；`Calculator` 连跑未先清零可能受上次残留数字影响；`TextEdit` Turn 6 缺少双标点断言。 | `server.go` 新增 `isLoopbackRemoteAddr` 仅放行 `127.0.0.1`/`::1`，非回环返回 `403 loopback_only`；`gateway_test.go` 新增 `TestDebugAXLoopbackOnly`；`skydive-e2e-live` 校验 `--dump-obs --target-app Calculator` 返回 `计算器`/`Calculator`、增加 `AC/C` 清零保证幂等，并在 TextEdit Turn 6 断言不含 `"。，"` 与 `"。。"`。 |
 
-### 2. v3.2 实测验证结果（2026-12-20）
+### 2. v3.2.1 解锁桌面全量实测验证结果（2026-12-20）
 
 - **构建与门禁 (`./build.sh --release --test`)**：**PASS**
-  - Go static binaries (`skydive-gateway`、`skydive-mcp`、`skydive-doctor`、`skydive-e2e-live`) 编译通过，`go test -race -v ./...` 全绿。
-  - Swift Release 编译 0 错误 0 警告，Apple Development 证书签名完成，`SkydiveHost --self-test` **30/30** 全绿（含新增 `axDirectAndUTF16SplicePassed: true`）。
-- **无屏兜底观测 (`SkydiveHost --dump-obs --target-app Calculator`)**：**退出码 0（`48ms`）**
-  - 实测输出：`capture_mode: "ax_direct"`，`frontmost_app: "计算器"`，`ax_visited: 0`，`ax_timed_out: false`，零 `"No display found"` 报错。
-- **真实 5 进程联调执行器 (`skydive-e2e-live`)**：
-  - `Process1: jev_worker (:18761)`：**PASS**（`3026ms`，`/health` `status=ok`，`/audio/chunk` `buffered_bytes=5120`）
-  - `Process2: skydive-gateway (:18762)`：**PASS**（`255ms`，`visual=ax_ocr_semantic_standby`）
-  - `Process3: SkydiveHost.app`：**PASS**（`2421ms`，`host_connected=true`，`voice_engine=vokie`）
-  - `Process4: skydive-doctor --live-model`：**PASS**（`346ms`，`live_ok=true`，`ttft=247ms`，`blocked=[qwen3-vl]`，`raw_key_leak=false`）
-  - `Process5: skydive-mcp (JSON-RPC 2.0)`：**PASS**（`83ms`，`initialize` + 7 工具 + `skydive_status` + `skydive_set_mode` + `skydive_app_notes` `add/list/clear`）
-  - `Security Negative Checks`：**PASS**（`0ms`，`api.openai.com -> 403`、`qwen3-vl -> 400`、`/traces` 扫描 `880` 字节零明文 `sk-` 泄漏）
-  - **环境阻塞项（真实桌面窗口 `Calculator.app` 与 `TextEdit.app` Turn 2–6）**：当前会话处于锁屏状态（`CGSSessionScreenIsLocked == 1`，遵守系统安全边界不解锁屏幕/不触碰 `loginwindow`）。macOS WindowServer 在锁屏期间将跨进程 `kAXWindowsAttribute` 与 `kAXFocusedUIElementAttribute` 脱敏返回为 `<AXUIElement Application>` 占位节点（无 `AXWindow`/`AXButton`/`AXTextArea` 子树），因此 `Calculator` 返回 `ui_elements_count=0`、`TextEdit` Turn 1 `open_app(文本编辑)` 成功执行后 Turn 2 `ax_read_value` 返回 `ax_element_not_found`。在已登录未锁屏的标准用户桌面会话中复跑 `./go-gateway/bin/skydive-e2e-live` 即可完成 `Calculator` 与 `TextEdit` 6 轮全量端到端验收。
+  - Go static binaries (`skydive-gateway`、`skydive-mcp`、`skydive-doctor`、`skydive-e2e-live`) 编译通过；`go test -race -v ./...` 全绿（含 `internal/gateway` **17/17 PASS**，新增 `TestDebugAXLoopbackOnly` `0.00s` + `skydive-mcp` `TestAllSevenMCPTools` PASS）。
+  - Swift Release 编译 0 错误 0 警告，Apple Development 证书签名完成，`SkydiveHost --self-test` **30/30** 全绿（含扩展后的 `axDirectAndUTF16SplicePassed: true`）。
+- **锁定目标观测 (`SkydiveHost --dump-obs --target-app Calculator`)**：**退出码 0（`observe_ms: 179ms`）**
+  - 实测输出：`frontmost_app: "计算器"`（未受前台 IDE 干扰）、`capture_mode: "window"`、`ui_elements_count: 25`、`ax_visited: 37`、`ax_elapsed_ms: 27`、`ax_timed_out: false`。
+- **真实 5 进程 + 解锁桌面 GUI 全量 8/8 联调 (`skydive-e2e-live`)**：**8/8 PASS**
+  - `Process1: jev_worker (:18761)`：**PASS**（`4019ms`，`health=ok`，`buffered_bytes=5120`）
+  - `Process2: skydive-gateway (:18762)`：**PASS**（`759ms`，`visual=ax_ocr_semantic_standby`）
+  - `Process3: SkydiveHost.app`：**PASS**（`2420ms`，`host_connected=true`，`voice_engine=vokie`）
+  - `Process4: skydive-doctor --live-model`：**PASS**（`1320ms`，`live_ok=true`，`ttft=652ms`，`visual=ax_ocr_semantic_standby`，`blocked=[qwen3-vl]`，`raw_key_leak=false`）
+  - `Process5: skydive-mcp (JSON-RPC 2.0)`：**PASS**（`642ms`，`initialize` + 7 工具 + `status(host_connected=true)` + `set_mode(cursorless=true)` + `app_notes(add/list/clear)`）
+  - `Desktop E2E 1: Calculator (7+8=15)`：**PASS**（`7655ms`，`capture_mode=window`，`ui_elements=25`，先点击 `AC` 归零再 `7+8=`，`result_contains=15`，规划模型 `qwen4-35b-a3b+qwen4-35b-a3b` `latency_ms=4669`）
+  - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`5944ms`，`6 turns verified`，`final_snippet="我的生活\\n本年度，本人首次独立主导并负责一个完整的桌面语音智能体项目，感觉收获特别大。"`，零 `"。，"` / `"。。"` 双标点）
+  - `Security Negative Checks`：**PASS**（`1ms`，`openai.com->403`、`qwen3-vl->400`、`/traces` 扫描 `1494` 字节 `raw_sk_leaks=0`）

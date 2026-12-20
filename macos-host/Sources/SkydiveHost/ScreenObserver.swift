@@ -566,6 +566,7 @@ final class ScreenObserver: @unchecked Sendable {
     private var _lastFrameDiffScore: Double = 0.0
     private var _focusPollTimer: DispatchSourceTimer?
     private var _preferredTargetPID: pid_t = -1
+    private var _pinnedTargetPID: Bool = false
 
     var onOSFocusContextChanged: ((OSFocusContext) -> Void)?
     var onDesktopEvent: (([String: Any]) -> Void)?
@@ -974,17 +975,28 @@ final class ScreenObserver: @unchecked Sendable {
         return s
     }
 
-    func setPreferredTargetPID(_ pid: pid_t) {
+    func setPreferredTargetPID(_ pid: pid_t, pin: Bool = false) {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         guard pid > 0, pid != ownPID else { return }
         withLock {
             _preferredTargetPID = pid
+            _pinnedTargetPID = pin
         }
         enableAXForApp(pid: pid)
     }
 
     func resolveEffectiveTargetApp() -> (name: String, pid: pid_t) {
         let ownPID = ProcessInfo.processInfo.processIdentifier
+        let (prefPID, isPinned) = withLock { (_preferredTargetPID, _pinnedTargetPID) }
+        if isPinned,
+           prefPID > 0,
+           prefPID != ownPID,
+           let prefApp = NSRunningApplication(processIdentifier: prefPID),
+           !prefApp.isTerminated,
+           prefApp.bundleIdentifier != "com.apple.loginwindow" {
+            return (prefApp.localizedName ?? "Unknown", prefPID)
+        }
+
         if let front = NSWorkspace.shared.frontmostApplication,
            front.activationPolicy == .regular,
            front.processIdentifier != ownPID,
@@ -995,7 +1007,6 @@ final class ScreenObserver: @unchecked Sendable {
             return (front.localizedName ?? "Unknown", pid)
         }
 
-        let prefPID = withLock { _preferredTargetPID }
         if prefPID > 0,
            prefPID != ownPID,
            let prefApp = NSRunningApplication(processIdentifier: prefPID),
@@ -1073,6 +1084,9 @@ final class ScreenObserver: @unchecked Sendable {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let targetPID = (pid != nil && pid! > 0) ? pid! : resolveEffectiveTargetApp().pid
         guard targetPID > 0, targetPID != ownPID else { return nil }
+        if NSRunningApplication(processIdentifier: targetPID)?.bundleIdentifier == "com.apple.loginwindow" {
+            return nil
+        }
 
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.05)

@@ -1240,12 +1240,33 @@ func runSelfTest() -> Never {
         let spliceClamp = ActionExecutor.spliceUTF16Text(full: sampleUTF16, location: 999, length: 10, replacement: "X")
         let effTarget = ScreenObserver.shared.resolveEffectiveTargetApp()
         let ownPID = ProcessInfo.processInfo.processIdentifier
+        let punctCase1 = ActionExecutor.normalizeReplacementPunctuation(
+            oldSpan: "负责一个完整的桌面语音智能体项目",
+            afterSpan: "，感觉收获特别大。",
+            replacement: "主导了一个完整的桌面语音智能体项目。"
+        ) == "主导了一个完整的桌面语音智能体项目"
+        let punctCase2 = ActionExecutor.normalizeReplacementPunctuation(
+            oldSpan: "第一句。",
+            afterSpan: "。下一句",
+            replacement: "修订第一句。"
+        ) == "修订第一句"
+        let punctCase3 = ActionExecutor.normalizeReplacementPunctuation(
+            oldSpan: "一段完整的句子。",
+            afterSpan: "\n下一段",
+            replacement: "改写后的句子。"
+        ) == "改写后的句子。"
+        let punctCase4 = ActionExecutor.normalizeReplacementPunctuation(
+            oldSpan: "一个词",
+            afterSpan: "的说明",
+            replacement: "更好的词。"
+        ) == "更好的词。"
         let axDirectAndUTF16SplicePassed =
             spliceInsert.result == "Hello你好👋🚀世界!" && spliceInsert.newCursorUTF16 == 11
             && spliceReplace.result == "Hello你好🎉AB世界!" && spliceReplace.newCursorUTF16 == 11
             && spliceDelete.result == "Hello👋世界!" && spliceDelete.newCursorUTF16 == 5
             && spliceClamp.result == "Hello你好👋世界!X" && spliceClamp.newCursorUTF16 == 13
             && !effTarget.name.isEmpty && effTarget.pid != ownPID
+            && punctCase1 && punctCase2 && punctCase3 && punctCase4
 
         let report: [String: Any] = [
             "permissions": [
@@ -1381,7 +1402,7 @@ func runDumpObs(targetAppName: String? = nil) -> Never {
             return loc == lower || bName == lower || loc.contains(lower) || bName.contains(lower)
         }
         if let app = matchedApp {
-            ScreenObserver.shared.setPreferredTargetPID(app.processIdentifier)
+            ScreenObserver.shared.setPreferredTargetPID(app.processIdentifier, pin: true)
         } else {
             fputs("Warning: target app '\(rawTarget)' is not currently running\n", stderr)
         }
