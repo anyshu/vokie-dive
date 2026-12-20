@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/http"
@@ -1031,9 +1032,19 @@ func (s *Server) hasHostConn() bool {
 }
 
 // runMultiStepGUILoop executes a bounded closed-loop ReAct cycle (observe -> plan -> guard -> execute)
-// using external Visual Actor when VisualReady() is true, or AX+OCR Semantic Grounder (qwen4-35b-a3b) on standby.
+// using Capability Glasses pixel VLM (deepseek-v4.1-flash -> qwen4-35b-a3b -> Qwen3.8-27B) with visual_diff self-check,
+// falling back to AX+OCR Semantic Grounder when disabled or unavailable.
 func (s *Server) runMultiStepGUILoop(ctx context.Context, epoch uint64, goal string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
 	return s.runMultiStepGUILoopWithUtterance(ctx, epoch, goal, "", guideOnly, maxSteps)
+}
+
+func hashFrameB64(s string) uint64 {
+	if s == "" {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
 }
 
 func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uint64, goal, rawUtterance string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
@@ -1070,7 +1081,8 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 	var executedSteps int
 	var lastSingleAction map[string]any
 	var lastWasHighRisk bool
-	calcFastExecuted := false
+	var prevFrameHash uint64
+	var prevFrontApp string
 
 	for step := 1; step <= maxSteps; step++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1115,119 +1127,76 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			obs.FrontmostPID = osCtx.FrontmostPID
 		}
 
-		if !guideOnly && executedSteps == 0 && !fastpath.IsCalculatorApp(obs.FrontmostApp) && (fastpath.WantsCalculatorApp(goal) || fastpath.WantsCalculatorApp(rawUtterance)) {
-			openAct := map[string]any{"action": "open_app", "name": "Calculator", "wait_settle": true}
-			outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, openAct, step, maxSteps)
-			if outcome.highRiskArmed {
-				lastWasHighRisk = true
-			}
-			if outcome.repeatTripped {
-				return "repeat_breaker_tripped: " + outcome.repeatSig, totalMs, modelUsed, nil
-			}
-			if outcome.dryRunPreviewed {
-				return fmt.Sprintf("dry_run_preview(open_app): %s", outcome.repeatSig), totalMs, modelUsed, nil
-			}
-			if outcome.highRiskCancelled {
-				return "cancelled_high_risk", totalMs, modelUsed, nil
-			}
-			executedSteps++
-			lastSingleAction = openAct
-			stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=open_app name=Calculator ok=%v detail=%s", step, outcome.stepOK, outcome.stepDetail))
-			continue
-		}
-
-		if !guideOnly && !calcFastExecuted && fastpath.IsCalculatorApp(obs.FrontmostApp) {
-			plan, ok := fastpath.CompileCalculatorSequence(goal, obs.FrontmostApp, obs.UIElements)
-			if !ok && strings.TrimSpace(rawUtterance) != "" {
-				plan, ok = fastpath.CompileCalculatorSequence(rawUtterance, obs.FrontmostApp, obs.UIElements)
-			}
-			if ok {
-				calcFastExecuted = true
-				seqAct := map[string]any{
-					"action":      "click_sequence",
-					"ids":         plan.ButtonIDs,
-					"wait_settle": true,
-				}
-				outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, seqAct, step, maxSteps)
-				if outcome.highRiskArmed {
-					lastWasHighRisk = true
-				}
-				if outcome.repeatTripped {
-					return "repeat_breaker_tripped: " + outcome.repeatSig, totalMs, modelUsed, nil
-				}
-				if outcome.dryRunPreviewed {
-					return fmt.Sprintf("dry_run_preview(click_sequence): %s", outcome.repeatSig), totalMs, modelUsed, nil
-				}
-				if outcome.highRiskCancelled {
-					return "cancelled_high_risk", totalMs, modelUsed, nil
-				}
-				if outcome.stepOK {
-					if plan.ClearOnly {
-						return "计算器已清零 (AC)", totalMs, "calc-deterministic-ax", nil
-					}
-					if !s.hasHostConn() || plan.Expected == "" {
-						return fmt.Sprintf("已完成计算: %s = %s", plan.Expression, plan.Expected), totalMs, "calc-deterministic-ax", nil
-					}
-					var verifyObs protocol.ObservationResponse
-					if vResp, vErr := s.HostRPC(ctx, map[string]any{
-						"type":               "observe_request",
-						"epoch":              epoch,
-						"som_mode":           "clean",
-						"region_union_popup": true,
-					}, 4*time.Second); vErr == nil {
-						if b, mErr := json.Marshal(vResp); mErr == nil {
-							_ = json.Unmarshal(b, &verifyObs)
-						}
-					}
-					var observedTexts []string
-					for _, el := range verifyObs.OCRElements {
-						norm := normalizeCalcDisplay(el.Text)
-						if norm != "" {
-							observedTexts = append(observedTexts, norm)
-						}
-						if norm == plan.Expected {
-							return fmt.Sprintf("已完成计算: %s = %s (display_verified)", plan.Expression, plan.Expected), totalMs, "calc-deterministic-ax", nil
-						}
-					}
-					executedSteps++
-					lastSingleAction = seqAct
-					stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=click_sequence expr=%s expected=%s observed_ocr=%v ok=true detail=%s",
-						step, plan.Expression, plan.Expected, observedTexts, outcome.stepDetail))
-					continue
-				}
-				executedSteps++
-				lastSingleAction = seqAct
-				stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=click_sequence ok=false detail=%s", step, outcome.stepDetail))
-				continue
-			}
-		}
-
 		if s.Router == nil {
 			return "", 0, "", errors.New("model_router_unconfigured")
 		}
 
-		// Plan next step
+		currHash := hashFrameB64(obs.ScreenshotB64)
+		visualDiff := ""
+		if executedSteps > 0 {
+			if prevFrameHash != 0 && currHash != 0 {
+				visualDiff = fmt.Sprintf("screen_pixels_changed=%v, prev_app=%s, curr_app=%s", currHash != prevFrameHash, prevFrontApp, obs.FrontmostApp)
+			} else {
+				visualDiff = fmt.Sprintf("prev_app=%s, curr_app=%s", prevFrontApp, obs.FrontmostApp)
+			}
+		}
+
+		// Plan next step (Capability Glasses vision-first routing with AX+OCR semantic fallback)
 		var act map[string]any
 		var stepMs int64
 		var planErr error
 
-		if s.Router.VisualReady() {
-			elJSON, _ := json.Marshal(obs.UIElements)
-			act, stepMs, planErr = s.Router.StreamVisualAction(ctx, modelclient.VisualRequest{
+		cfg := s.Router.GetConfig()
+		usePixelVLM := s.Router.VisualReady() && (obs.ScreenshotB64 != "" || strings.EqualFold(cfg.VisualEnabled, "enabled"))
+		if usePixelVLM {
+			uiSlice := obs.UIElements
+			if len(uiSlice) > 80 {
+				uiSlice = uiSlice[:80]
+			}
+			ocrSlice := obs.OCRElements
+			if len(ocrSlice) > 40 {
+				ocrSlice = ocrSlice[:40]
+			}
+			elJSON, _ := json.Marshal(uiSlice)
+			ocrJSON, _ := json.Marshal(ocrSlice)
+			var visualModel string
+			act, stepMs, visualModel, planErr = s.Router.StreamVisualActionWithModel(ctx, modelclient.VisualRequest{
 				Goal:          goal,
+				RawUtterance:  rawUtterance,
+				FrontmostApp:  obs.FrontmostApp,
+				WindowTitle:   obs.WindowTitle,
+				ActiveURL:     obs.ActiveURL,
 				ScreenshotB64: obs.ScreenshotB64,
 				ElementsJSON:  string(elJSON),
+				OCRJSON:       string(ocrJSON),
+				StepHistory:   stepHistory,
+				VisualDiff:    visualDiff,
 				GuideOnly:     guideOnly,
 			}, nil)
 			totalMs += stepMs
 			if planErr == nil && act != nil {
-				modelUsed = s.Router.GetConfig().VisualModel
+				if visualModel != "" {
+					modelUsed = visualModel
+				} else {
+					modelUsed = cfg.VisualModel
+				}
+				s.RecordTrace("pixel_vlm_step", fmt.Sprintf("step=%d model=%s action=%v", step, modelUsed, act["action"]), map[string]any{
+					"step":       step,
+					"model":      modelUsed,
+					"latency_ms": stepMs,
+					"has_image":  obs.ScreenshotB64 != "",
+					"action":     act["action"],
+				})
 			}
 		}
-		if !s.Router.VisualReady() || planErr != nil || act == nil {
+		if !usePixelVLM || planErr != nil || act == nil {
+			semanticGoal := goal
+			if strings.TrimSpace(rawUtterance) != "" && strings.TrimSpace(rawUtterance) != strings.TrimSpace(goal) {
+				semanticGoal = fmt.Sprintf("%s (原始口述: %s)", goal, rawUtterance)
+			}
 			var semanticModel string
 			act, stepMs, semanticModel, planErr = s.Router.RouteSemanticGUIActionWithModel(ctx, modelclient.SemanticGUIRequest{
-				Goal:         goal,
+				Goal:         semanticGoal,
 				FrontmostApp: obs.FrontmostApp,
 				WindowTitle:  obs.WindowTitle,
 				ActiveURL:    obs.ActiveURL,
@@ -1240,7 +1209,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			if semanticModel != "" {
 				modelUsed = semanticModel
 			} else {
-				modelUsed = s.Router.GetConfig().DirectorModel
+				modelUsed = cfg.DirectorModel
 			}
 			if planErr != nil {
 				return "planner_error", totalMs, modelUsed, planErr
@@ -1270,8 +1239,21 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			if lbl, _ := act["label"].(string); strings.TrimSpace(lbl) == "" {
 				act["label"] = goal
 			}
+			idVal, hasID := extractFloat(act["id"])
+			_, hasX := extractFloat(act["x"])
+			_, hasY := extractFloat(act["y"])
+			if (!hasID || idVal <= 0) && (!hasX || !hasY) {
+				act["x"] = 500
+				act["y"] = 220
+			}
 			if s.hasHostConn() {
 				s.dispatchExecute(ctx, epoch, "", duplex.TierS0, act)
+			}
+			labelStr, _ := act["label"].(string)
+			summary, _ := act["summary"].(string)
+			summary = strings.TrimSpace(summary)
+			if summary != "" && summary != strings.TrimSpace(labelStr) {
+				return fmt.Sprintf("annotate: %v (%s)", act["label"], summary), totalMs, modelUsed, nil
 			}
 			return fmt.Sprintf("annotate: %v", act["label"]), totalMs, modelUsed, nil
 		}
@@ -1320,14 +1302,33 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 						if roiB64 == "" {
 							roiB64 = roiObs.ScreenshotB64
 						}
-						roiEls, _ := json.Marshal(roiObs.UIElements)
-						if retryAct, rvms, rerr := s.Router.StreamVisualAction(ctx, modelclient.VisualRequest{
+						roiUI := roiObs.UIElements
+						if len(roiUI) > 80 {
+							roiUI = roiUI[:80]
+						}
+						roiOCR := roiObs.OCRElements
+						if len(roiOCR) > 40 {
+							roiOCR = roiOCR[:40]
+						}
+						roiEls, _ := json.Marshal(roiUI)
+						roiOCRJSON, _ := json.Marshal(roiOCR)
+						if retryAct, rvms, rModel, rerr := s.Router.StreamVisualActionWithModel(ctx, modelclient.VisualRequest{
 							Goal:          goal + " (2x Retina ROI retry)",
+							RawUtterance:  rawUtterance,
+							FrontmostApp:  roiObs.FrontmostApp,
+							WindowTitle:   roiObs.WindowTitle,
+							ActiveURL:     roiObs.ActiveURL,
 							ScreenshotB64: roiB64,
 							ElementsJSON:  string(roiEls),
+							OCRJSON:       string(roiOCRJSON),
+							StepHistory:   stepHistory,
+							VisualDiff:    "2x_retina_roi_retry",
 							GuideOnly:     false,
 						}, nil); rerr == nil && retryAct != nil {
 							totalMs += rvms
+							if rModel != "" {
+								modelUsed = rModel
+							}
 							retryOut := s.guardAndExecuteGUIStep(ctx, epoch, goal, roiObs, retryAct, step, maxSteps)
 							if retryOut.highRiskArmed {
 								lastWasHighRisk = true
@@ -1351,10 +1352,12 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			}
 		}
 
+		prevFrameHash = currHash
+		prevFrontApp = obs.FrontmostApp
 		executedSteps++
 		lastSingleAction = act
-		stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=%s id=%v text=%v op=%v ok=%v detail=%s",
-			step, actName, act["id"], act["text"], act["op"], stepOK, stepDetail))
+		stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=%s id=%v ids=%v x=%v y=%v text=%v op=%v ok=%v detail=%s",
+			step, actName, act["id"], act["ids"], act["x"], act["y"], act["text"], act["op"], stepOK, stepDetail))
 	}
 
 	if executedSteps == 1 && !snap.Working.DryRun && !lastWasHighRisk && !guideOnly && lastSingleAction != nil {
@@ -1660,23 +1663,6 @@ func isSingleDigitClickID(act map[string]any, elements []protocol.UIElement) boo
 		}
 	}
 	return false
-}
-
-func normalizeCalcDisplay(s string) string {
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case ' ', '\t', '\r', '\n', ',', '\u200B', '\u200C', '\u200D', '\u200E', '\u200F', '\uFEFF':
-			return -1
-		default:
-			if r >= '\u202A' && r <= '\u202E' {
-				return -1
-			}
-			if r >= '\u2066' && r <= '\u2069' {
-				return -1
-			}
-			return r
-		}
-	}, s)
 }
 
 func (s *Server) dispatchExecute(ctx context.Context, epoch uint64, txID, tier string, action map[string]any) map[string]any {

@@ -534,12 +534,15 @@ func TestQwen3VLQuarantineAndPluggableVisualSlot(t *testing.T) {
 		t.Fatalf("expected SaveProfile to reject Qwen3-VL-Plus, got %v", err)
 	}
 
-	// 3. Default standby status without explicit visual_url
-	if router.VisualReady() {
-		t.Fatalf("expected VisualReady()=false by default")
+	// 3. Default Capability Glasses active status (deepseek-v4.1-flash) without explicit visual_url
+	if !router.VisualReady() {
+		t.Fatalf("expected VisualReady()=true by default (Capability Glasses)")
 	}
-	if got := router.VisualModuleStatus(); got != "ax_ocr_semantic_standby" {
-		t.Fatalf("expected ax_ocr_semantic_standby, got %q", got)
+	if gotModel := router.GetConfig().VisualModel; gotModel != "deepseek-v4.1-flash" {
+		t.Fatalf("expected default VisualModel=deepseek-v4.1-flash, got %q", gotModel)
+	}
+	if got := router.VisualModuleStatus(); got != "capability_glasses_pixel_vlm_active" {
+		t.Fatalf("expected capability_glasses_pixel_vlm_active, got %q", got)
 	}
 
 	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
@@ -549,7 +552,7 @@ func TestQwen3VLQuarantineAndPluggableVisualSlot(t *testing.T) {
 	srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/status", nil))
 	var st map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &st)
-	if st["visual_module_status"] != "ax_ocr_semantic_standby" || st["visual_enabled"] != "auto" {
+	if st["visual_module_status"] != "capability_glasses_pixel_vlm_active" || st["visual_enabled"] != "auto" {
 		t.Fatalf("unexpected /status visual fields: %v", st)
 	}
 
@@ -577,7 +580,7 @@ func TestQwen3VLQuarantineAndPluggableVisualSlot(t *testing.T) {
 		t.Fatalf("expected standby when disabled, code=%d ready=%v status=%s", w.Code, router.VisualReady(), router.VisualModuleStatus())
 	}
 
-	// M1: Setting visual_url equal to director_url resets VisualExplicitURL=false; changing director_url refreshes VisualURL when !VisualExplicitURL
+	// M1: Setting visual_url equal to director_url resets VisualExplicitURL=false and restores capability_glasses_pixel_vlm_active under auto; changing director_url refreshes VisualURL when !VisualExplicitURL
 	if err := router.UpdateConfig(modelclient.Config{
 		VisualEnabled: "auto",
 		VisualURL:     "https://next-api.fazhiplus.com/v1",
@@ -585,8 +588,8 @@ func TestQwen3VLQuarantineAndPluggableVisualSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfgM1 := router.GetConfig()
-	if cfgM1.VisualExplicitURL || router.VisualReady() || router.VisualModuleStatus() != "ax_ocr_semantic_standby" {
-		t.Fatalf("expected VisualExplicitURL reset when matching director_url, got %+v", cfgM1)
+	if cfgM1.VisualExplicitURL || !router.VisualReady() || router.VisualModuleStatus() != "capability_glasses_pixel_vlm_active" {
+		t.Fatalf("expected VisualExplicitURL reset & capability_glasses_pixel_vlm_active when matching director_url, got %+v", cfgM1)
 	}
 	if err := router.UpdateConfig(modelclient.Config{
 		DirectorURL: "https://alt-gateway.example.local/v1",
@@ -594,7 +597,7 @@ func TestQwen3VLQuarantineAndPluggableVisualSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfgM1b := router.GetConfig()
-	if cfgM1b.VisualURL != "https://alt-gateway.example.local/v1" || cfgM1b.VisualExplicitURL {
+	if cfgM1b.VisualURL != "https://alt-gateway.example.local/v1" || cfgM1b.VisualExplicitURL || router.VisualModuleStatus() != "capability_glasses_pixel_vlm_active" {
 		t.Fatalf("expected VisualURL synced to DirectorURL when !VisualExplicitURL, got %+v", cfgM1b)
 	}
 }
@@ -1544,8 +1547,99 @@ func TestASRFinalEmitsCommitUtteranceAndRetainsCompoundS1(t *testing.T) {
 	}
 }
 
-func TestCalculatorMultiDigitClickSequenceAndBackspaceNotHighRisk(t *testing.T) {
-	srv := NewServer(Options{DataDir: t.TempDir(), ConfirmTimeout: 80 * time.Millisecond})
+func TestCapabilityGlassesPixelVLMMultiStepVisualDiffAndFailover(t *testing.T) {
+	var mu sync.Mutex
+	type vlmReqRecord struct {
+		Model      string
+		TextPrompt string
+		ImageURL   string
+	}
+	var recordedReqs []vlmReqRecord
+	var failPrimaryWith502 atomic.Bool
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(body, &payload)
+
+		var textPrompt, imageURL string
+		if len(payload.Messages) >= 2 {
+			if parts, ok := payload.Messages[1].Content.([]any); ok {
+				for _, p := range parts {
+					pm, _ := p.(map[string]any)
+					if pm["type"] == "text" {
+						textPrompt, _ = pm["text"].(string)
+					} else if pm["type"] == "image_url" {
+						if iu, ok := pm["image_url"].(map[string]any); ok {
+							imageURL, _ = iu["url"].(string)
+						}
+					}
+				}
+			}
+		}
+
+		mu.Lock()
+		recordedReqs = append(recordedReqs, vlmReqRecord{
+			Model:      payload.Model,
+			TextPrompt: textPrompt,
+			ImageURL:   imageURL,
+		})
+		mu.Unlock()
+
+		if failPrimaryWith502.Load() && payload.Model == "deepseek-v4.1-flash" {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"upstream 502"}`))
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		var out string
+		if strings.Contains(textPrompt, "screen_pixels_changed=true") {
+			if strings.Contains(textPrompt, "100 - 20") {
+				out = `{"action":"done","summary":"计算器屏幕显示 80"}`
+			} else if strings.Contains(textPrompt, "100 - 50 - 20") {
+				out = `{"action":"done","summary":"计算器屏幕显示 30"}`
+			} else {
+				out = `{"action":"done","summary":"视觉确认完成"}`
+			}
+		} else if strings.Contains(textPrompt, "100 - 50 - 20") {
+			out = `{"action":"click_sequence","ids":[7,18,23,23,17,15,23,17,19,23,25]}`
+		} else if strings.Contains(textPrompt, "100 - 20") {
+			out = `{"action":"click_sequence","ids":[7,18,23,23,17,19,23,25]}`
+		} else {
+			out = `{"action":"click_sequence","ids":[7,11,21,12,25]}`
+		}
+
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockVLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockVLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !router.VisualReady() || router.GetConfig().VisualModel != "deepseek-v4.1-flash" {
+		t.Fatalf("expected Capability Glasses deepseek-v4.1-flash ready by default, got ready=%v cfg=%+v", router.VisualReady(), router.GetConfig())
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 80 * time.Millisecond})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -1580,9 +1674,9 @@ func TestCalculatorMultiDigitClickSequenceAndBackspaceNotHighRisk(t *testing.T) 
 		{"id": 25, "source": "ax", "role": "button", "text": "等于"},
 	}
 
-	var mu sync.Mutex
 	var dispatchedSequences [][]int
 	currentDisplay := "0"
+	frameB64 := base64.StdEncoding.EncodeToString([]byte("fake-jpeg-frame-0"))
 
 	go func() {
 		for {
@@ -1596,6 +1690,7 @@ func TestCalculatorMultiDigitClickSequenceAndBackspaceNotHighRisk(t *testing.T) 
 			case "observe_request":
 				mu.Lock()
 				disp := currentDisplay
+				img := frameB64
 				mu.Unlock()
 				_ = client.WriteJSON(map[string]any{
 					"type":              "observe_response",
@@ -1603,6 +1698,7 @@ func TestCalculatorMultiDigitClickSequenceAndBackspaceNotHighRisk(t *testing.T) 
 					"observation_epoch": 2,
 					"frontmost_app":     "计算器",
 					"frontmost_pid":     505,
+					"screenshot_b64":    img,
 					"ui_elements":       calcButtons,
 					"ocr_elements": []map[string]any{
 						{"id": 0, "source": "ax", "role": "text", "text": disp},
@@ -1621,10 +1717,16 @@ func TestCalculatorMultiDigitClickSequenceAndBackspaceNotHighRisk(t *testing.T) 
 					}
 					mu.Lock()
 					dispatchedSequences = append(dispatchedSequences, gotIDs)
-					if len(gotIDs) == 8 {
+					switch len(gotIDs) {
+					case 8:
 						currentDisplay = "80"
-					} else if len(gotIDs) == 11 {
+						frameB64 = base64.StdEncoding.EncodeToString([]byte("fake-jpeg-frame-80"))
+					case 11:
 						currentDisplay = "30"
+						frameB64 = base64.StdEncoding.EncodeToString([]byte("fake-jpeg-frame-30"))
+					default:
+						currentDisplay = "15"
+						frameB64 = base64.StdEncoding.EncodeToString([]byte("fake-jpeg-frame-15"))
 					}
 					mu.Unlock()
 				}
@@ -1640,28 +1742,77 @@ func TestCalculatorMultiDigitClickSequenceAndBackspaceNotHighRisk(t *testing.T) 
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Case 1: 100 - 20 -> [7,18,23,23,17,19,23,25]
+	// Case 1: 100 - 20 via Capability Glasses deepseek-v4.1-flash -> click_sequence -> visual_diff(screen_pixels_changed=true) -> done
 	d1, _, m1, err1 := srv.runMultiStepGUILoop(context.Background(), 1, "100 - 20", false, 12)
-	if err1 != nil || !strings.Contains(d1, "80") || !strings.Contains(d1, "display_verified") || m1 != "calc-deterministic-ax" {
-		t.Fatalf("expected 100 - 20 display_verified=80, got detail=%q model=%q err=%v", d1, m1, err1)
+	if err1 != nil || !strings.Contains(d1, "80") || m1 != "deepseek-v4.1-flash" {
+		t.Fatalf("expected 100 - 20 via deepseek-v4.1-flash showing 80, got detail=%q model=%q err=%v", d1, m1, err1)
 	}
 
-	// Case 2: 100 - 50 - 20 -> [7,18,23,23,17,15,23,17,19,23,25]
+	// Case 2: 100 - 50 - 20 via Capability Glasses deepseek-v4.1-flash
 	d2, _, m2, err2 := srv.runMultiStepGUILoop(context.Background(), 1, "100 - 50 - 20", false, 12)
-	if err2 != nil || !strings.Contains(d2, "30") || !strings.Contains(d2, "display_verified") || m2 != "calc-deterministic-ax" {
-		t.Fatalf("expected 100 - 50 - 20 display_verified=30, got detail=%q model=%q err=%v", d2, m2, err2)
+	if err2 != nil || !strings.Contains(d2, "30") || m2 != "deepseek-v4.1-flash" {
+		t.Fatalf("expected 100 - 50 - 20 via deepseek-v4.1-flash showing 30, got detail=%q model=%q err=%v", d2, m2, err2)
+	}
+
+	// Case 3: 3-tier failover: when deepseek-v4.1-flash returns HTTP 502, seamlessly fails over to qwen4-35b-a3b with same image_url
+	failPrimaryWith502.Store(true)
+	d3, _, m3, err3 := srv.runMultiStepGUILoop(context.Background(), 1, "7 + 8", false, 12)
+	if err3 != nil || m3 != "qwen4-35b-a3b" {
+		t.Fatalf("expected failover to qwen4-35b-a3b on primary 502, got detail=%q model=%q err=%v", d3, m3, err3)
 	}
 
 	mu.Lock()
 	seqs := append([][]int(nil), dispatchedSequences...)
+	reqs := append([]vlmReqRecord(nil), recordedReqs...)
 	mu.Unlock()
+
 	want1 := []int{7, 18, 23, 23, 17, 19, 23, 25}
 	want2 := []int{7, 18, 23, 23, 17, 15, 23, 17, 19, 23, 25}
-	if len(seqs) != 2 || !reflect.DeepEqual(seqs[0], want1) || !reflect.DeepEqual(seqs[1], want2) {
-		t.Fatalf("dispatched sequences mismatch: got %v, want [%v, %v]", seqs, want1, want2)
+	want3 := []int{7, 11, 21, 12, 25}
+	if len(seqs) != 3 || !reflect.DeepEqual(seqs[0], want1) || !reflect.DeepEqual(seqs[1], want2) || !reflect.DeepEqual(seqs[2], want3) {
+		t.Fatalf("dispatched sequences mismatch: got %v, want [%v, %v, %v]", seqs, want1, want2, want3)
+	}
+	sawVisualDiffChanged := false
+	sawFailoverWithImage := false
+	for _, rq := range reqs {
+		if !strings.HasPrefix(rq.ImageURL, "data:image/jpeg;base64,") {
+			t.Fatalf("expected multimodal data:image/jpeg;base64,... in request to %s, got %q", rq.Model, rq.ImageURL)
+		}
+		if strings.Contains(rq.TextPrompt, "screen_pixels_changed=true") {
+			sawVisualDiffChanged = true
+		}
+		if rq.Model == "qwen4-35b-a3b" && strings.HasPrefix(rq.ImageURL, "data:image/jpeg;base64,") {
+			sawFailoverWithImage = true
+		}
+	}
+	if !sawVisualDiffChanged {
+		t.Fatalf("expected step 2 visual_diff to include screen_pixels_changed=true")
+	}
+	if !sawFailoverWithImage {
+		t.Fatalf("expected failover to qwen4-35b-a3b to carry same image_url")
 	}
 
-	// Case 3: Calculator button elementTexts "删除" (id=6) & "清空" MUST NOT trigger high-risk confirmation,
+	// Verify /traces recorded pixel_vlm_step with has_image=true
+	wTr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wTr, httptest.NewRequest(http.MethodGet, "/traces", nil))
+	var trPayload struct {
+		Traces []TraceEvent `json:"traces"`
+	}
+	_ = json.Unmarshal(wTr.Body.Bytes(), &trPayload)
+	sawPixelTrace := false
+	for _, tr := range trPayload.Traces {
+		if tr.Kind == "pixel_vlm_step" {
+			if hi, _ := tr.Meta["has_image"].(bool); hi {
+				sawPixelTrace = true
+				break
+			}
+		}
+	}
+	if !sawPixelTrace {
+		t.Fatalf("expected pixel_vlm_step trace with has_image=true")
+	}
+
+	// Case 4: Calculator button elementTexts "删除" (id=6) & "清空" MUST NOT trigger high-risk confirmation,
 	// while destructive goal ("删除文件"), explicit high_risk=true, or Cmd+Q MUST still trigger.
 	calcUI := []protocol.UIElement{
 		{ID: 6, Source: "ax", Role: "button", Text: "删除"},

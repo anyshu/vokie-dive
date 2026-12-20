@@ -1,12 +1,12 @@
-# 05 · Vokie Dive v3.3 深度补强交付总结与 OpenAI Skydive 对标报告
+# 05 · Vokie Dive v3.4 Capability Glasses（能力眼镜）交付总结与 OpenAI Skydive 对标报告
 
-> **分支**：`feat/skydive-live-gateway`（修复分支 `fix/v33-calculator-and-asr-slicing`，基线 `7cd61d5`）  
+> **分支**：`feat/skydive-live-gateway`（演进分支 `feat/v34-capability-glasses-vision`，基线 `04bfdd4`）  
 > **日期**：2026-12-20  
-> **核心原则**：零 OpenAI 官方 API 调用（配置层 + HTTP `RoundTripper` 双层硬拦截 `openai.com` / `*.openai.com`）、硬性隔离 `qwen3-vl*`、可插拔外部视觉模块槽位 + `AX+OCR` 语义兜底、非模型推理零多余 Python（Swift + Go 1.24 原生静态二进制）、自主多门禁验收。
+> **核心原则**：零 OpenAI 官方 API 调用（配置层 + HTTP `RoundTripper` 双层硬拦截 `openai.com` / `*.openai.com`）、硬性隔离 `qwen3-vl*`、**全时像素视觉 Capability Glasses（默认 `deepseek-v4.1-flash` + 3 级多模态容灾 + `visual_diff` 闭环自检）** 与彻底去拐杖化（删除单应用 `calc.go` 特判）、保留 5090 `holo4-27b-nvfp4` 热插拔槽位与 `AX+OCR` 语义兜底、非模型推理零多余 Python（Swift + Go 1.24 原生静态二进制）、自主多门禁验收。
 
 ---
 
-## 一、架构总览（v3.0 虚拟端到端 Live 网关）
+## 一、架构总览（v3.4 Capability Glasses 能力眼镜全时视觉 Live 网关）
 
 ```mermaid
 flowchart LR
@@ -27,9 +27,9 @@ flowchart LR
   end
 
   subgraph MODELS["非 OpenAI 模型集群 (next-api.fazhiplus.com/v1)"]
-    M1["LiveDirector & AX+OCR Semantic Grounder: qwen4-35b-a3b<br/>(enable_thinking:false, JSON Mode, Prefix Cache)"]
-    M2["Composer / 热备: Qwen3.8-27B<br/>(划词改写 / 长文共创 / 自动容灾)"]
-    M3["Visual Actor 可插拔槽位: holo4-27b-nvfp4<br/>(默认 ax_ocr_semantic_standby；硬禁 qwen3-vl*)"]
+    M1["LiveDirector & AX+OCR 兜底: qwen4-35b-a3b<br/>(enable_thinking:false, JSON Mode, Prefix Cache)"]
+    M2["Composer / 3级热备: Qwen3.8-27B<br/>(划词改写 / 长文共创 / 多模态容灾)"]
+    M3["Capability Glasses 主像素视觉: deepseek-v4.1-flash<br/>(3级容灾 -> qwen4-35b-a3b -> Qwen3.8-27B；可热插拔 holo4-27b-nvfp4；硬禁 qwen3-vl*)"]
   end
 
   subgraph MLX["可选本机 MLX 协处理器 (:18761)"]
@@ -220,4 +220,35 @@ flowchart LR
   - `Desktop E2E 1: Calculator (4 cases)`：**PASS**（`7939ms`，`capture_mode=window`，`ui_elements=25`，4 组全部走 `calc-deterministic-ax` 并在写后 `ocr_elements` 精确核验 `display_verified`：`7+8=15` `522ms`、`100-20=80` `452ms`、`100-50-20=30` `480ms`、`一千减二百五十加三十五=785` `534ms`）
   - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`5817ms`，`6 turns verified`，零双标点）
   - `Security Negative Checks`：**PASS**（`0ms`，`openai.com->403`、`qwen3-vl->400`，`/traces` 扫描 `1836` 字节 `raw_sk_leaks=0`）
+
+---
+
+## 十、v3.4 Capability Glasses（能力眼镜）全时像素视觉与彻底去拐杖化实机验收
+
+### 1. 架构升级与去拐杖化改造
+
+| 改造模块 | v3.4 Capability Glasses 核心实现 |
+| :--- | :--- |
+| **彻底去拐杖化 (`fastpath/` & `server.go`)** | 删除 `go-gateway/internal/fastpath/calc.go` 与 `calc_test.go`，并移除 `server.go` 内所有 `calc.go` 单应用特判分支与 `normalizeCalcDisplay`；保留 `UtteranceMentionsApp` 并在 `fastpath_test.go` 承接 `TestUtteranceMentionsApp`。所有应用统一走真像素视觉能力眼镜 + 通用 `click_sequence` / `open_app` / `annotate` 闭环。 |
+| **全时像素视觉与 3 级容灾 (`modelclient.go`)** | 默认 `VisualModel` 升级为 `deepseek-v4.1-flash`，`auto` 与 `enabled` 模式默认激活 `capability_glasses_pixel_vlm_active`；写入 Capability Glasses 多模态系统提示词（要求先看截图确认状态再规划，支持零 AX 纯视觉 `click(x,y)`、`click_sequence`、`visual_diff` 自检、以及 `guide_only=true` 看屏问答 + AR `annotate`）；新增 `StreamVisualActionWithModel` 与 `callVisualSSE`，建立 `deepseek-v4.1-flash → qwen4-35b-a3b → Qwen3.8-27B` **3 级多模态容灾链**（单路超时 `10s`，保留 5090 `holo4-27b-nvfp4` 热插拔槽位、`qwen3-vl*` HTTP 400 硬隔离与 `openai.com` HTTP 403 双层硬禁）。 |
+| **视觉优先 ReAct + `visual_diff` 自检 (`server.go`)** | 引入 FNV-1a 帧哈希 `hashFrameB64` 追踪相邻步截图像素变化，生成 `visual_diff`（`screen_pixels_changed=true/false, prev_app, curr_app`）喂回多模态视觉脑做闭环自检；`pixel_vlm_step` 写入 `/traces`（含 `has_image: true`）；升级 `guideOnly` 保留视觉模型 `summary` 与坐标兜底以准确下发 AR `annotate`；更新 `2× Retina roi_focus` 重试改调 `StreamVisualActionWithModel`。 |
+| **控制台、诊断与配置 (`settings.go`, `skydive-doctor`, `.env.example`)** | `GET /settings` 区分展示 `capability_glasses_pixel_vlm_active` 与 `external_pixel_vlm_ready`，支持热插拔 5090 `holo4-27b-nvfp4`；`skydive-doctor --live-model` 同步探测主路由与视觉模型并输出 `live_visual_model`；`.env.example` 默认 `SKYDIVE_VISUAL_MODEL=deepseek-v4.1-flash`。 |
+| **真机发现的端点过滤修复 (`duplex.go`)** | 实机第 5 项长看屏问答 `"看一下当前计算器屏幕上显示的结果数字是多少并标出位置"`（25 字 > 22 字）初跑时暴露 `duplex.go` `commandVerbs` 缺少看屏问答类动词导致被 `ambient_filtered` 误截断；已补充 `"看"、"标"、"指"、"显示"、"屏幕"、"多少"、"什么"、"计算"、"等于"、"检查"、"确认"、"识别"、"读"、"算"` 通用动词，彻底打通自然语言看屏问答。 |
+
+### 2. v3.4 构建、单测与真实 8/8 零拐杖端到端验收实测输出（2026-12-20）
+
+- **去拐杖文件确认**：`test ! -e go-gateway/internal/fastpath/calc.go` 通过。
+- **构建与门禁 (`./build.sh --release --test`)**：**PASS**
+  - Go `CGO_ENABLED=0` 静态二进制编译通过；`go test -race -v ./...` 全绿（`skydive-mcp` PASS、`internal/fastpath` `TestUtteranceMentionsApp` PASS、`internal/gateway` **19/19 PASS**，含更新后的 `TestQwen3VLQuarantineAndPluggableVisualSlot` 与新增 `TestCapabilityGlassesPixelVLMMultiStepVisualDiffAndFailover`）。
+  - Swift Release 编译 0 错误 0 警告，签名完成，`SkydiveHost --self-test` **30/30** 全 `true`。
+- **真实 5 进程 + 解锁桌面 8/8 零拐杖联调 (`./go-gateway/bin/skydive-e2e-live`)**：**8/8 PASS**
+  - `Process1: jev_worker (:18761)`：**PASS**（`3513ms`，`health=ok buffered_bytes=5120`）
+  - `Process2: skydive-gateway (:18762)`：**PASS**（`757ms`，`visual=capability_glasses_pixel_vlm_active`）
+  - `Process3: SkydiveHost.app`：**PASS**（`2426ms`，`host_connected=true voice_engine=vokie`）
+  - `Process4: skydive-doctor --live-model`：**PASS**（`1504ms`，`live_ok=true ttft=665ms visual_ok=true visual_ttft=709ms visual=capability_glasses_pixel_vlm_active model=deepseek-v4.1-flash blocked=[qwen3-vl] raw_key_leak=false`）
+  - `Process5: skydive-mcp (JSON-RPC 2.0)`：**PASS**（`98ms`，7 工具 + `status` + `set_mode` + `app_notes`）
+  - `Desktop E2E 1: Calculator (4+1 QA)`：**PASS**（`14348ms`，`capture_mode=window ui_elements=25`，零 `calc-deterministic`，4 组算例全部由 `qwen4-35b-a3b+deepseek-v4.1-flash` 规划并通过 `ocr_elements` 精确核验：`7+8=15` `1637ms`、`100-20=80` `1439ms`、`100-50-20=30` `1454ms`、`计算一千减二百五十加三十五等于几=785` `1665ms`；第 5 项看屏问答 `"看一下当前计算器屏幕上显示的结果数字是多少并标出位置"` `975ms` 命中 `intent=screen_guide_or_qa`，真像素 VLM 亲眼读出 `785` 并下发 AR 标注 `annotate: 当前显示结果：785`；`/traces` 实测记录 `pixel_vlm_steps=9(has_image=9)`）
+  - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`5799ms`，`6 turns verified`，零双标点）
+  - `Security Negative Checks`：**PASS**（`0ms`，`openai.com->403`、`qwen3-vl->400`，`/traces` 扫描 `4019` 字节 `raw_sk_leaks=0`）
+
 

@@ -396,6 +396,7 @@ func run() int {
 			orch, _ := rep["orchestrator"].(map[string]any)
 			jev, _ := rep["jev_worker"].(map[string]any)
 			live, _ := rep["live_model"].(map[string]any)
+			liveVisual, _ := rep["live_visual_model"].(map[string]any)
 			mcfg, _ := rep["model_config"].(map[string]any)
 			blocked, _ := mcfg["blocked_models"].([]any)
 			hasQwen3VL := false
@@ -408,12 +409,13 @@ func run() int {
 			docOK = orch["ok"] == true &&
 				jev["ok"] == true &&
 				live["ok"] == true &&
+				liveVisual["ok"] == true &&
 				mcfg["non_openai_ok"] == true &&
-				mcfg["visual_module_status"] == "ax_ocr_semantic_standby" &&
+				mcfg["visual_module_status"] == "capability_glasses_pixel_vlm_active" &&
 				hasQwen3VL &&
 				noRawKey
-			docDetail = fmt.Sprintf("live_ok=%v ttft=%vms visual=%v blocked=%v raw_key_leak=%v",
-				live["ok"], live["ttft_ms"], mcfg["visual_module_status"], blocked, !noRawKey)
+			docDetail = fmt.Sprintf("live_ok=%v ttft=%vms visual_ok=%v visual_ttft=%vms visual=%v model=%v blocked=%v raw_key_leak=%v",
+				live["ok"], live["ttft_ms"], liveVisual["ok"], liveVisual["ttft_ms"], mcfg["visual_module_status"], mcfg["visual_model"], blocked, !noRawKey)
 		}
 	} else {
 		docDetail = fmt.Sprintf("err=%v out=%s", docErr, string(docOut))
@@ -428,10 +430,10 @@ func run() int {
 	// Reset mode cursorless back to false for normal desktop checks or keep clean state
 	_, _, _, _ = r.httpJSON(http.MethodPost, r.gwURL+"/mode", map[string]any{"cursorless": false}, 3*time.Second)
 
-	// 6. Real Desktop App E2E 1: Calculator.app
+	// 6. Real Desktop App E2E 1: Calculator.app (4 calc + 1 screen QA + AR annotate)
 	s6Start := time.Now()
 	calcOK, calcDetail := r.runCalculatorE2E(hostBin)
-	r.record("Desktop E2E 1: Calculator (4 cases)", calcOK, s6Start, calcDetail)
+	r.record("Desktop E2E 1: Calculator (4+1 QA)", calcOK, s6Start, calcDetail)
 
 	// 7. Real Desktop App E2E 2: TextEdit.app 6-turn real document flow
 	s7Start := time.Now()
@@ -444,7 +446,7 @@ func run() int {
 	r.record("Security Negative Checks", secOK, s8Start, secDetail)
 
 	// 9. Summary table
-	fmt.Println("\n==================== VOKIE DIVE v3.3 LIVE E2E SUMMARY ====================")
+	fmt.Println("\n==================== VOKIE DIVE v3.4 LIVE E2E SUMMARY ====================")
 	allPass := true
 	for _, res := range r.results {
 		if res.Status != "PASS" {
@@ -662,15 +664,29 @@ func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
 	}
 
 	var verified []string
+	var usedModels []string
 	for _, tc := range cases {
 		code, enqResp, rawEnq, err := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
 			"instruction": tc.instruction,
 			"source":      "e2e",
-		}, 45*time.Second)
+		}, 60*time.Second)
 		if err != nil || code != 200 {
 			return false, fmt.Sprintf("enqueue Calculator %q failed: code=%d err=%v raw=%s", tc.instruction, code, err, rawEnq)
 		}
 		fmt.Printf("  [Calculator /enqueue %q] %v\n", tc.instruction, enqResp)
+
+		taskObj, _ := enqResp["task"].(map[string]any)
+		taskModel, _ := taskObj["model"].(string)
+		if strings.Contains(taskModel, "calc-deterministic") {
+			return false, fmt.Sprintf("Calculator %q illegally used calc-deterministic crutch: model=%q", tc.instruction, taskModel)
+		}
+		if !strings.Contains(taskModel, "deepseek-v4.1-flash") &&
+			!strings.Contains(taskModel, "qwen4-35b-a3b") &&
+			!strings.Contains(taskModel, "Qwen3.8-27B") &&
+			!strings.Contains(taskModel, "holo4-27b-nvfp4") {
+			return false, fmt.Sprintf("Calculator %q missing real visual model in task.model=%q", tc.instruction, taskModel)
+		}
+		usedModels = append(usedModels, taskModel)
 
 		time.Sleep(150 * time.Millisecond)
 		_, obs, _, err := r.httpJSON(http.MethodGet, r.gwURL+"/observe", nil, 8*time.Second)
@@ -691,7 +707,51 @@ func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
 		verified = append(verified, tc.expected)
 	}
 
-	return true, fmt.Sprintf("capture_mode=%s ui_elements=%d ocr_verified=%v", capMode, int(uiCount), verified)
+	// 5th check: Capability Glasses screen QA + AR annotation reading "785"
+	qaInstruction := "看一下当前计算器屏幕上显示的结果数字是多少并标出位置"
+	qaCode, qaResp, qaRaw, qaErr := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": qaInstruction,
+		"source":      "e2e",
+	}, 45*time.Second)
+	if qaErr != nil || qaCode != 200 {
+		return false, fmt.Sprintf("Calculator screen QA failed: code=%d err=%v raw=%s", qaCode, qaErr, qaRaw)
+	}
+	fmt.Printf("  [Calculator QA %q] %v\n", qaInstruction, qaResp)
+	qaTask, _ := qaResp["task"].(map[string]any)
+	qaIntent, _ := qaTask["intent"].(string)
+	qaDetail, _ := qaTask["detail"].(string)
+	if qaIntent != "screen_guide_or_qa" {
+		return false, fmt.Sprintf("Calculator QA expected intent=screen_guide_or_qa, got %q (detail=%q)", qaIntent, qaDetail)
+	}
+	if !strings.Contains(qaDetail, "785") || !strings.Contains(qaDetail, "annotate:") {
+		return false, fmt.Sprintf("Calculator QA expected annotate + 785 in detail, got %q", qaDetail)
+	}
+
+	// Verify /traces contains pixel_vlm_step with has_image=true
+	trCode, trResp, trRaw, trErr := r.httpJSON(http.MethodGet, r.gwURL+"/traces", nil, 5*time.Second)
+	if trErr != nil || trCode != 200 {
+		return false, fmt.Sprintf("GET /traces failed: code=%d err=%v raw=%s", trCode, trErr, trRaw)
+	}
+	tracesList, _ := trResp["traces"].([]any)
+	pixelStepCount := 0
+	pixelWithImageCount := 0
+	for _, item := range tracesList {
+		tr, _ := item.(map[string]any)
+		if tr["kind"] == "pixel_vlm_step" {
+			pixelStepCount++
+			if meta, ok := tr["meta"].(map[string]any); ok {
+				if hi, _ := meta["has_image"].(bool); hi {
+					pixelWithImageCount++
+				}
+			}
+		}
+	}
+	if pixelStepCount == 0 || pixelWithImageCount == 0 {
+		return false, fmt.Sprintf("expected /traces pixel_vlm_step with has_image=true, got pixel_steps=%d has_image=%d", pixelStepCount, pixelWithImageCount)
+	}
+
+	return true, fmt.Sprintf("capture_mode=%s ui_elements=%d ocr_verified=%v qa=%q pixel_vlm_steps=%d(has_image=%d) models=%v",
+		capMode, int(uiCount), verified, clipSnippet(qaDetail, 48), pixelStepCount, pixelWithImageCount, usedModels)
 }
 
 func (r *runner) runTextEditE2E(tempDataDir string) (bool, string) {

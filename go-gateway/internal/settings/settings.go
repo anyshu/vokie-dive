@@ -206,9 +206,9 @@ const spaHTML = `<!doctype html>
             <div class="meta">Rewrite Selection · Long-Form Compose · Auto Backup</div>
           </div>
           <div class="brain">
-            <div class="role">Visual Actor · Plug-in Slot</div>
-            <div class="model" id="bVisual">AX+OCR Semantic</div>
-            <div class="meta" id="bVisualStatus">AX+OCR Semantic Engine Active · Plug-in Slot Ready for 5090 Visual Module</div>
+            <div class="role">Visual Actor · Capability Glasses</div>
+            <div class="model" id="bVisual">deepseek-v4.1-flash</div>
+            <div class="meta" id="bVisualStatus">Capability Glasses Active · Live Screen + 2× Retina ROI (Hot-Plug 5090 Slot Ready)</div>
             <div class="meta" style="color:var(--rose);margin-top:4px;" id="bVisualBlocked">Quarantined: qwen3-vl 已隔离禁用</div>
           </div>
         </div>
@@ -231,20 +231,20 @@ const spaHTML = `<!doctype html>
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
           <div><label>Director Model</label><input id="cfgDirector" placeholder="qwen4-35b-a3b" /></div>
           <div><label>Composer Model</label><input id="cfgComposer" placeholder="Qwen3.8-27B" /></div>
-          <div><label>Visual Model (qwen3-vl blocked)</label><input id="cfgVisual" placeholder="holo4-27b-nvfp4" /></div>
+          <div><label>Visual Model (qwen3-vl blocked)</label><input id="cfgVisual" placeholder="deepseek-v4.1-flash" /></div>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1.6fr;gap:8px;">
           <div>
             <label>Visual Module Mode</label>
             <select id="cfgVisualEnabled">
-              <option value="auto">Standby (AX+OCR) / Auto</option>
-              <option value="enabled">External VLM Enabled</option>
-              <option value="disabled">Standby (AX+OCR) Forced</option>
+              <option value="auto">Capability Glasses Pixel VLM (Auto · Recommended)</option>
+              <option value="enabled">Force Pixel VLM Enabled</option>
+              <option value="disabled">AX+OCR Semantic Fallback Only</option>
             </select>
           </div>
           <div>
-            <label>Visual Module URL (Plug-in Slot, optional)</label>
-            <input id="cfgVisualUrl" placeholder="Blank = AX+OCR Standby · or http://5090-host:8000/v1" />
+            <label>Visual Module URL (Hot-Plug 5090 holo4-27b-nvfp4, optional)</label>
+            <input id="cfgVisualUrl" placeholder="Blank = Capability Glasses Default · or http://5090-host:8000/v1 (holo4-27b-nvfp4)" />
           </div>
         </div>
         <label>API Key (leave blank to keep existing; never displayed in plain text)</label>
@@ -315,16 +315,20 @@ async function refresh(){
     document.getElementById('cfgUrl').value = cfg.director_url || cfg.url || '';
     document.getElementById('cfgDirector').value = cfg.director_model || 'qwen4-35b-a3b';
     document.getElementById('cfgComposer').value = cfg.composer_model || 'Qwen3.8-27B';
-    document.getElementById('cfgVisual').value = cfg.visual_model || 'holo4-27b-nvfp4';
+    document.getElementById('cfgVisual').value = cfg.visual_model || 'deepseek-v4.1-flash';
     document.getElementById('cfgVisualEnabled').value = cfg.visual_enabled || 'auto';
     document.getElementById('cfgVisualUrl').value = cfg.visual_explicit_url ? (cfg.visual_url || '') : '';
     document.getElementById('bDirector').textContent = cfg.director_model || 'qwen4-35b-a3b';
     document.getElementById('bComposer').textContent = cfg.composer_model || 'Qwen3.8-27B';
-    const vReady = (cfg.visual_module_status === 'external_pixel_vlm_ready');
-    document.getElementById('bVisual').textContent = vReady ? (cfg.visual_model || 'holo4-27b-nvfp4') : 'AX+OCR Semantic (' + (cfg.director_model || 'qwen4-35b-a3b') + ')';
-    document.getElementById('bVisualStatus').textContent = vReady
-      ? 'External Pixel VLM Ready · Clean Screen + 2× Retina ROI Crop'
-      : 'AX+OCR Semantic Engine Active · Plug-in Slot Ready for 5090 Visual Module';
+    const vReady = (cfg.visual_module_status === 'capability_glasses_pixel_vlm_active' || cfg.visual_module_status === 'external_pixel_vlm_ready');
+    document.getElementById('bVisual').textContent = vReady ? (cfg.visual_model || 'deepseek-v4.1-flash') : 'AX+OCR Semantic (' + (cfg.director_model || 'qwen4-35b-a3b') + ')';
+    if (cfg.visual_module_status === 'external_pixel_vlm_ready') {
+      document.getElementById('bVisualStatus').textContent = 'External Pixel VLM Ready · Clean Screen + 2× Retina ROI';
+    } else if (cfg.visual_module_status === 'capability_glasses_pixel_vlm_active') {
+      document.getElementById('bVisualStatus').textContent = 'Capability Glasses Active · Live Screen + 2× Retina ROI';
+    } else {
+      document.getElementById('bVisualStatus').textContent = 'AX+OCR Semantic Engine Active · Plug-in Slot Ready for 5090 Visual Module';
+    }
     document.getElementById('bVisualStatus').style.color = vReady ? 'var(--mint)' : 'var(--cyan)';
     const blocked = (cfg.blocked_models || ['qwen3-vl']).join(', ');
     document.getElementById('bVisualBlocked').textContent = 'Isolated / Blocked: ' + blocked + ' 已隔离禁用';

@@ -86,6 +86,7 @@ func main() {
 	}
 
 	var modelCheck map[string]any
+	var visualModelCheck map[string]any
 	if *liveModel && nonOpenAIOK {
 		router, err := modelclient.NewRouter(cfg)
 		if err == nil {
@@ -94,6 +95,14 @@ func main() {
 				modelCheck = map[string]any{"ok": false, "error": redact.Text(err.Error())}
 			} else {
 				modelCheck = res
+			}
+			if cfg.VisualModuleStatus != "ax_ocr_semantic_standby" {
+				vres, verr := router.TestConnection(context.Background(), cfg.VisualURL, cfg.VisualModel, cfg.APIKey)
+				if verr != nil {
+					visualModelCheck = map[string]any{"ok": false, "error": redact.Text(verr.Error())}
+				} else {
+					visualModelCheck = vres
+				}
 			}
 		} else {
 			modelCheck = map[string]any{"ok": false, "error": redact.Text(err.Error())}
@@ -118,8 +127,9 @@ func main() {
 			"api_key_masked":       cfg.APIKeyMasked,
 			"non_openai_ok":        nonOpenAIOK,
 		},
-		"live_model": modelCheck,
-		"hints":      hints,
+		"live_model":        modelCheck,
+		"live_visual_model": visualModelCheck,
+		"hints":             hints,
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")

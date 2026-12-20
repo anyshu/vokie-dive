@@ -38,9 +38,18 @@ const LiveDirectorSystemPrompt = `你是 Vokie Dive 的实时多模态会话总�
 
 const ComposerSystemPrompt = `你是 Vokie Dive 的长文写作与划词改写引擎 (Composer)。只输出改写或创作后的最终正文文本，不要加引号、不要解释、不要客套。`
 
-const VisualActorSystemPrompt = `你是 Vokie Dive 的视觉 GUI 操作执行器 (Visual Actor)。根据当前无遮挡屏幕截图与元素坐标表，输出单个严格 JSON 动作对象：
-{"action":"click|click_id|click_sequence|type_text|hotkey|scroll|annotate|done","id":0,"ids":[],"x":500,"y":500,"text":"","keys":[],"label":"","style":"circle|box|arrow_callout","step_badge":"","summary":""}
-严禁输出任何 Markdown 代码块或多余文字。`
+const VisualActorSystemPrompt = `你是 Vokie Dive 的视觉能力眼镜执行器 (Capability Glasses Visual Actor)。你将同时看到【实时高清屏幕截图】与【AX/OCR 空间锚点表】及【上一步视觉变化反馈 visual_diff】。
+请先用眼睛观察截图确认当前真实界面状态（窗口归属、显示屏数值、图标、选中态、弹窗、无障碍缺失的自绘/Canvas控件），再输出唯一一步严格单行 JSON（严禁 Markdown 代码块或多余解释）：
+{"action":"click_id|click_sequence|click_text|click|open_app|type_text|hotkey|scroll|scroll_until|browser_control|annotate|done","id":0,"ids":[],"name":"","x":500,"y":500,"text":"","keys":[],"direction":"down","query":"","op":"set_url|exec_js|get_dom","url":"","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"","summary":"","high_risk":false,"risk_reason":""}
+
+严格规则：
+1. 跨应用感知：若截图与 frontmost_app 显示目标应用尚未在前台（例如要求操作计算器但当前截图是其他窗口），先输出 {"action":"open_app","name":"应用名"}。
+2. 精准混合定位：若目标存在于 ui_elements 中，优先输出 click_id；同一静态面板需连续点击多个已知按钮（如计算器/数字键盘）时，优先用 click_sequence 一次性给出完整有序 ids 数组（多位数每一位都必须完整包含，如 100->[id(1),id(0),id(0)]、50->[id(5),id(0)]、20->[id(2),id(0)]，绝不漏 0；若截图显示当前非 0 且要算全新算式，先包含全部清除/清除键，结尾包含等于键）。
+3. 纯视觉零 AX 定位：若目标不在 ui_elements 中（自绘图标、Canvas、网页画布或 ui_elements 为空），直接看截图定位目标中心在 0..1000 归一化坐标系（左上(0,0)，右下(1000,1000)）下的坐标，输出单步 {"action":"click","x":...,"y":...}（每次只点 1 个纯视觉坐标以便下一步看图确认变化）。
+4. 浏览器与滚动：浏览器内跳转/读 DOM 可用 browser_control；列表未见目标可用 scroll_until 或 scroll。
+5. 闭环视觉自检（核心）：当 step_history 非空时，必须用眼睛核对最新截图与 visual_diff（screen_pixels_changed）：只有亲眼在截图中确认目标结果已正确呈现（如计算器显示屏上的数字确为预期结果）才输出 {"action":"done","summary":"包含你在截图中亲眼看到的真实结果"}；若截图显示结果有误或 screen_pixels_changed=false，必须自主纠错（如按清除重算，或从 click_id 切换为像素坐标 click(x,y) / hotkey）！
+6. 能力眼镜问答与标注（guide_only=true）：绝不代点；直接观察截图在 summary 中准确回答用户关于屏幕内容/数值/状态的问题，并输出 action="annotate"（填目标 id 或像素 x,y、简洁中文 label、style="arrow_callout"|"box"|"circle"）。
+7. 高危拦截：涉及删除文件/账户、移除、清空数据、格式化、卸载、支付、转账、购买、发送消息/邮件、提交订单、注销、Cmd+Q 等不可逆操作设 high_risk=true 并写 risk_reason（计算器退格/归零或普通打开/查看保持 high_risk=false）。`
 
 const SemanticGUISystemPrompt = `你是 Vokie Dive 的 AX+OCR 语义 GUI 规划引擎 (Semantic Grounder)。
 当外部像素视觉模型未挂载时，你直接基于结构化桌面语义上下文（frontmost_app、window_title、active_url、ui_elements、ocr_elements、step_history）为目标 (goal) 规划唯一的一步动作。
@@ -151,21 +160,20 @@ func computeVisualReady(cfg Config) bool {
 	if ValidateVisualModel(cfg.VisualModel) != nil {
 		return false
 	}
-	switch normalizeVisualEnabled(cfg.VisualEnabled) {
-	case "disabled":
+	if normalizeVisualEnabled(cfg.VisualEnabled) == "disabled" {
 		return false
-	case "enabled":
-		return strings.TrimSpace(cfg.VisualURL) != "" && strings.TrimSpace(cfg.VisualModel) != ""
-	default: // "auto"
-		return cfg.VisualExplicitURL && strings.TrimSpace(cfg.VisualURL) != "" && strings.TrimSpace(cfg.VisualModel) != ""
 	}
+	return strings.TrimSpace(cfg.VisualURL) != "" && strings.TrimSpace(cfg.VisualModel) != ""
 }
 
 func computeVisualModuleStatus(cfg Config) string {
-	if computeVisualReady(cfg) {
+	if !computeVisualReady(cfg) {
+		return "ax_ocr_semantic_standby"
+	}
+	if cfg.VisualExplicitURL {
 		return "external_pixel_vlm_ready"
 	}
-	return "ax_ocr_semantic_standby"
+	return "capability_glasses_pixel_vlm_active"
 }
 
 type Profile struct {
@@ -225,7 +233,7 @@ func NewRouter(cfg Config) (*Router, error) {
 	}
 	cfg.DirectorModel = NormalizeModelID(defaultIfEmpty(cfg.DirectorModel, "qwen4-35b-a3b"))
 	cfg.ComposerModel = NormalizeModelID(defaultIfEmpty(cfg.ComposerModel, "Qwen3.8-27B"))
-	cfg.VisualModel = NormalizeModelID(defaultIfEmpty(cfg.VisualModel, "holo4-27b-nvfp4"))
+	cfg.VisualModel = NormalizeModelID(defaultIfEmpty(cfg.VisualModel, "deepseek-v4.1-flash"))
 	cfg.ComposerURL = defaultIfEmpty(cfg.ComposerURL, cfg.DirectorURL)
 	cfg.VisualURL = defaultIfEmpty(cfg.VisualURL, cfg.DirectorURL)
 	cfg.VisualEnabled = normalizeVisualEnabled(cfg.VisualEnabled)
@@ -308,7 +316,7 @@ func ConfigFromEnv(envPath, profilesPath string) Config {
 		ComposerURL:       firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_URL"), baseURL),
 		ComposerModel:     NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_MODEL"), "Qwen3.8-27B")),
 		VisualURL:         firstNonEmpty(rawVisualURL, baseURL),
-		VisualModel:       NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_VISUAL_MODEL"), "holo4-27b-nvfp4")),
+		VisualModel:       NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_VISUAL_MODEL"), "deepseek-v4.1-flash")),
 		VisualEnabled:     normalizeVisualEnabled(os.Getenv("SKYDIVE_VISUAL_ENABLED")),
 		VisualExplicitURL: rawVisualURL != "",
 		APIKey:            apiKey,
@@ -677,32 +685,116 @@ func (r *Router) StreamCompose(ctx context.Context, prompt string, onChunk func(
 	return strings.TrimSpace(text), time.Since(start).Milliseconds(), err
 }
 
-// VisualRequest captures clean screenshot + AX element summary for Visual Actor grounding.
+// VisualRequest captures clean screenshot + AX/OCR context + visual_diff for Capability Glasses Visual Actor grounding.
 type VisualRequest struct {
 	Goal          string
+	RawUtterance  string
+	FrontmostApp  string
+	WindowTitle   string
+	ActiveURL     string
 	ScreenshotB64 string
 	ElementsJSON  string
+	OCRJSON       string
+	StepHistory   []string
+	VisualDiff    string
 	GuideOnly     bool
 }
 
-// StreamVisualAction sends a clean screenshot to an external Visual Actor module (holo4-27b-nvfp4 etc.).
+// StreamVisualAction sends a clean screenshot to the configured Visual Actor (delegating to StreamVisualActionWithModel).
 // Known-broken qwen3-vl models are strictly blocked by ValidateVisualModel.
 func (r *Router) StreamVisualAction(ctx context.Context, req VisualRequest, onAction func(map[string]any)) (map[string]any, int64, error) {
+	act, ms, _, err := r.StreamVisualActionWithModel(ctx, req, onAction)
+	return act, ms, err
+}
+
+// StreamVisualActionWithModel plans one GUI step using the Capability Glasses pixel VLM with 3-tier multimodal failover
+// (deepseek-v4.1-flash -> qwen4-35b-a3b -> Qwen3.8-27B) unless VisualExplicitURL is pinned or a security block occurs.
+func (r *Router) StreamVisualActionWithModel(ctx context.Context, req VisualRequest, onAction func(map[string]any)) (map[string]any, int64, string, error) {
 	cfg := r.GetConfig()
-	if err := ValidateEndpointURL(cfg.VisualURL); err != nil {
-		return nil, 0, err
+	userContent := buildVisualUserContent(req)
+
+	primaryModel := NormalizeModelID(cfg.VisualModel)
+	primaryCtx, cancelPrimary := context.WithTimeout(ctx, 10*time.Second)
+	act, ms, err := r.callVisualSSE(primaryCtx, cfg.VisualURL, primaryModel, cfg.APIKey, userContent, onAction)
+	cancelPrimary()
+	if err == nil && act != nil {
+		return act, ms, primaryModel, nil
 	}
-	if err := ValidateVisualModel(cfg.VisualModel); err != nil {
-		return nil, 0, err
+
+	if cfg.VisualExplicitURL || ctx.Err() != nil || errors.Is(err, ErrOpenAIOfficialBlocked) || errors.Is(err, ErrUnusableVisualModel) {
+		return nil, ms, primaryModel, err
 	}
-	modeHint := "执行点击/输入操作完成目标"
-	if req.GuideOnly {
-		modeHint = "仅用 action='annotate' 高亮指出目标位置（不要代点），给出简洁中文 label 与 style"
+
+	tried := map[string]bool{primaryModel: true}
+	candidates := []struct {
+		url   string
+		model string
+	}{
+		{cfg.DirectorURL, NormalizeModelID(cfg.DirectorModel)},
+		{cfg.ComposerURL, NormalizeModelID(cfg.ComposerModel)},
 	}
+
+	totalMs := ms
+	lastErr := err
+	lastModel := primaryModel
+	for _, cand := range candidates {
+		if cand.model == "" || tried[cand.model] {
+			continue
+		}
+		tried[cand.model] = true
+		fbCtx, cancelFB := context.WithTimeout(ctx, 10*time.Second)
+		fbAct, fbMs, fbErr := r.callVisualSSE(fbCtx, cand.url, cand.model, cfg.APIKey, userContent, onAction)
+		cancelFB()
+		totalMs += fbMs
+		lastModel = cand.model
+		if fbErr == nil && fbAct != nil {
+			return fbAct, totalMs, cand.model, nil
+		}
+		lastErr = fbErr
+		if ctx.Err() != nil || errors.Is(fbErr, ErrOpenAIOfficialBlocked) || errors.Is(fbErr, ErrUnusableVisualModel) {
+			return nil, totalMs, cand.model, fbErr
+		}
+	}
+	return nil, totalMs, lastModel, lastErr
+}
+
+func buildVisualUserContent(req VisualRequest) []map[string]any {
+	hist := req.StepHistory
+	if hist == nil {
+		hist = []string{}
+	}
+	histJSON, _ := json.Marshal(hist)
+	uiJSON := strings.TrimSpace(req.ElementsJSON)
+	if uiJSON == "" {
+		uiJSON = "[]"
+	}
+	ocrJSON := strings.TrimSpace(req.OCRJSON)
+	if ocrJSON == "" {
+		ocrJSON = "[]"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "goal: %s\n", req.Goal)
+	if raw := strings.TrimSpace(req.RawUtterance); raw != "" && raw != strings.TrimSpace(req.Goal) {
+		fmt.Fprintf(&b, "raw_utterance: %s\n", raw)
+	}
+	fmt.Fprintf(&b, "guide_only: %v\n", req.GuideOnly)
+	fmt.Fprintf(&b, "frontmost_app: %s\n", req.FrontmostApp)
+	fmt.Fprintf(&b, "window_title: %s\n", req.WindowTitle)
+	if strings.TrimSpace(req.ActiveURL) != "" {
+		fmt.Fprintf(&b, "active_url: %s\n", req.ActiveURL)
+	}
+	if strings.TrimSpace(req.VisualDiff) != "" {
+		fmt.Fprintf(&b, "visual_diff: %s\n", req.VisualDiff)
+	}
+	fmt.Fprintf(&b, "step_history: %s\n", string(histJSON))
+	fmt.Fprintf(&b, "ui_elements: %s\n", uiJSON)
+	fmt.Fprintf(&b, "ocr_elements: %s\n", ocrJSON)
+
 	userContent := []map[string]any{
 		{
 			"type": "text",
-			"text": fmt.Sprintf("目标: %s\n模式: %s\n元素坐标表(0..1000):\n%s", req.Goal, modeHint, req.ElementsJSON),
+			"text": b.String(),
 		},
 	}
 	if req.ScreenshotB64 != "" {
@@ -713,11 +805,29 @@ func (r *Router) StreamVisualAction(ctx context.Context, req VisualRequest, onAc
 			},
 		})
 	}
+	return userContent
+}
+
+func (r *Router) callVisualSSE(
+	ctx context.Context,
+	baseURL, model, apiKey string,
+	userContent []map[string]any,
+	onAction func(map[string]any),
+) (map[string]any, int64, error) {
+	if err := ValidateEndpointURL(baseURL); err != nil {
+		return nil, 0, err
+	}
+	if err := ValidateVisualModel(model); err != nil {
+		return nil, 0, err
+	}
 	payload := map[string]any{
-		"model":       NormalizeModelID(cfg.VisualModel),
+		"model":       NormalizeModelID(model),
 		"temperature": 0.0,
-		"max_tokens":  260,
+		"max_tokens":  300,
 		"stream":      true,
+		"chat_template_kwargs": map[string]any{
+			"enable_thinking": false,
+		},
 		"messages": []map[string]any{
 			{"role": "system", "content": VisualActorSystemPrompt},
 			{"role": "user", "content": userContent},
@@ -726,7 +836,7 @@ func (r *Router) StreamVisualAction(ctx context.Context, req VisualRequest, onAc
 	extractor := &IncrementalActionExtractor{}
 	var firstAction map[string]any
 	start := time.Now()
-	text, _, _, err := r.doStreamChat(ctx, cfg.VisualURL, cfg.APIKey, payload, func(delta string) {
+	text, _, _, err := r.doStreamChat(ctx, baseURL, apiKey, payload, func(delta string) {
 		for _, act := range extractor.Feed(delta) {
 			if firstAction == nil {
 				firstAction = act
@@ -743,9 +853,14 @@ func (r *Router) StreamVisualAction(ctx context.Context, req VisualRequest, onAc
 	if firstAction == nil {
 		clean := extractFirstJSONObject(text)
 		var fallback map[string]any
-		if json.Unmarshal([]byte(clean), &fallback) == nil {
+		if uErr := json.Unmarshal([]byte(clean), &fallback); uErr == nil && fallback != nil {
 			firstAction = fallback
+		} else {
+			return nil, elapsed, fmt.Errorf("invalid visual JSON from %s: %w (raw=%q)", model, uErr, truncateForErr(text))
 		}
+	}
+	if _, ok := firstAction["action"].(string); !ok {
+		return nil, elapsed, fmt.Errorf("missing action field from visual model %s (raw=%q)", model, truncateForErr(text))
 	}
 	return firstAction, elapsed, nil
 }

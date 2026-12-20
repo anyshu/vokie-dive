@@ -370,8 +370,8 @@ func TestFullStackLiveWebSocketAndReActE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := router.VisualModuleStatus(); got != "ax_ocr_semantic_standby" {
-		t.Fatalf("expected ax_ocr_semantic_standby by default, got %q", got)
+	if got := router.VisualModuleStatus(); got != "capability_glasses_pixel_vlm_active" {
+		t.Fatalf("expected capability_glasses_pixel_vlm_active by default, got %q", got)
 	}
 
 	srv := gateway.NewServer(gateway.Options{
