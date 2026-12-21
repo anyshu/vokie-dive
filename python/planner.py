@@ -85,6 +85,7 @@ def extract_quoted_literals(instruction: str) -> list[str]:
         re.compile(r"‘([^’\n]+)’"),
         re.compile(r"「([^」\n]+)」"),
         re.compile(r"\u300e([^\u300f\n]+)\u300f"),
+        re.compile(r"《([^》\n]+)》"),
         re.compile(r'"([^"\n]+)"'),
         re.compile(r"'([^'\n]+)'"),
     )
@@ -291,12 +292,20 @@ def resolve_and_guard_type_text(
         return text, None
 
     stripped = text.strip()
-    outer_pairs = (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"), ('"', '"'), ("'", "'"))
+    outer_pairs = (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"), ("《", "》"), ('"', '"'), ("'", "'"))
     for left, right in outer_pairs:
         if len(stripped) >= 2 and stripped.startswith(left) and stripped.endswith(right):
             inner = stripped[len(left) : len(stripped) - len(right)]
             if inner in candidates:
                 return inner, "strip_outer_quotes"
+
+    # Repair truncated VLM output when it starts with an unmatched quote/book-title mark
+    # or is a clean prefix of a longer verbatim candidate (e.g. "《凡人" -> "凡人修仙传").
+    core = stripped.lstrip("“‘「『《\"'").rstrip("”’」』》\"'").strip()
+    if len(core) >= 2:
+        for cand in candidates:
+            if len(cand) >= 4 and len(core) < len(cand) and cand.startswith(core):
+                return cand, "truncated_prefix_guard"
 
     best_cand: str | None = None
     best_ratio = 0.0

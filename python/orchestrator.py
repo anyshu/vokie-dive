@@ -1287,6 +1287,7 @@ def requires_safety_confirmation(
     action_obj: dict[str, Any],
     ui_elements: list[dict[str, Any]],
     instruction: str,
+    frontmost_app: str = "",
 ) -> tuple[bool, str, dict[str, Any] | None]:
     if os.environ.get("SKYDIVE_SAFETY_GATE", "1") == "0":
         return False, "", None
@@ -1318,11 +1319,18 @@ def requires_safety_confirmation(
                 break
 
     if target_text:
+        lower_target = target_text.lower()
         for kw in HIGH_RISK_KEYWORDS:
-            if kw in target_text.lower():
+            if kw in lower_target:
                 if f"确认{kw}" in instruction:
                     return False, "", None
                 return True, f"点击高危控件「{target_text[:24]}」", target_el
+        app_lower = (frontmost_app or "").lower()
+        if any(m in app_lower for m in ("mail", "邮件")) and any(
+            skw in lower_target for skw in ("发送", "send")
+        ) and not any(benign in lower_target for benign in ("已发送", "sent", "发件箱", "outbox")):
+            if "确认发送" not in instruction:
+                return True, f"邮件发送「{target_text[:24]}」", target_el
     return False, "", None
 
 
@@ -1336,8 +1344,15 @@ def compute_frame_diff(prev_arr: np.ndarray | None, img_path: str | None) -> tup
         return None, prev_arr
     if prev_arr is None or prev_arr.shape != curr.shape:
         return None, curr
-    diff = float(np.mean(np.abs(curr - prev_arr)) / 255.0)
-    return diff, curr
+    abs_diff = np.abs(curr - prev_arr) / 255.0
+    mean_diff = float(np.mean(abs_diff))
+    # Also measure peak localized change across an 8x5 grid so small UI updates
+    # (e.g. Calculator display digits, checkboxes, short search-bar typing) are not
+    # misclassified as "screen unchanged".
+    grid = abs_diff.reshape(5, 18, 8, 20)
+    max_tile_diff = float(np.max(np.mean(grid, axis=(1, 3))))
+    effective_diff = max(mean_diff, max_tile_diff * 0.55)
+    return effective_diff, curr
 
 
 async def interruptible_sleep(seconds: float) -> bool:
@@ -2963,7 +2978,7 @@ async def task_runner_loop() -> None:
                                         if "partial_prefix_replan" not in task.accel_tags:
                                             task.accel_tags.append("partial_prefix_replan")
                                         break
-                                if consecutive_waits >= 3 or total_wait_sec >= 16.0:
+                                if consecutive_waits >= 6 or total_wait_sec >= 24.0:
                                     task.status = "failed"
                                     task.summary = "页面长时间无变化，已停止"
                                     task.elapsed_ms = int((time.monotonic() - t_task_start) * 1000)
@@ -2995,7 +3010,7 @@ async def task_runner_loop() -> None:
                                 )
                                 break
 
-                            if act_name in ("click", "click_id", "click_text") and consecutive_no_change_clicks >= 3:
+                            if act_name in ("click", "click_id", "click_text") and consecutive_no_change_clicks >= 5:
                                 if "repeat_circuit_breaker" not in task.accel_tags:
                                     task.accel_tags.append("repeat_circuit_breaker")
                                 task.status = "failed"
@@ -3029,7 +3044,7 @@ async def task_runner_loop() -> None:
                                     consecutive_blocked_repeats += 1
                                     if "repeat_guard" not in task.accel_tags:
                                         task.accel_tags.append("repeat_guard")
-                                    if consecutive_blocked_repeats >= 2 or consecutive_no_change_clicks >= 3:
+                                    if consecutive_blocked_repeats >= 3 or consecutive_no_change_clicks >= 5:
                                         if "repeat_circuit_breaker" not in task.accel_tags:
                                             task.accel_tags.append("repeat_circuit_breaker")
                                         task.status = "failed"
@@ -3066,7 +3081,7 @@ async def task_runner_loop() -> None:
                                     consecutive_blocked_repeats += 1
                                     if "repeat_guard" not in task.accel_tags:
                                         task.accel_tags.append("repeat_guard")
-                                    if consecutive_blocked_repeats >= 2:
+                                    if consecutive_blocked_repeats >= 3:
                                         if "repeat_circuit_breaker" not in task.accel_tags:
                                             task.accel_tags.append("repeat_circuit_breaker")
                                         task.status = "failed"
@@ -3098,7 +3113,7 @@ async def task_runner_loop() -> None:
                                     break
 
                             need_confirm, confirm_desc, target_el = requires_safety_confirmation(
-                                action_obj, ui_elements, task.instruction
+                                action_obj, ui_elements, task.instruction, frontmost_app=last_frontmost_app
                             )
                             if task.is_continuous_session and (state.in_speech or not state.live_speech_settled):
                                 safety_grade = classify_action_stream_safety(
