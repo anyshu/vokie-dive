@@ -96,10 +96,14 @@ func TestConfigFromEnvSingleVLMAndThreeBrainDualMode(t *testing.T) {
 
 func TestBuildVisualUserContentCompactFormattingAndInstalledApps(t *testing.T) {
 	var apps []string
-	for i := 1; i <= 90; i++ {
-		apps = append(apps, fmt.Sprintf("App%02d", i))
+	for i := 1; i <= 260; i++ {
+		if i == 85 {
+			apps = append(apps, "DimAgent")
+			continue
+		}
+		apps = append(apps, fmt.Sprintf("App%03d", i))
 	}
-	apps = append(apps, "App01") // duplicate should be deduped
+	apps = append(apps, "App001", "dimagent") // case-insensitive duplicates should be deduped
 
 	parts := buildVisualUserContent(VisualRequest{
 		Goal:          "在测试应用中发送消息",
@@ -125,8 +129,12 @@ func TestBuildVisualUserContentCompactFormattingAndInstalledApps(t *testing.T) {
 	if !strings.HasPrefix(text, "goal: 在测试应用中发送消息\n") {
 		t.Fatalf("expected prompt to start with goal line, got:\n%s", text)
 	}
-	if !strings.Contains(text, "installed_apps: App01, App02,") || !strings.Contains(text, "App80") || strings.Contains(text, "App81") {
-		t.Fatalf("expected installed_apps capped at 80 unique entries, got:\n%s", text)
+	if !strings.Contains(text, "installed_apps: App001, App002,") ||
+		!strings.Contains(text, "DimAgent") ||
+		strings.Contains(text, "dimagent") ||
+		!strings.Contains(text, "App250") ||
+		strings.Contains(text, "App251") {
+		t.Fatalf("expected installed_apps capped at 250 unique entries (preserving #85 DimAgent), got:\n%s", text)
 	}
 	if !strings.Contains(text, `[1] button "发送" @(420,880) -> https://example.local/send`) {
 		t.Fatalf("expected compact ui_elements format, got:\n%s", text)

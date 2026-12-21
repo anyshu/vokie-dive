@@ -918,7 +918,7 @@ func buildVisualUserContent(req VisualRequest) []map[string]any {
 	if strings.TrimSpace(req.ActiveURL) != "" {
 		fmt.Fprintf(&b, "active_url: %s\n", req.ActiveURL)
 	}
-	if appsLine := formatInstalledAppsLine(req.InstalledApps, 80); appsLine != "" {
+	if appsLine := formatInstalledAppsLine(req.InstalledApps, 250); appsLine != "" {
 		fmt.Fprintf(&b, "installed_apps: %s\n", appsLine)
 	}
 	if strings.TrimSpace(req.VisualDiff) != "" {
