@@ -1537,3 +1537,205 @@ func TestRepeatOpenURLBlockedAcrossWaitLoop(t *testing.T) {
 		t.Fatalf("expected repeat_open_url_blocked trace to be recorded")
 	}
 }
+
+func TestRepeatTypedURLBlockedAfterOpenURL(t *testing.T) {
+	cases := []struct {
+		name               string
+		goal               string
+		llmSteps           []string
+		wantDone           string
+		wantOpenURLCount   int
+		wantTypeTextCounts int
+		wantTypedTexts     []string
+		promptStep         int
+	}{
+		{
+			name: "open_url_then_typed_url_blocked",
+			goal: "打开YouTube热门视频",
+			llmSteps: []string{
+				`{"observed":"桌面","prev_ok":true,"action":"open_url","url":"https://www.youtube.com/feed/trending"}`,
+				// Model tries to bypass repeat open_url block by typing the same URL into Chrome address bar
+				`{"observed":"被重定向回首页","prev_ok":true,"action":"type_text","id":1,"text":"https://www.youtube.com/feed/trending","replace":true,"submit":true}`,
+				// Non-URL search text must NOT be blocked
+				`{"observed":"改用站内搜索","prev_ok":true,"action":"type_text","id":1,"text":"trending","replace":true,"submit":true}`,
+				`{"observed":"搜索结果已展示","prev_ok":true,"action":"done","summary":"switched_from_repeat_typed_url"}`,
+			},
+			wantDone:           "switched_from_repeat_typed_url",
+			wantOpenURLCount:   1,
+			wantTypeTextCounts: 1,
+			wantTypedTexts:     []string{"trending"},
+			promptStep:         3,
+		},
+		{
+			name: "typed_url_recorded_then_repeat_blocked",
+			goal: "打开YouTube热门",
+			llmSteps: []string{
+				`{"observed":"地址栏聚焦","prev_ok":true,"action":"type_text","id":1,"text":"https://www.youtube.com/feed/trending/","replace":true,"submit":true}`,
+				`{"observed":"被重定向回首页","prev_ok":true,"action":"type_text","id":1,"text":"https://www.youtube.com/feed/trending","replace":true,"submit":true}`,
+				`{"observed":"改用页面入口","prev_ok":true,"action":"done","summary":"typed_url_repeat_blocked"}`,
+			},
+			wantDone:           "typed_url_repeat_blocked",
+			wantOpenURLCount:   0,
+			wantTypeTextCounts: 1,
+			wantTypedTexts:     []string{"https://www.youtube.com/feed/trending/"},
+			promptStep:         3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var llmStep int
+			var capturedUserMsg string
+
+			mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload struct {
+					Messages []struct {
+						Role    string `json:"role"`
+						Content any    `json:"content"`
+					} `json:"messages"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				userMsg := ""
+				if len(payload.Messages) > 0 {
+					userMsg, _ = payload.Messages[len(payload.Messages)-1].Content.(string)
+				}
+
+				mu.Lock()
+				llmStep++
+				cur := llmStep
+				if cur == tc.promptStep {
+					capturedUserMsg = userMsg
+				}
+				mu.Unlock()
+
+				out := tc.llmSteps[len(tc.llmSteps)-1]
+				if cur-1 < len(tc.llmSteps) {
+					out = tc.llmSteps[cur-1]
+				}
+
+				w.Header().Set("Content-Type", "text/event-stream")
+				b, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+				})
+				_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			}))
+			defer mockLLM.Close()
+
+			router, err := modelclient.NewRouter(modelclient.Config{
+				Backend:       "openai",
+				DirectorURL:   mockLLM.URL,
+				DirectorModel: "qwen4-35b-a3b",
+				APIKey:        "test-token",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+
+			client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+			defer client.Close()
+
+			var execMu sync.Mutex
+			var executedActions []map[string]any
+			go func() {
+				for {
+					msg, err := client.ReadJSON(2 * time.Second)
+					if err != nil {
+						return
+					}
+					typ, _ := msg["type"].(string)
+					reqID, _ := msg["request_id"].(string)
+					switch typ {
+					case "observe_request":
+						_ = client.WriteJSON(map[string]any{
+							"type":          "observe_response",
+							"request_id":    reqID,
+							"frontmost_app": "Google Chrome",
+							"active_url":    "https://www.youtube.com/",
+							"ui_elements": []map[string]any{
+								{"id": 1, "role": "AXTextField", "text": "Search", "x": 300, "y": 80, "w": 240, "h": 30},
+							},
+						})
+					case "execute_action":
+						act, _ := msg["action"].(map[string]any)
+						execMu.Lock()
+						executedActions = append(executedActions, act)
+						execMu.Unlock()
+						_ = client.WriteJSON(map[string]any{
+							"type":       "execute_result",
+							"request_id": reqID,
+							"result":     map[string]any{"ok": true},
+						})
+					}
+				}
+			}()
+			for !srv.hasHostConn() {
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			detail, _, _, loopErr := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, tc.goal, tc.goal, false, 6)
+			if loopErr != nil {
+				t.Fatalf("runMultiStepGUILoopWithUtterance error: %v", loopErr)
+			}
+			if detail != tc.wantDone {
+				t.Fatalf("expected %q, got %q", tc.wantDone, detail)
+			}
+
+			execMu.Lock()
+			var openURLCount, typeTextCount int
+			var typedTexts []string
+			for _, ea := range executedActions {
+				switch ea["action"] {
+				case "open_url":
+					openURLCount++
+				case "type_text":
+					typeTextCount++
+					typedTexts = append(typedTexts, asString(ea["text"]))
+				}
+			}
+			execMu.Unlock()
+
+			if openURLCount != tc.wantOpenURLCount {
+				t.Fatalf("expected %d open_url dispatched to host, got %d (%v)", tc.wantOpenURLCount, openURLCount, executedActions)
+			}
+			if typeTextCount != tc.wantTypeTextCounts || len(typedTexts) != len(tc.wantTypedTexts) || (len(typedTexts) == 1 && typedTexts[0] != tc.wantTypedTexts[0]) {
+				t.Fatalf("expected type_text %v dispatched to host, got %v (%v)", tc.wantTypedTexts, typedTexts, executedActions)
+			}
+
+			mu.Lock()
+			msg := capturedUserMsg
+			mu.Unlock()
+			var sawVisualDiffWarn, sawStepHistoryWarn bool
+			for _, line := range strings.Split(msg, "\n") {
+				if strings.HasPrefix(line, "visual_diff:") && strings.Contains(line, "[URL_ALREADY_OPENED_OR_REDIRECTED:") && strings.Contains(line, "地址栏") {
+					sawVisualDiffWarn = true
+				}
+				if strings.HasPrefix(line, "step_history:") && strings.Contains(line, "[URL_ALREADY_OPENED_OR_REDIRECTED:") {
+					sawStepHistoryWarn = true
+				}
+			}
+			if !sawVisualDiffWarn || !sawStepHistoryWarn {
+				t.Fatalf("expected step %d prompt to include URL_ALREADY_OPENED_OR_REDIRECTED in both visual_diff (%v) and step_history (%v), got:\n%s",
+					tc.promptStep, sawVisualDiffWarn, sawStepHistoryWarn, msg)
+			}
+
+			srv.stateMu.RLock()
+			var sawBlockedTrace bool
+			for _, tr := range srv.traces {
+				if tr.Kind == "repeat_open_url_blocked" && tr.Summary == "https://www.youtube.com/feed/trending" {
+					sawBlockedTrace = true
+					break
+				}
+			}
+			srv.stateMu.RUnlock()
+			if !sawBlockedTrace {
+				t.Fatalf("expected repeat_open_url_blocked trace for https://www.youtube.com/feed/trending to be recorded")
+			}
+		})
+	}
+}

@@ -1936,26 +1936,24 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 			}
 		}
 
-		if actName == "open_url" {
-			normURL := normalizeOpenedURL(asString(act["url"]))
-			if normURL != "" && openedURLs[normURL] >= 1 {
-				const repeatURLWarn = "[URL_ALREADY_OPENED_OR_REDIRECTED: 该网址已打开过且页面可能已自动跳转/重定向，严禁再次 open_url 同一地址！请直接基于当前已加载页面点击目标元素、侧边栏入口或直接使用搜索框]"
-				s.RecordTrace("repeat_open_url_blocked", normURL, map[string]any{
-					"step":  step,
-					"url":   normURL,
-					"count": openedURLs[normURL],
-				})
-				repeatOpenURLNotice = repeatURLWarn
-				lastCoord = nil
-				prevFrameHash = currHash
-				prevFrontApp = obs.FrontmostApp
-				prevActiveURL = obs.ActiveURL
-				lastActName = actName
-				executedSteps++
-				stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=open_url url=%q ok=false detail=%s",
-					step, observedStr, normURL, repeatURLWarn))
-				continue
-			}
+		if blockedURL := extractActionOpenedURL(actName, act); blockedURL != "" && openedURLs[blockedURL] >= 1 {
+			const repeatURLWarn = "[URL_ALREADY_OPENED_OR_REDIRECTED: 该网址已打开过且页面可能已自动跳转/重定向，严禁再次通过 open_url 或地址栏重复输入同一网址！请立即换思路：点击当前页面可见的导航/探索/榜单入口、使用站内搜索框，或直接点击页面上最热门/最靠前的目标视频]"
+			s.RecordTrace("repeat_open_url_blocked", blockedURL, map[string]any{
+				"step":   step,
+				"action": actName,
+				"url":    blockedURL,
+				"count":  openedURLs[blockedURL],
+			})
+			repeatOpenURLNotice = repeatURLWarn
+			lastCoord = nil
+			prevFrameHash = currHash
+			prevFrontApp = obs.FrontmostApp
+			prevActiveURL = obs.ActiveURL
+			lastActName = actName
+			executedSteps++
+			stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=%s url=%q ok=false detail=%s",
+				step, observedStr, actName, blockedURL, repeatURLWarn))
+			continue
 		}
 
 		outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, act, step, maxSteps)
@@ -2082,9 +2080,9 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 		lastActName = actName
 		executedSteps++
 		lastSingleAction = act
-		if actName == "open_url" && stepOK {
-			if normURL := normalizeOpenedURL(asString(act["url"])); normURL != "" {
-				openedURLs[normURL]++
+		if stepOK {
+			if openedURL := extractActionOpenedURL(actName, act); openedURL != "" {
+				openedURLs[openedURL]++
 			}
 		}
 		if actName == "click" && stepOK {
@@ -2118,6 +2116,20 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 
 func normalizeOpenedURL(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func extractActionOpenedURL(actName string, act map[string]any) string {
+	switch actName {
+	case "open_url":
+		return normalizeOpenedURL(asString(act["url"]))
+	case "type_text":
+		normTypedURL := normalizeOpenedURL(asString(act["text"]))
+		lower := strings.ToLower(normTypedURL)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			return normTypedURL
+		}
+	}
+	return ""
 }
 
 type guardedStepOutcome struct {
