@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1063,4 +1064,315 @@ func TestRejectZeroStepPrematureDoneOnResidualScreen(t *testing.T) {
 		t.Fatalf("Case 4 expected immediate completion in 1 VLM call without false rejection, got %d", len(prompts))
 	}
 	mu.Unlock()
+}
+
+func TestObserveRequestDefaultsToAXOnlyAndRespectsEnv(t *testing.T) {
+	t.Setenv("SKYDIVE_SOM_MODE", "")
+	if got := configuredSOMMode(); got != "ax_only" {
+		t.Fatalf("expected default configuredSOMMode=ax_only, got %q", got)
+	}
+	t.Setenv("SKYDIVE_SOM_MODE", "legacy")
+	if got := configuredSOMMode(); got != "legacy" {
+		t.Fatalf("expected SKYDIVE_SOM_MODE=legacy -> legacy, got %q", got)
+	}
+	t.Setenv("SKYDIVE_SOM_MODE", "clean")
+	if got := configuredSOMMode(); got != "clean" {
+		t.Fatalf("expected SKYDIVE_SOM_MODE=clean -> clean, got %q", got)
+	}
+	t.Setenv("SKYDIVE_SOM_MODE", "")
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"observed\\\":\\\"ok\\\",\\\"prev_ok\\\":true,\\\"action\\\":\\\"done\\\",\\\"summary\\\":\\\"ok\\\"}\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:     "vllm",
+		DirectorURL: mockVLM.URL,
+		VisualURL:   mockVLM.URL,
+		VisualModel: "holo4-27b",
+		APIKey:      "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	var mu sync.Mutex
+	var observeSOMModes []string
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			if msg["type"] == "observe_request" {
+				som, _ := msg["som_mode"].(string)
+				mu.Lock()
+				observeSOMModes = append(observeSOMModes, som)
+				mu.Unlock()
+				reqID, _ := msg["request_id"].(string)
+				_ = client.WriteJSON(map[string]any{
+					"type":           "observe_response",
+					"request_id":     reqID,
+					"frontmost_app":  "Notes",
+					"screenshot_b64": base64.StdEncoding.EncodeToString([]byte("main-frame")),
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, _, _, err := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "查看当前窗口", "查看当前窗口", false, 2); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SKYDIVE_SOM_MODE", "legacy")
+	if _, _, _, err := srv.runMultiStepGUILoopWithUtterance(context.Background(), 2, "查看当前窗口", "查看当前窗口", false, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observeSOMModes) < 2 || observeSOMModes[0] != "ax_only" || observeSOMModes[1] != "legacy" {
+		t.Fatalf("expected observe_request som_mode sequence [ax_only, legacy], got %v", observeSOMModes)
+	}
+}
+
+func TestRetinaROIRetryPreservesFullScreenshotAndAttachesROISecond(t *testing.T) {
+	t.Setenv("SKYDIVE_SOM_MODE", "")
+
+	type vlmCall struct {
+		goal      string
+		text      string
+		imageURLs []string
+	}
+	var mu sync.Mutex
+	var calls []vlmCall
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Messages []struct {
+				Content any `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(body, &payload)
+
+		var rec vlmCall
+		if len(payload.Messages) >= 2 {
+			if parts, ok := payload.Messages[1].Content.([]any); ok {
+				for _, p := range parts {
+					pm, _ := p.(map[string]any)
+					if pm["type"] == "text" {
+						rec.text, _ = pm["text"].(string)
+					} else if pm["type"] == "image_url" {
+						if iu, ok := pm["image_url"].(map[string]any); ok {
+							if u, _ := iu["url"].(string); u != "" {
+								rec.imageURLs = append(rec.imageURLs, u)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		mu.Lock()
+		calls = append(calls, rec)
+		callNum := len(calls)
+		mu.Unlock()
+
+		var out string
+		switch callNum {
+		case 1:
+			out = `{"observed":"看到按钮","prev_ok":true,"action":"click","x":150,"y":250,"step_badge":"点击目标"}`
+		case 2:
+			out = `{"observed":"看清主图与2x放大图","prev_ok":false,"action":"click","x":162,"y":254,"step_badge":"修正坐标点击"}`
+		default:
+			out = `{"observed":"点击成功","prev_ok":true,"action":"done","summary":"已完成"}`
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "vllm",
+		DirectorURL:   mockVLM.URL,
+		VisualURL:     mockVLM.URL,
+		VisualModel:   "holo4-27b",
+		VisualEnabled: "enabled",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 100 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	fullB64 := base64.StdEncoding.EncodeToString([]byte("full-window-som-frame"))
+	roiCropB64 := base64.StdEncoding.EncodeToString([]byte("cropped-320px-roi-2x"))
+
+	var execCount atomic.Int32
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				if _, isROI := msg["roi_focus"]; isROI {
+					// Even if roiObs omits screenshot_b64, gateway must fall back to obs.ScreenshotB64, NEVER roi_b64!
+					_ = client.WriteJSON(map[string]any{
+						"type":              "observe_response",
+						"request_id":        reqID,
+						"observation_epoch": 2,
+						"frontmost_app":     "Google Chrome",
+						"frontmost_pid":     303,
+						"roi_b64":           roiCropB64,
+						"installed_apps":    []string{"Google Chrome", "Notes"},
+					})
+				} else {
+					_ = client.WriteJSON(map[string]any{
+						"type":              "observe_response",
+						"request_id":        reqID,
+						"observation_epoch": 1,
+						"frontmost_app":     "Google Chrome",
+						"frontmost_pid":     303,
+						"screenshot_b64":    fullB64,
+						"installed_apps":    []string{"Google Chrome", "Notes"},
+					})
+				}
+			case "execute_action":
+				n := execCount.Add(1)
+				okVal := n > 1
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": okVal},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	detail, _, _, err := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "点击图标", "点击图标", false, 4)
+	if err != nil || !strings.Contains(detail, "已完成") {
+		t.Fatalf("expected clean completion, got detail=%q err=%v", detail, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) < 2 {
+		t.Fatalf("expected at least 2 VLM calls (initial + 2x ROI retry), got %d", len(calls))
+	}
+	roiCall := calls[1]
+	if !strings.Contains(roiCall.text, "2x Retina ROI retry") {
+		t.Fatalf("expected 2nd VLM call to be 2x Retina ROI retry, got:\n%s", roiCall.text)
+	}
+	if !strings.Contains(roiCall.text, "installed_apps: Google Chrome, Notes") {
+		t.Fatalf("expected installed_apps passed in ROI retry prompt, got:\n%s", roiCall.text)
+	}
+	if len(roiCall.imageURLs) != 2 {
+		t.Fatalf("expected 2 image_urls (full screenshot + 2x ROI) in ROI retry, got %d", len(roiCall.imageURLs))
+	}
+	wantFull := "data:image/jpeg;base64," + fullB64
+	wantROI := "data:image/jpeg;base64," + roiCropB64
+	if roiCall.imageURLs[0] != wantFull {
+		t.Fatalf("expected first image_url to remain full screenshot %q, got %q", wantFull, roiCall.imageURLs[0])
+	}
+	if roiCall.imageURLs[1] != wantROI {
+		t.Fatalf("expected second image_url to be 2x ROI crop %q, got %q", wantROI, roiCall.imageURLs[1])
+	}
+}
+
+func TestFormatComposedTaskModelAndSingleVLMAIComposeRewrite(t *testing.T) {
+	if got := formatComposedTaskModel("holo4-27b", "holo4-27b"); got != "holo4-27b" {
+		t.Fatalf("expected single-VLM deduped model holo4-27b, got %q", got)
+	}
+	if got := formatComposedTaskModel("qwen4-35b-a3b", "Qwen3.8-27B"); got != "qwen4-35b-a3b+Qwen3.8-27B" {
+		t.Fatalf("expected distinct composer model concatenated, got %q", got)
+	}
+
+	var callNum atomic.Int32
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		n := callNum.Add(1)
+		var out string
+		switch n {
+		case 1:
+			out = `{"intent":"ai_compose","target_text":"","write_mode":"append","next_mode":"co_writing","goal":"写一段项目总结","hotkey":[],"compose_delegate":true}`
+		case 2:
+			out = `这是项目总结正文。`
+		case 3:
+			out = `{"intent":"rewrite_selection","target_text":"","write_mode":"replace_selection","next_mode":"co_writing","goal":"润色选中文字","hotkey":[],"compose_delegate":true}`
+		default:
+			out = `这是润色后的正文。`
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "vllm",
+		DirectorURL:   mockVLM.URL,
+		DirectorModel: "holo4-27b",
+		ComposerURL:   mockVLM.URL,
+		ComposerModel: "holo4-27b",
+		VisualURL:     mockVLM.URL,
+		VisualModel:   "holo4-27b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	srv.Kernel.UpdateOSContext(protocol.OSFocusContext{
+		FrontmostApp: "Notes",
+		SelectedText: "原句",
+		IsEditable:   true,
+	})
+
+	taskCompose, err := srv.ProcessUtterance(context.Background(), "帮我写一段项目总结", "option_d", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskCompose.Model != "holo4-27b" {
+		t.Fatalf("expected ai_compose task.Model=holo4-27b without +Qwen3.8-27B, got %q", taskCompose.Model)
+	}
+
+	taskRewrite, err := srv.ProcessUtterance(context.Background(), "帮我润色这段话", "option_d", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskRewrite.Model != "holo4-27b" {
+		t.Fatalf("expected rewrite_selection task.Model=holo4-27b without +Qwen3.8-27B, got %q", taskRewrite.Model)
+	}
 }

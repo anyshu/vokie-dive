@@ -38,7 +38,7 @@ func TestLiveNineTurnScenario(t *testing.T) {
 	repoRoot := filepath.Clean(filepath.Join("..", "..", ".."))
 	envPath := filepath.Join(repoRoot, ".env")
 	cfg := modelclient.ConfigFromEnv(envPath, filepath.Join(t.TempDir(), ".vlm_profiles.json"))
-	if !cfg.HasAPIKey {
+	if !strings.EqualFold(cfg.Backend, "vllm") && !cfg.HasAPIKey {
 		t.Fatalf("missing API key in .env / environment")
 	}
 	if err := modelclient.ValidateEndpointURL(cfg.DirectorURL); err != nil {
@@ -360,7 +360,7 @@ func TestFullStackLiveWebSocketAndReActE2E(t *testing.T) {
 	repoRoot := filepath.Clean(filepath.Join("..", "..", ".."))
 	envPath := filepath.Join(repoRoot, ".env")
 	cfg := modelclient.ConfigFromEnv(envPath, filepath.Join(t.TempDir(), ".vlm_profiles.json"))
-	if !cfg.HasAPIKey {
+	if !strings.EqualFold(cfg.Backend, "vllm") && !cfg.HasAPIKey {
 		t.Fatalf("missing API key in .env / SKYDIVE_ENV_PATH")
 	}
 	if err := modelclient.ValidateVisualModel("qwen3-vl"); !errors.Is(err, modelclient.ErrUnusableVisualModel) {
@@ -563,7 +563,8 @@ func TestFullStackLiveWebSocketAndReActE2E(t *testing.T) {
 		t.Logf("[PASS] Scenario 1b: Live /status visual_module_status=%v", stBody["visual_module_status"])
 	}
 
-	// 2. Partial S0 hover + S1 speculation + divergence rollback over live WS
+	// 2. Partial S0 hover + S1 speculation + divergence rollback over live WS (opt-in)
+	srv.SpeculativePartialEnabled = true
 	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "点击导出报表", "is_final": false})
 	time.Sleep(40 * time.Millisecond)
 	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微信", "is_final": false})
@@ -589,6 +590,7 @@ func TestFullStackLiveWebSocketAndReActE2E(t *testing.T) {
 		}
 	}
 	mu.Unlock()
+	srv.SpeculativePartialEnabled = false
 	if !sawS0Hover || !sawWeChatS1 || !sawNotesOpen {
 		t.Fatalf("Scenario 2 mismatch: s0Hover=%v wechatS1=%v notesOpen=%v rollbacks=%v", sawS0Hover, sawWeChatS1, sawNotesOpen, rollbacks)
 	}

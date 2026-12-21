@@ -169,7 +169,21 @@ type Server struct {
 	lastInterruptedGoal string
 	lastInterruptedAt   time.Time
 
-	ConfirmTimeout time.Duration
+	ConfirmTimeout            time.Duration
+	SpeculativePartialEnabled bool
+}
+
+func configuredSOMMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SKYDIVE_SOM_MODE"))) {
+	case "legacy":
+		return "legacy"
+	case "clean":
+		return "clean"
+	case "", "ax_only":
+		return "ax_only"
+	default:
+		return "ax_only"
+	}
 }
 
 type Options struct {
@@ -202,8 +216,9 @@ func NewServer(opts Options) *Server {
 		Router:         opts.Router,
 		jevURL:         strings.TrimRight(opts.JevURL, "/"),
 		httpClient:     &http.Client{Timeout: 4 * time.Second},
-		pending:        make(map[string]chan map[string]any),
-		ConfirmTimeout: confirmTO,
+		pending:                   make(map[string]chan map[string]any),
+		ConfirmTimeout:            confirmTO,
+		SpeculativePartialEnabled: strings.TrimSpace(os.Getenv("SKYDIVE_SPECULATIVE_PARTIAL")) == "1",
 	}
 }
 
@@ -625,6 +640,9 @@ func (s *Server) triggerS1Rollback(reason string) bool {
 }
 
 func (s *Server) handlePartialASRSpeculation(partial string) {
+	if !s.SpeculativePartialEnabled && strings.TrimSpace(os.Getenv("SKYDIVE_SPECULATIVE_PARTIAL")) != "1" {
+		return
+	}
 	if s.Guard.HasPendingConfirm() {
 		return
 	}
@@ -808,6 +826,18 @@ func containsAnySubstr(s string, subs []string) bool {
 		}
 	}
 	return false
+}
+
+func formatComposedTaskModel(directorModel, composerModel string) string {
+	d := strings.TrimSpace(directorModel)
+	c := strings.TrimSpace(composerModel)
+	if c == "" || strings.EqualFold(d, c) {
+		return d
+	}
+	if d == "" {
+		return c
+	}
+	return d + "+" + c
 }
 
 // ProcessUtterance runs the complete v3 Virtual Live pipeline for a user utterance.
@@ -1032,7 +1062,7 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 			if composed, ms, err := s.Router.StreamCompose(ctx, prompt, nil); err == nil && composed != "" {
 				outText = composed
 				task.LatencyMs += ms
-				task.Model = dec.SourceModel + "+Qwen3.8-27B"
+				task.Model = formatComposedTaskModel(dec.SourceModel, s.Router.GetConfig().ComposerModel)
 			}
 		}
 		if outText != "" && dispatchToHost {
@@ -1055,7 +1085,7 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 			task.Detail = "compose_error: " + redact.Text(err.Error())
 		} else {
 			task.LatencyMs += ms
-			task.Model = dec.SourceModel + "+Qwen3.8-27B"
+			task.Model = formatComposedTaskModel(dec.SourceModel, s.Router.GetConfig().ComposerModel)
 			if dispatchToHost && rewritten != "" {
 				s.dispatchExecute(ctx, epoch, "", duplex.TierS2, map[string]any{
 					"action":       "type_text",
@@ -1118,7 +1148,7 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 	case protocol.IntentGUIGrounding, protocol.IntentScreenGuideOrQA:
 		guideOnly := dec.Intent == protocol.IntentScreenGuideOrQA
 		if dispatchToHost {
-			detail, ms, usedModel, loopErr := s.runMultiStepGUILoopWithUtterance(ctx, epoch, dec.Goal, effectiveUtterance, guideOnly, 16)
+			detail, ms, usedModel, loopErr := s.runMultiStepGUILoopWithUtterance(ctx, epoch, dec.Goal, effectiveUtterance, guideOnly, 20)
 			task.LatencyMs += ms
 			if usedModel != "" {
 				task.Model = dec.SourceModel + "+" + usedModel
@@ -1516,7 +1546,7 @@ func findSmallestElementAt(elements []protocol.UIElement, x, y float64) *protoco
 
 func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epoch uint64, goal, rawUtterance string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
 	if maxSteps <= 0 {
-		maxSteps = 12
+		maxSteps = 16
 	}
 
 	ctx, release, inheritedPriorGoal, slotErr := s.acquireGUILoopSlot(parentCtx, goal, rawUtterance, guideOnly)
@@ -1586,7 +1616,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 			obsReq := map[string]any{
 				"type":               "observe_request",
 				"epoch":              epoch,
-				"som_mode":           "clean",
+				"som_mode":           configuredSOMMode(),
 				"region_union_popup": true,
 			}
 			if lastCoord != nil {
@@ -1685,8 +1715,10 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 			if len(ocrSlice) > 40 {
 				ocrSlice = ocrSlice[:40]
 			}
-			elJSON, _ := json.Marshal(uiSlice)
-			ocrJSON, _ := json.Marshal(ocrSlice)
+			installedApps := obs.InstalledApps
+			if len(installedApps) == 0 {
+				installedApps = s.getInstalledApps()
+			}
 			var visualModel string
 			act, stepMs, visualModel, planErr = s.Router.StreamVisualActionWithModel(ctx, modelclient.VisualRequest{
 				Goal:          goal,
@@ -1695,10 +1727,11 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 				FrontmostApp:  obs.FrontmostApp,
 				WindowTitle:   obs.WindowTitle,
 				ActiveURL:     obs.ActiveURL,
+				InstalledApps: installedApps,
 				ScreenshotB64: obs.ScreenshotB64,
 				ROIB64:        obs.ROIB64,
-				ElementsJSON:  string(elJSON),
-				OCRJSON:       string(ocrJSON),
+				UIElements:    uiSlice,
+				OCRElements:   ocrSlice,
 				StepHistory:   stepHistory,
 				VisualDiff:    visualDiff,
 				GuideOnly:     guideOnly,
@@ -1915,7 +1948,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 					if roiResp, rErr := s.HostRPC(ctx, map[string]any{
 						"type":               "observe_request",
 						"epoch":              epoch,
-						"som_mode":           "clean",
+						"som_mode":           configuredSOMMode(),
 						"region_union_popup": true,
 						"roi_focus":          []float64{rx, ry},
 					}, 4*time.Second); rErr == nil {
@@ -1932,9 +1965,9 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 						if roiObs.ObservationEpoch == 0 {
 							roiObs.ObservationEpoch = obs.ObservationEpoch
 						}
-						roiB64 := roiObs.ROIB64
-						if roiB64 == "" {
-							roiB64 = roiObs.ScreenshotB64
+						mainB64 := roiObs.ScreenshotB64
+						if mainB64 == "" {
+							mainB64 = obs.ScreenshotB64
 						}
 						roiUI := roiObs.UIElements
 						if len(roiUI) > 80 {
@@ -1944,8 +1977,13 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 						if len(roiOCR) > 40 {
 							roiOCR = roiOCR[:40]
 						}
-						roiEls, _ := json.Marshal(roiUI)
-						roiOCRJSON, _ := json.Marshal(roiOCR)
+						roiApps := roiObs.InstalledApps
+						if len(roiApps) == 0 {
+							roiApps = obs.InstalledApps
+						}
+						if len(roiApps) == 0 {
+							roiApps = s.getInstalledApps()
+						}
 						if retryAct, rvms, rModel, rerr := s.Router.StreamVisualActionWithModel(ctx, modelclient.VisualRequest{
 							Goal:          goal + " (2x Retina ROI retry)",
 							PriorGoal:     inheritedPriorGoal,
@@ -1953,9 +1991,11 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 							FrontmostApp:  roiObs.FrontmostApp,
 							WindowTitle:   roiObs.WindowTitle,
 							ActiveURL:     roiObs.ActiveURL,
-							ScreenshotB64: roiB64,
-							ElementsJSON:  string(roiEls),
-							OCRJSON:       string(roiOCRJSON),
+							InstalledApps: roiApps,
+							ScreenshotB64: mainB64,
+							ROIB64:        roiObs.ROIB64,
+							UIElements:    roiUI,
+							OCRElements:   roiOCR,
 							StepHistory:   stepHistory,
 							VisualDiff:    "2x_retina_roi_retry",
 							GuideOnly:     false,
@@ -2705,7 +2745,7 @@ func (s *Server) handleObserve(w http.ResponseWriter, r *http.Request) {
 	if s.hasHostConn() {
 		resp, err := s.HostRPC(r.Context(), map[string]any{
 			"type":     "observe_request",
-			"som_mode": "clean",
+			"som_mode": configuredSOMMode(),
 		}, 4*time.Second)
 		if err == nil {
 			if !incImg {

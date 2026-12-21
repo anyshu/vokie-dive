@@ -645,6 +645,7 @@ func TestMultiStepGUILoopReActRepeatBreakerAndDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	srv.SpeculativePartialEnabled = true
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -815,6 +816,7 @@ func TestIntentGUIFastEmptyHotkeyFallback(t *testing.T) {
 		APIKey:        "test-token",
 	})
 	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	srv.SpeculativePartialEnabled = true
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -1186,6 +1188,7 @@ func TestRetinaROIRetryPassesHighRiskGateAndBrowserDetail(t *testing.T) {
 
 func TestPartialASRSpeculationS0HoverS1DedupAndDivergeRollback(t *testing.T) {
 	srv := NewServer(Options{DataDir: t.TempDir()})
+	srv.SpeculativePartialEnabled = true
 	srv.stateMu.Lock()
 	srv.lastObs = &protocol.ObservationResponse{
 		FrontmostApp: "Finder",
@@ -1452,6 +1455,7 @@ func TestASRFinalEmitsCommitUtteranceAndRetainsCompoundS1(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	srv.SpeculativePartialEnabled = true
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -1832,5 +1836,100 @@ func TestCapabilityGlassesPixelVLMMultiStepVisualDiffAndFailover(t *testing.T) {
 	}
 	if hr, _ := guard.ClassifyHighRiskActionForApp(map[string]any{"action": "hotkey", "keys": []string{"cmd", "q"}}, calcUI, "退出", "Calculator"); !hr {
 		t.Fatalf("Cmd+Q must still trigger high risk in Calculator")
+	}
+}
+
+func TestPartialASRSpeculationDisabledByDefaultAndOptIn(t *testing.T) {
+	t.Setenv("SKYDIVE_SPECULATIVE_PARTIAL", "")
+	srv := NewServer(Options{DataDir: t.TempDir()})
+	if srv.SpeculativePartialEnabled {
+		t.Fatalf("expected SpeculativePartialEnabled=false by default")
+	}
+	srv.stateMu.Lock()
+	srv.lastObs = &protocol.ObservationResponse{
+		FrontmostApp: "Finder",
+		UIElements: []protocol.UIElement{
+			{ID: 42, Role: "AXButton", Text: "导出报告", X: 400, Y: 100, W: 90, H: 30},
+		},
+	}
+	srv.stateMu.Unlock()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	var mu sync.Mutex
+	var preindexCount int
+	var execActions []map[string]any
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			mu.Lock()
+			switch typ {
+			case "preindex_screen":
+				preindexCount++
+			case "execute_action":
+				execActions = append(execActions, msg)
+				reqID, _ := msg["request_id"].(string)
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+			mu.Unlock()
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	_ = client.WriteJSON(map[string]any{
+		"type":           "hello",
+		"installed_apps": []string{"Safari", "Notes", "WeChat"},
+	})
+	time.Sleep(30 * time.Millisecond)
+
+	// Default disabled: partial ASR emits preindex_screen but must NOT trigger S0 hover or S1 open_app
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "点击导出报告", "is_final": false})
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微信", "is_final": false})
+	time.Sleep(60 * time.Millisecond)
+
+	mu.Lock()
+	gotPreindex := preindexCount
+	gotExec := len(execActions)
+	mu.Unlock()
+	if gotPreindex < 2 {
+		t.Fatalf("expected preindex_screen to stay active on partial ASR, got %d", gotPreindex)
+	}
+	if gotExec != 0 {
+		t.Fatalf("expected 0 speculative execute_action by default, got %d (%v)", gotExec, execActions)
+	}
+
+	// Opt-in via SKYDIVE_SPECULATIVE_PARTIAL=1: S0 hover & S1 open_app trigger normally
+	t.Setenv("SKYDIVE_SPECULATIVE_PARTIAL", "1")
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "点击导出报告", "is_final": false})
+	_ = client.WriteJSON(map[string]any{"type": "asr", "text": "打开微信", "is_final": false})
+	time.Sleep(60 * time.Millisecond)
+
+	mu.Lock()
+	var sawHover, sawOpenWeChat bool
+	for _, ev := range execActions {
+		act, _ := ev["action"].(map[string]any)
+		if act["action"] == "hover" && ev["spec_tier"] == duplex.TierS0 {
+			sawHover = true
+		}
+		if act["action"] == "open_app" && act["name"] == "WeChat" && ev["spec_tier"] == duplex.TierS1 {
+			sawOpenWeChat = true
+		}
+	}
+	mu.Unlock()
+	if !sawHover || !sawOpenWeChat {
+		t.Fatalf("expected opt-in SKYDIVE_SPECULATIVE_PARTIAL=1 to trigger both S0 hover and S1 open_app, got hover=%v openWeChat=%v", sawHover, sawOpenWeChat)
 	}
 }

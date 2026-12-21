@@ -3583,7 +3583,7 @@ final class ScreenObserver: @unchecked Sendable {
         }
 
         let useFastOCR = ProcessInfo.processInfo.environment["SKYDIVE_OCR_FAST"] == "1"
-        let somMode = (somModeOverride ?? ProcessInfo.processInfo.environment["SKYDIVE_SOM_MODE"] ?? "clean")
+        let somMode = (somModeOverride ?? ProcessInfo.processInfo.environment["SKYDIVE_SOM_MODE"] ?? "ax_only")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         let axElements = extractAXElements(pid: frontPID, captureRect: captureRect)

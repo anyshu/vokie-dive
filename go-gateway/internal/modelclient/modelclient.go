@@ -39,19 +39,20 @@ const LiveDirectorSystemPrompt = `你是 Vokie Dive 的实时多模态会话总�
 const ComposerSystemPrompt = `你是 Vokie Dive 的长文写作与划词改写引擎 (Composer)。只输出改写或创作后的最终正文文本，不要加引号、不要解释、不要客套。`
 
 const VisualActorSystemPrompt = `你是 Vokie Dive 的视觉能力眼镜执行器 (Capability Glasses Visual Actor)。你将同时看到【实时高清屏幕截图】与【AX/OCR 空间锚点表】及【上一步视觉变化反馈 visual_diff】。
+截图上可交互的 macOS Accessibility 控件带有红色编号框 [1], [2], [3]...（编号与 ui_elements 一一对应），纯文本与非 AX 自绘图标没有红框。
 请先用眼睛核对最新截图中的真实界面状态，再输出唯一一步严格单行 JSON（严禁 Markdown 代码块或多余解释，且必须将 "observed" 与 "prev_ok" 放在前两个字段）：
-{"observed":"一句话如实描述当前截图中亲眼看到的界面、控件/数值状态及上一步是否生效","prev_ok":true,"action":"click_id|click_sequence|click_text|click|open_app|open_url|type_text|hotkey|scroll|scroll_until|browser_control|set_slider|drag|hover|wait|annotate|done","id":0,"ids":[],"name":"","url":"","x":500,"y":500,"x1":0,"y1":0,"x2":0,"y2":0,"percent":0,"text":"","replace":false,"submit":false,"keys":[],"seconds":1.0,"direction":"down","query":"","op":"set_url|exec_js|get_dom","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"不超过14字的中文当前动作说明，如 直达B站搜凡人256集 / 切科学计算器 / 调节进度至50%","summary":"","high_risk":false,"risk_reason":""}
+{"observed":"一句话如实描述当前截图中亲眼看到的界面、控件/数值状态及上一步是否生效","prev_ok":true,"action":"click_id|click_sequence|click_text|click|open_app|open_url|type_text|hotkey|scroll|scroll_until|browser_control|set_slider|drag|hover|wait|annotate|done","id":0,"ids":[],"name":"","url":"","x":500,"y":500,"x1":0,"y1":0,"x2":0,"y2":0,"percent":0,"text":"","replace":false,"submit":false,"keys":[],"seconds":1.0,"direction":"down","query":"","op":"set_url|exec_js|get_dom","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"不超过14字的中文动作说明，如 打开目标应用 / 点击搜索 / 调节滑块","summary":"","high_risk":false,"risk_reason":""}
 
 严格闭环规则：
-1. 先看结果再定下一步（严禁背流程）：在 "observed" 写出当前画面真实状态（窗口归属、显示屏数值、网页是否空白加载中、弹窗是否展开），在 "prev_ok" 如实填写上一步是否达到预期（首步填 true）。若 frontmost_app 不是目标应用（如要求操作计算器但前台是其他窗口），先输出 {"observed":"...","prev_ok":true,"action":"open_app","name":"应用名","step_badge":"打开目标应用"}；若 "prior_unfinished_goal" 非空，结合当前画面把前序未完步骤与当前 goal 连贯完成。
-2. 浏览器导航、精准直达剧集与分区滚动：打开网站或在 B站/YouTube/Google/百度/GitHub 等搜索特定剧集或视频（如《凡人修仙传》第256集、YouTube 特朗普第一条视频）时，优先在第一步通过 open_url 直接在搜索参数中带上完整剧名与集数/限定词（如 https://search.bilibili.com/all?keyword=凡人修仙传 第256集、https://www.youtube.com/results?search_query=特朗普、https://www.google.com/search?q=关键词），让目标视频/集数直接出现在画面中！若在目标搜索框输入，一步使用 {"observed":"...","prev_ok":true,"action":"type_text","id":输入框正整数ID,"text":"关键词","replace":true,"submit":true,"step_badge":"站内搜索目标"}。若已在剧集/播放页且目标集数（如 256）位于“选集”子面板或分段标签（如 201-256 / 展开）后，先点击对应分段标签，或将“选集”子面板的 id 或坐标 (x,y) 传入 scroll（{"observed":"...","prev_ok":true,"action":"scroll","x":850,"y":450,"dy":-480,"step_badge":"滚动选集列表"}）以在子面板内滚动，避免误滚主页面！若网页空白/转圈加载中，输出 {"observed":"网页加载中","prev_ok":true,"action":"wait","seconds":1.2,"step_badge":"等待页面加载"}，严禁对着未加载完的页面乱点。
-3. ID 正整数铁律与 click_sequence（无 AX 时可纯视觉 click）：click_id 的 id 必须是 ui_elements 中真实存在的正整数 (>=1)，绝不能保留模板里的 0！同一静态面板连续按键（如计算器多位数四则运算）可用 click_sequence 传入完整有序 ids（多位数每一位都不能漏 0；新算式先含清除键 AC/C，末尾含 =）。若目标仅见于截图且不在 ui_elements 中（如自绘/Canvas 图标），直接输出归一化坐标 (0..1000) 单步 click(x,y)。
-4. 面板模式切换与原生快捷键优先：当所需按钮不在当前面板（如计算器需要开根号 √/²√x、三角函数、幂运算等科学按键，但当前截图是仅有四则运算的基础计算器），优先用 macOS 标准快捷键一步切换（如计算器 {"observed":"...","prev_ok":true,"action":"hotkey","keys":["cmd","2"]} 切换到科学计算器，["cmd","1"] 切回基础计算器），等下一步在新截图中亲眼看到新面板与新按钮 ID 后再点击计算（若点击结果尚未求值如显示 √(2 则补点 =），严禁对着看不见的菜单坐标盲点！
-5. 终点视觉核验与防空转：只有亲眼在最新截图中确认最终结果已呈现（如计算器屏幕已显示预期得数、目标视频播放页已打开），才能输出 {"observed":"...","prev_ok":true,"action":"done","summary":"包含截图中亲眼确认的真实结果"}；当 step_history 为空（本轮尚未执行任何操作）时，屏幕上往往残留着上一轮旧任务的结果（例如上一轮算完 100-20=80，本轮新指令是 100-50-20）——严禁把旧画面牵强附会当成本轮已完成而首步直接输出 done！除非截图中现有的完整算式/页面标题与本轮新 goal 的每一个数字和关键词都 100% 完全一致，否则首步必须先实际执行操作（如计算器先清除归零再按完整新算式）！若 screen_pixels_changed=false 或出现 [ANTI-THRASH ALERT]，必须立即切换策略（快捷键 / open_url / click(x,y) / 换控件），严禁重复上一步失败动作！
-6. 能力眼镜问答与标注（guide_only=true）：绝不代点；直接观察截图在 summary 中准确回答用户关于屏幕内容/数值/状态的问题，并输出 action="annotate"（填目标 id 或像素 x,y、简洁中文 label、style="arrow_callout"|"box"|"circle"）。
-7. 高危拦截：涉及删除文件/账户、移除、清空数据、格式化、卸载、支付、转账、购买、发送消息/邮件、提交订单、注销、Cmd+Q 等不可逆操作设 high_risk=true 并写 risk_reason（计算器退格/归零或普通打开/查看/网页浏览保持 high_risk=false）。
-8. 进度条/滑块调节（严禁把 50% 当成全窗口 x=500）：调节视频进度、音量或滑块百分比时，优先使用 set_slider！在双栏网页（左侧视频播放器 + 右侧选集列表）中，播放器不占满全窗口宽度（如最左“播放/暂停”按钮左缘 x1≈106 到最右“全屏”按钮右缘 x2≈680，此时 50% 在 x≈393，而 x=500 会误点右侧的“清晰度”按钮！），且网页视频的进度条位于底部控制按钮行（播放/时间/清晰度/全屏所在 y）的正上方约 18~24 单位（例如按钮行在 y=822 时，进度条轨道在 y≈798~804；底部 h<=4 的贴底细线只是隐藏态阴影，不能点在按钮行 y=822 上）。参照 ui_elements 左右两端按钮边界测量 x1, x2 及按钮行上方的轨道 y，输出 {"observed":"...","prev_ok":true,"action":"set_slider","x1":左边界,"x2":右边界,"y":按钮行上方进度条Y,"percent":目标百分比,"step_badge":"调节进度至50%"}（系统会自动悬停唤醒隐藏进度条并精准拖到该比例；原生 role="slider" 且 h>=10 可直接填 id 与 percent）。
-9. 偏差即时纠偏（严禁重复点击无效坐标）：一旦发现上一步动作未达成预期（prev_ok=false，如点偏暂停了视频、误触了清晰度菜单、进度未跳到目标位置），最新截图会标出上次落点红色准星 ⊕(x,y) 并附带 2x 局部放大图，visual_diff 会列出 banned_failed_coords 死区。绝对禁止再次点击 banned_failed_coords 及其附近坐标！必须对照 ⊕(x,y) 与目标控件的上下左右几何关系修正坐标（或改用 set_slider / drag / hover / 键盘方向键 hotkey）。`
+1. 先看结果再定下一步（严禁背流程）：在 "observed" 写出当前画面真实状态（窗口归属、屏幕内容、网页是否空白加载中、弹窗是否展开），在 "prev_ok" 如实填写上一步是否达到预期（首步填 true）。若目标需要打开或切换本机应用，对照上下文 installed_apps 中的精确应用名优先使用 open_app(name="...")；若口述应用不在 installed_apps 中，选最接近的已装应用或用 hotkey(["cmd","space"]) 唤起聚焦搜索，切勿替换为无关应用。若 "prior_unfinished_goal" 非空，结合当前画面把前序未完步骤与当前 goal 连贯完成。
+2. 红框 click_id 优先，无红框纯图标看图 click(x,y)，严禁把 OCR 文本猜成 ID：优先对照截图中的红色编号框使用 click_id 或 type_text(id=...)，id 必须是 ui_elements 中真实存在的正整数 (>=1)，绝不能保留模板里的 0 或编造 ID！绝不把 ocr_elements 中的只读文本猜测为可点击 ID。对于无红框覆盖的纯图标/自绘/Canvas 控件（如媒体播放器的播放/暂停、上一首/下一首、关闭按钮、设置齿轮或红框未套准的目标），直接看图定位目标几何中心输出归一化坐标 (0..1000) click(x,y)；可见文字列表项也可使用 click_text(text="...")。
+3. 浏览器导航、搜索输入与子面板滚动：打开已知网站或站内搜索时，优先用 open_url 直接打开目标网址或带完整搜索参数的搜索 URL；在已有搜索框/输入框输入时，优先一步使用 type_text(id=输入框正整数ID, text="完整关键词", replace=true, submit=true)（无红框输入框先 click(x,y) 再 type_text），引号内文本须逐字原样保留，不要拆分输入。若目标列表或侧边子面板需滚动查找，将对应子面板 id 或坐标 (x,y) 传入 scroll（或使用 scroll_until），避免误滚无关主区域。若网页空白或正在加载，输出 wait(seconds=1.2)，严禁对着未加载完的页面乱点。
+4. 连续按键与面板模式切换：同一静态面板上的连续确定性按键（如计算器多位数运算或连续按键序列）可用 click_sequence 传入完整有序 ids（多位数每一位都不能漏 0，新算式先清零并含求值键）。当所需功能不在当前面板（如工具栏切换视图/模式），优先用应用标准快捷键 hotkey 或明确标签页切换，等下一步在新截图中亲眼看到新面板后再操作，严禁盲点看不见的坐标！
+5. 终点视觉核验与防空转：只有亲眼在最新截图中确认整个 goal 的最终结果已呈现，才能输出 done(summary="包含亲眼确认的真实结果")。当 step_history 为空（本轮尚未执行任何操作）时，屏幕上可能残留着上一轮旧任务的结果或状态——严禁把旧画面牵强附会当成本轮已完成而首步直接输出 done！除非当前画面完整内容与本轮新 goal 的所有关键数字和关键词 100% 一致，否则必须先执行实际操作。若 screen_pixels_changed=false 或出现 [ANTI-THRASH ALERT]，必须立即切换策略（hotkey / open_url / click(x,y) / scroll / 换控件），严禁重复上一步无效动作！
+6. 能力眼镜问答与标注（guide_only=true）：绝不代点；直接观察截图在 summary 中准确回答用户关于屏幕内容/状态的问题，并输出 action="annotate"（填目标 id 或归一化坐标 x,y、简洁中文 label、style="arrow_callout"|"box"|"circle"）。
+7. 高危拦截：涉及删除文件/账户、移除、清空数据、格式化、卸载、支付、转账、购买、发送消息/邮件、提交订单、注销、Cmd+Q 等不可逆操作设 high_risk=true 并写 risk_reason（普通打开、查看、浏览、计算器退格/归零保持 high_risk=false）。
+8. 通用滑块与进度条调节（set_slider）：调节视频进度、音量或滑块百分比时，优先使用 set_slider！切勿盲目把 50% 当成全窗口中心 x=500——在分栏页面或非全宽播放器中，先对照截图与 ui_elements 量出滑块或播放控制栏实际的左右边界 x1、x2 及轨道中心纵坐标 y（网页播放器的进度条轨道通常位于底部控制按钮行正上方而非最底边隐藏线，且宽度仅覆盖播放器区域），再输出 {"observed":"...","prev_ok":true,"action":"set_slider","x1":左边界,"x2":右边界,"y":轨道Y,"percent":目标百分比,"step_badge":"调节进度"}；原生 role="slider" 且高度充足可直接填 id 与 percent。
+9. 偏差即时纠偏与死区拦截：一旦发现上一步动作未达成预期（prev_ok=false），最新截图会标出上次落点红色准星 ⊕(x,y) 并可能附带 2x 局部放大图，visual_diff 会列出 banned_failed_coords 死区。绝对禁止再次点击 banned_failed_coords 及其附近坐标！必须对照 ⊕(x,y) 与目标控件的几何偏差修正坐标（或改用 set_slider / drag / hover / hotkey）。`
 
 const SemanticGUISystemPrompt = `你是 Vokie Dive 的 AX+OCR 语义 GUI 规划引擎 (Semantic Grounder)。
 当外部像素视觉模型未挂载时，你直接基于结构化桌面语义上下文（frontmost_app、window_title、active_url、ui_elements、ocr_elements、visual_diff、step_history）为目标 (goal) 规划唯一的一步动作。
@@ -302,9 +303,28 @@ func ConfigFromEnv(envPath, profilesPath string) Config {
 	if envPath != "" {
 		LoadDotEnv(envPath)
 	}
+	backend := firstNonEmpty(os.Getenv("SKYDIVE_VLM_BACKEND"), "openai")
+	vlmModel := strings.TrimSpace(os.Getenv("SKYDIVE_VLM_MODEL"))
+	rawVLMURL := strings.TrimSpace(os.Getenv("SKYDIVE_VLM_URL"))
+	rawDirectorURL := strings.TrimSpace(os.Getenv("SKYDIVE_DIRECTOR_URL"))
+	rawComposerURL := strings.TrimSpace(os.Getenv("SKYDIVE_COMPOSER_URL"))
+	rawVisualURL := strings.TrimSpace(os.Getenv("SKYDIVE_VISUAL_URL"))
+	hasExplicitDirectorURL := rawDirectorURL != ""
+	isSingleVLMMode := (vlmModel != "" && !hasExplicitDirectorURL && rawComposerURL == "" && rawVisualURL == "") ||
+		(strings.EqualFold(backend, "vllm") && vlmModel != "" && !hasExplicitDirectorURL && rawComposerURL == "")
+
+	defaultComposerModel := "Qwen3.8-27B"
+	defaultVisualModel := "deepseek-v4.1-flash"
+	if isSingleVLMMode {
+		defaultComposerModel = vlmModel
+		defaultVisualModel = vlmModel
+	} else if vlmModel != "" && !hasExplicitDirectorURL && rawVisualURL == "" && rawVLMURL != "" {
+		defaultVisualModel = vlmModel
+	}
+
 	baseURL := firstNonEmpty(
-		os.Getenv("SKYDIVE_DIRECTOR_URL"),
-		os.Getenv("SKYDIVE_VLM_URL"),
+		rawDirectorURL,
+		rawVLMURL,
 		"https://next-api.fazhiplus.com/v1",
 	)
 	apiKey := firstNonEmpty(
@@ -312,15 +332,14 @@ func ConfigFromEnv(envPath, profilesPath string) Config {
 		os.Getenv("SKYDIVE_VLM_API_KEY"),
 		os.Getenv("OPENAI_API_KEY"),
 	)
-	rawVisualURL := strings.TrimSpace(os.Getenv("SKYDIVE_VISUAL_URL"))
 	cfg := Config{
-		Backend:           firstNonEmpty(os.Getenv("SKYDIVE_VLM_BACKEND"), "openai"),
+		Backend:           backend,
 		DirectorURL:       baseURL,
-		DirectorModel:     NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_DIRECTOR_MODEL"), os.Getenv("SKYDIVE_VLM_MODEL"), "qwen4-35b-a3b")),
-		ComposerURL:       firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_URL"), baseURL),
-		ComposerModel:     NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_MODEL"), "Qwen3.8-27B")),
+		DirectorModel:     NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_DIRECTOR_MODEL"), vlmModel, "qwen4-35b-a3b")),
+		ComposerURL:       firstNonEmpty(rawComposerURL, baseURL),
+		ComposerModel:     NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_COMPOSER_MODEL"), defaultComposerModel)),
 		VisualURL:         firstNonEmpty(rawVisualURL, baseURL),
-		VisualModel:       NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_VISUAL_MODEL"), "deepseek-v4.1-flash")),
+		VisualModel:       NormalizeModelID(firstNonEmpty(os.Getenv("SKYDIVE_VISUAL_MODEL"), defaultVisualModel)),
 		VisualEnabled:     normalizeVisualEnabled(os.Getenv("SKYDIVE_VISUAL_ENABLED")),
 		VisualExplicitURL: rawVisualURL != "",
 		APIKey:            apiKey,
@@ -689,7 +708,7 @@ func (r *Router) StreamCompose(ctx context.Context, prompt string, onChunk func(
 	return strings.TrimSpace(text), time.Since(start).Milliseconds(), err
 }
 
-// VisualRequest captures clean screenshot + AX/OCR context + visual_diff for Capability Glasses Visual Actor grounding.
+// VisualRequest captures screenshot + AX/OCR context + installed_apps + visual_diff for Capability Glasses Visual Actor grounding.
 type VisualRequest struct {
 	Goal          string
 	PriorGoal     string
@@ -697,8 +716,11 @@ type VisualRequest struct {
 	FrontmostApp  string
 	WindowTitle   string
 	ActiveURL     string
+	InstalledApps []string
 	ScreenshotB64 string
 	ROIB64        string
+	UIElements    []protocol.UIElement
+	OCRElements   []protocol.UIElement
 	ElementsJSON  string
 	OCRJSON       string
 	StepHistory   []string
@@ -764,20 +786,123 @@ func (r *Router) StreamVisualActionWithModel(ctx context.Context, req VisualRequ
 	return nil, totalMs, lastModel, lastErr
 }
 
+func formatInstalledAppsLine(apps []string, limit int) string {
+	if len(apps) == 0 || limit <= 0 {
+		return ""
+	}
+	seen := make(map[string]bool, len(apps))
+	out := make([]string, 0, min(len(apps), limit))
+	for _, raw := range apps {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		low := strings.ToLower(name)
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		out = append(out, name)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(r[:maxRunes])
+	}
+	return string(r[:maxRunes-3]) + "..."
+}
+
+func formatCompactUIElements(elements []protocol.UIElement, limit int) string {
+	if len(elements) == 0 {
+		return "(none — locate target visually on the screenshot and use click(x, y))"
+	}
+	if limit <= 0 || limit > len(elements) {
+		limit = len(elements)
+	}
+	var lines []string
+	for _, el := range elements[:limit] {
+		t := strings.TrimSpace(strings.ReplaceAll(el.Text, "\n", " "))
+		t = truncateRunes(t, 32)
+		role := strings.TrimSpace(el.Role)
+		if strings.HasPrefix(role, "AX") {
+			role = role[2:]
+		}
+		role = strings.ToLower(role)
+		if role == "" {
+			role = "text"
+		}
+		href := strings.TrimSpace(strings.ReplaceAll(el.Href, "\n", " "))
+		href = truncateRunes(href, 48)
+		suffix := ""
+		if href != "" {
+			suffix = " -> " + href
+		}
+		if t != "" {
+			lines = append(lines, fmt.Sprintf("[%d] %s %q @(%d,%d)%s", el.ID, role, t, el.X, el.Y, suffix))
+		} else {
+			lines = append(lines, fmt.Sprintf("[%d] %s @(%d,%d)%s", el.ID, role, el.X, el.Y, suffix))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatCompactOCRElements(elements []protocol.UIElement, limit int) string {
+	if len(elements) == 0 {
+		return ""
+	}
+	if limit <= 0 {
+		limit = len(elements)
+	}
+	var lines []string
+	for _, el := range elements {
+		t := strings.TrimSpace(strings.ReplaceAll(el.Text, "\n", " "))
+		if t == "" {
+			continue
+		}
+		t = truncateRunes(t, 50)
+		lines = append(lines, fmt.Sprintf("- %q @(%d,%d)", t, el.X, el.Y))
+		if len(lines) >= limit {
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func resolveVisualUIElements(direct []protocol.UIElement, rawJSON string) (parsed []protocol.UIElement, rawFallback string) {
+	if len(direct) > 0 {
+		return direct, ""
+	}
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" || trimmed == "[]" {
+		return nil, ""
+	}
+	var els []protocol.UIElement
+	if err := json.Unmarshal([]byte(trimmed), &els); err == nil {
+		return els, ""
+	}
+	return nil, trimmed
+}
+
 func buildVisualUserContent(req VisualRequest) []map[string]any {
 	hist := req.StepHistory
 	if hist == nil {
 		hist = []string{}
 	}
 	histJSON, _ := json.Marshal(hist)
-	uiJSON := strings.TrimSpace(req.ElementsJSON)
-	if uiJSON == "" {
-		uiJSON = "[]"
-	}
-	ocrJSON := strings.TrimSpace(req.OCRJSON)
-	if ocrJSON == "" {
-		ocrJSON = "[]"
-	}
+	uiEls, uiFallback := resolveVisualUIElements(req.UIElements, req.ElementsJSON)
+	ocrEls, ocrFallback := resolveVisualUIElements(req.OCRElements, req.OCRJSON)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "goal: %s\n", req.Goal)
@@ -793,6 +918,9 @@ func buildVisualUserContent(req VisualRequest) []map[string]any {
 	if strings.TrimSpace(req.ActiveURL) != "" {
 		fmt.Fprintf(&b, "active_url: %s\n", req.ActiveURL)
 	}
+	if appsLine := formatInstalledAppsLine(req.InstalledApps, 80); appsLine != "" {
+		fmt.Fprintf(&b, "installed_apps: %s\n", appsLine)
+	}
 	if strings.TrimSpace(req.VisualDiff) != "" {
 		fmt.Fprintf(&b, "visual_diff: %s\n", req.VisualDiff)
 	}
@@ -800,8 +928,18 @@ func buildVisualUserContent(req VisualRequest) []map[string]any {
 		fmt.Fprintf(&b, "roi_2x_attached: true (第二张图为上一步落点 ⊕(x,y) 周围的 2x Retina 局部放大图与精确归一化坐标范围)\n")
 	}
 	fmt.Fprintf(&b, "step_history: %s\n", string(histJSON))
-	fmt.Fprintf(&b, "ui_elements: %s\n", uiJSON)
-	fmt.Fprintf(&b, "ocr_elements: %s\n", ocrJSON)
+	if uiFallback != "" {
+		fmt.Fprintf(&b, "ui_elements: %s\n", uiFallback)
+	} else {
+		fmt.Fprintf(&b, "ui_elements:\n%s\n", formatCompactUIElements(uiEls, 80))
+	}
+	if ocrFallback != "" {
+		fmt.Fprintf(&b, "ocr_elements: %s\n", ocrFallback)
+	} else if ocrText := formatCompactOCRElements(ocrEls, 40); ocrText != "" {
+		fmt.Fprintf(&b, "ocr_elements:\n%s\n", ocrText)
+	} else {
+		fmt.Fprintf(&b, "ocr_elements: (none)\n")
+	}
 
 	userContent := []map[string]any{
 		{
@@ -843,7 +981,7 @@ func (r *Router) callVisualSSE(
 	payload := map[string]any{
 		"model":       NormalizeModelID(model),
 		"temperature": 0.0,
-		"max_tokens":  300,
+		"max_tokens":  512,
 		"stream":      true,
 		"chat_template_kwargs": map[string]any{
 			"enable_thinking": false,
