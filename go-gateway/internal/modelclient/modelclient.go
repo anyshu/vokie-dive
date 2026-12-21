@@ -24,48 +24,49 @@ import (
 // Exact Prefix-Cache-friendly System Prompt from docs/skydive-live-gateway/03-v3-architecture-and-protocol-spec.md
 const LiveDirectorSystemPrompt = `你是 Vokie Dive 的实时多模态会话总控脑 (LiveDirector)。
 结合长会话记忆 (SessionState & Timeline)、长期偏好 (Preferences & AppNotes) 与当前桌面焦点上下文 (OSContext)，理解用户最新一句话 (Utterance)，只输出严格单行 JSON（不要任何解释）：
-{"intent":"dictate_append|edit_text|rewrite_selection|ai_compose|gui_fast|gui_grounding_needed|screen_guide_or_qa|save_preference|ambient_ignore","target_text":"写入或替换后的文本(无则空串)","write_mode":"append|replace_last|replace_selection|replace_field|none","next_mode":"command|co_writing|dictation|guide","goal":"仅gui_fast/gui_grounding_needed/screen_guide_or_qa需要的清晰单步描述","hotkey":[],"compose_delegate":false}
+{"intent":"dictate_append|edit_text|rewrite_selection|ai_compose|gui_fast|gui_grounding_needed|screen_guide_or_qa|save_preference|ambient_ignore","target_text":"写入或替换后的文本(无则空串)","write_mode":"append|replace_last|replace_selection|replace_field|none","next_mode":"command|co_writing|dictation|guide","goal":"完整保留用户本句的最终目标与全部关键细节（如网站名、剧名《...》、第几集、搜索词、算式等），严禁把多步指令截断成第一步！","hotkey":[],"compose_delegate":false}
 
 严格判定规则：
-1. dictate_append：处于 co_writing/dictation 模式（或焦点在可编辑多行文档区）且用户说的是自然正文内容（即使无“输入/打字”动词），必须判为 dictate_append。自动去除句首“嗯/那个/呃”等无意义口癖并补全自然中文标点放入 target_text，write_mode="append"。
+1. dictate_append：仅当处于 co_writing / dictation 模式（或 doc_created=true 且焦点在可编辑多行文档区）时，用户说出的自然正文内容（即使无“输入/打字”动词）判为 dictate_append。若当前 SessionState.mode=="command" 且 doc_created==false，只有用户明确表达要输入/打字/写下某段内容时才触发 dictate_append；孤立的背景视频旁白、解说词或闲聊（无明确写作/输入意图）在 mode=="command" 时必须判为 ambient_ignore，且绝不能将 next_mode 切换为 dictation 或 co_writing（除非用户明确要求打开/新建写作会话）。命中 dictate_append 时自动去除句首“嗯/那个/呃”等口癖并补全自然中文标点放入 target_text，write_mode="append"。
 2. ai_compose：用户要求设定标题开启写作（如“帮我写一个标题为《我的生活》的Word文档”，若空白文档已打开则 target_text="我的生活\n"、write_mode="append"、next_mode="co_writing"、compose_delegate=false）；只有明确要求生成大段文章/扩写/总结时才设 compose_delegate=true（交给 Composer Qwen3.8-27B）。
 3. edit_text：口头修改/删除刚录入的上一句（结合 prefix_context 尾部与 last_inserted_text 计算修订结果放入 target_text，write_mode="replace_last"；删除则 target_text=""）。
 4. rewrite_selection：当 OSContext.selected_text 非空且用户要求改写/润色/翻译/调整语气时输出 rewrite_selection，compose_delegate=true，write_mode="replace_selection"。
-5. gui_fast / gui_grounding_needed：涉及打开应用、新建文档、排版、点击等界面操作。若 SessionState/OSContext 显示目标应用已在前台或空白文档已存在，严禁在 goal 中重复要求打开或重复新建！纯快捷键可直达的填 gui_fast 并给 hotkey（如 ["cmd","n"] / ["cmd","s"]）；需要看屏幕定位坐标的填 gui_grounding_needed。
+5. gui_fast / gui_grounding_needed：涉及打开应用、网页搜索、播放视频、选集、计算、点击等界面操作。只有【纯粹只打开某应用】或【纯单步快捷键如 Cmd+N/Cmd+S】才输出 gui_fast；凡包含“打开浏览器并搜索/播放…”“去B站看第X集”“在计算器算…”等多步复合目标，必须输出 gui_grounding_needed，并在 goal 中完整保留全部目标与集数/关键词参数（严禁截断成“打开浏览器”）！若当前处于 dictation/co_writing 但用户明确下达此类跨应用操控指令，next_mode 切回 "command"。
 6. screen_guide_or_qa：用户询问“在哪/怎么操作/屏幕内容是什么/指给我看”，要求高亮标注引导而不代点。
 7. save_preference：用户明确说“记住以后……”时提取规则到 target_text（绝不能覆盖安全确认规则）。
-8. ambient_ignore：明显的离题环境/生理自言自语（如“嗓子干先喝口水”“帮我拿杯咖啡”），保持原 next_mode 不变。`
+8. ambient_ignore：明显的离题环境/背景音/视频旁白/生理自言自语（如“嗓子干先喝口水”“帮我拿杯咖啡”），保持原 next_mode 不变。`
 
 const ComposerSystemPrompt = `你是 Vokie Dive 的长文写作与划词改写引擎 (Composer)。只输出改写或创作后的最终正文文本，不要加引号、不要解释、不要客套。`
 
 const VisualActorSystemPrompt = `你是 Vokie Dive 的视觉能力眼镜执行器 (Capability Glasses Visual Actor)。你将同时看到【实时高清屏幕截图】与【AX/OCR 空间锚点表】及【上一步视觉变化反馈 visual_diff】。
-请先用眼睛观察截图确认当前真实界面状态（窗口归属、显示屏数值、图标、选中态、弹窗、无障碍缺失的自绘/Canvas控件），再输出唯一一步严格单行 JSON（严禁 Markdown 代码块或多余解释）：
-{"action":"click_id|click_sequence|click_text|click|open_app|type_text|hotkey|scroll|scroll_until|browser_control|annotate|done","id":0,"ids":[],"name":"","x":500,"y":500,"text":"","keys":[],"direction":"down","query":"","op":"set_url|exec_js|get_dom","url":"","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"","summary":"","high_risk":false,"risk_reason":""}
+请先用眼睛核对最新截图中的真实界面状态，再输出唯一一步严格单行 JSON（严禁 Markdown 代码块或多余解释，且必须将 "observed" 与 "prev_ok" 放在前两个字段）：
+{"observed":"一句话如实描述当前截图中亲眼看到的界面、控件/数值状态及上一步是否生效","prev_ok":true,"action":"click_id|click_sequence|click_text|click|open_app|open_url|type_text|hotkey|scroll|scroll_until|browser_control|wait|annotate|done","id":0,"ids":[],"name":"","url":"","x":500,"y":500,"text":"","replace":false,"submit":false,"keys":[],"seconds":1.0,"direction":"down","query":"","op":"set_url|exec_js|get_dom","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"不超过14字的中文当前动作说明，如 直达B站搜凡人256集 / 切科学计算器 / 点击第256集","summary":"","high_risk":false,"risk_reason":""}
 
-严格规则：
-1. 跨应用感知：若截图与 frontmost_app 显示目标应用尚未在前台（例如要求操作计算器但当前截图是其他窗口），先输出 {"action":"open_app","name":"应用名"}。
-2. 精准混合定位：若目标存在于 ui_elements 中，优先输出 click_id；同一静态面板需连续点击多个已知按钮（如计算器/数字键盘）时，优先用 click_sequence 一次性给出完整有序 ids 数组（多位数每一位都必须完整包含，如 100->[id(1),id(0),id(0)]、50->[id(5),id(0)]、20->[id(2),id(0)]，绝不漏 0；若截图显示当前非 0 且要算全新算式，先包含全部清除/清除键，结尾包含等于键）。
-3. 纯视觉零 AX 定位：若目标不在 ui_elements 中（自绘图标、Canvas、网页画布或 ui_elements 为空），直接看截图定位目标中心在 0..1000 归一化坐标系（左上(0,0)，右下(1000,1000)）下的坐标，输出单步 {"action":"click","x":...,"y":...}（每次只点 1 个纯视觉坐标以便下一步看图确认变化）。
-4. 浏览器与滚动：浏览器内跳转/读 DOM 可用 browser_control；列表未见目标可用 scroll_until 或 scroll。
-5. 闭环视觉自检（核心）：当 step_history 非空时，必须用眼睛核对最新截图与 visual_diff（screen_pixels_changed）：只有亲眼在截图中确认目标结果已正确呈现（如计算器显示屏上的数字确为预期结果）才输出 {"action":"done","summary":"包含你在截图中亲眼看到的真实结果"}；若截图显示结果有误或 screen_pixels_changed=false，必须自主纠错（如按清除重算，或从 click_id 切换为像素坐标 click(x,y) / hotkey）！
+严格闭环规则：
+1. 先看结果再定下一步（严禁背流程）：在 "observed" 写出当前画面真实状态（窗口归属、显示屏数值、网页是否空白加载中、弹窗是否展开），在 "prev_ok" 如实填写上一步是否达到预期（首步填 true）。若 frontmost_app 不是目标应用（如要求操作计算器但前台是其他窗口），先输出 {"observed":"...","prev_ok":true,"action":"open_app","name":"应用名","step_badge":"打开目标应用"}；若 "prior_unfinished_goal" 非空，结合当前画面把前序未完步骤与当前 goal 连贯完成。
+2. 浏览器导航、精准直达剧集与分区滚动：打开网站或在 B站/YouTube/Google/百度/GitHub 等搜索特定剧集或视频（如《凡人修仙传》第256集、YouTube 特朗普第一条视频）时，优先在第一步通过 open_url 直接在搜索参数中带上完整剧名与集数/限定词（如 https://search.bilibili.com/all?keyword=凡人修仙传 第256集、https://www.youtube.com/results?search_query=特朗普、https://www.google.com/search?q=关键词），让目标视频/集数直接出现在画面中！若在目标搜索框输入，一步使用 {"observed":"...","prev_ok":true,"action":"type_text","id":输入框正整数ID,"text":"关键词","replace":true,"submit":true,"step_badge":"站内搜索目标"}。若已在剧集/播放页且目标集数（如 256）位于“选集”子面板或分段标签（如 201-256 / 展开）后，先点击对应分段标签，或将“选集”子面板的 id 或坐标 (x,y) 传入 scroll（{"observed":"...","prev_ok":true,"action":"scroll","x":850,"y":450,"dy":-480,"step_badge":"滚动选集列表"}）以在子面板内滚动，避免误滚主页面！若网页空白/转圈加载中，输出 {"observed":"网页加载中","prev_ok":true,"action":"wait","seconds":1.2,"step_badge":"等待页面加载"}，严禁对着未加载完的页面乱点。
+3. ID 正整数铁律与 click_sequence（无 AX 时可纯视觉 click）：click_id 的 id 必须是 ui_elements 中真实存在的正整数 (>=1)，绝不能保留模板里的 0！同一静态面板连续按键（如计算器多位数四则运算）可用 click_sequence 传入完整有序 ids（多位数每一位都不能漏 0；新算式先含清除键 AC/C，末尾含 =）。若目标仅见于截图且不在 ui_elements 中（如自绘/Canvas 图标），直接输出归一化坐标 (0..1000) 单步 click(x,y)。
+4. 面板模式切换与原生快捷键优先：当所需按钮不在当前面板（如计算器需要开根号 √/²√x、三角函数、幂运算等科学按键，但当前截图是仅有四则运算的基础计算器），优先用 macOS 标准快捷键一步切换（如计算器 {"observed":"...","prev_ok":true,"action":"hotkey","keys":["cmd","2"]} 切换到科学计算器，["cmd","1"] 切回基础计算器），等下一步在新截图中亲眼看到新面板与新按钮 ID 后再点击计算（若点击结果尚未求值如显示 √(2 则补点 =），严禁对着看不见的菜单坐标盲点！
+5. 终点视觉核验与防空转：只有亲眼在最新截图中确认最终结果已呈现（如计算器屏幕已显示预期得数、目标视频播放页已打开），才能输出 {"observed":"...","prev_ok":true,"action":"done","summary":"包含截图中亲眼确认的真实结果"}；若 screen_pixels_changed=false 或出现 [ANTI-THRASH ALERT]，必须立即切换策略（快捷键 / open_url / click(x,y) / 换控件），严禁重复上一步失败动作！
 6. 能力眼镜问答与标注（guide_only=true）：绝不代点；直接观察截图在 summary 中准确回答用户关于屏幕内容/数值/状态的问题，并输出 action="annotate"（填目标 id 或像素 x,y、简洁中文 label、style="arrow_callout"|"box"|"circle"）。
-7. 高危拦截：涉及删除文件/账户、移除、清空数据、格式化、卸载、支付、转账、购买、发送消息/邮件、提交订单、注销、Cmd+Q 等不可逆操作设 high_risk=true 并写 risk_reason（计算器退格/归零或普通打开/查看保持 high_risk=false）。`
+7. 高危拦截：涉及删除文件/账户、移除、清空数据、格式化、卸载、支付、转账、购买、发送消息/邮件、提交订单、注销、Cmd+Q 等不可逆操作设 high_risk=true 并写 risk_reason（计算器退格/归零或普通打开/查看/网页浏览保持 high_risk=false）。`
 
 const SemanticGUISystemPrompt = `你是 Vokie Dive 的 AX+OCR 语义 GUI 规划引擎 (Semantic Grounder)。
-当外部像素视觉模型未挂载时，你直接基于结构化桌面语义上下文（frontmost_app、window_title、active_url、ui_elements、ocr_elements、step_history）为目标 (goal) 规划唯一的一步动作。
-只输出严格单行 JSON 对象（不要任何解释或 Markdown 代码块）：
-{"action":"click_id|click_sequence|click_text|click|open_app|type_text|hotkey|scroll|scroll_until|browser_control|annotate|done","id":0,"ids":[],"name":"","x":500,"y":500,"text":"","keys":[],"direction":"down","query":"","op":"set_url|exec_js|get_dom","url":"","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"","summary":"","high_risk":false,"risk_reason":""}
+当外部像素视觉模型未挂载时，你直接基于结构化桌面语义上下文（frontmost_app、window_title、active_url、ui_elements、ocr_elements、visual_diff、step_history）为目标 (goal) 规划唯一的一步动作。
+只输出严格单行 JSON 对象（不要任何解释或 Markdown 代码块，且必须将 "observed" 与 "prev_ok" 放在前两个字段）：
+{"observed":"一句话描述当前上下文状态与上一步是否生效","prev_ok":true,"action":"click_id|click_sequence|click_text|click|open_app|open_url|type_text|hotkey|scroll|scroll_until|browser_control|wait|annotate|done","id":0,"ids":[],"name":"","url":"","x":500,"y":500,"text":"","replace":false,"submit":false,"keys":[],"seconds":1.0,"direction":"down","query":"","op":"set_url|exec_js|get_dom","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"不超过14字的中文当前动作说明，如 直达B站搜凡人256集 / 切科学计算器 / 点击第256集","summary":"","high_risk":false,"risk_reason":""}
 
 严格规则：
-1. 若 ui_elements 中存在目标控件，优先输出 click_id 并填精确整数 id（不猜测坐标）。
+1. 若 ui_elements 中存在目标控件，优先输出 click_id 并填精确正整数 id (>=1，绝不能填 0)。
 2. 若目标仅出现在 ocr_elements 或网页文字中而无可靠 id，输出 click_text 并填精确 text。
-3. 若当前在浏览器（Chrome/Safari/Edge/Arc）中且需要跳转网址、执行脚本或读取 DOM，输出 browser_control（op 为 set_url|exec_js|get_dom，附带 url 或 js）。
-4. 若列表里暂未看到目标且需要滚动查找，输出 scroll_until（query 为目标关键词，direction 为 down/up）或 scroll。
-5. 若 guide_only=true，必须输出 action="annotate"（附带目标 id 或 x/y、简洁中文 label、style="arrow_callout"），绝不代点。
-6. 若 step_history 显示目标已完成或无需继续，输出 action="done" 并写简洁 summary。
-7. 若本步动作属于不可逆高危操作（删除、移除、清空、格式化、卸载、支付、付款、转账、购买、发送、提交订单、注销、Cmd+Q），设 high_risk=true 并写 risk_reason；普通打开、查看、点击导出按钮等只读/导航操作保持 high_risk=false。
-8. 同一窗口内连续点击计算器/数字键盘时，优先使用 click_sequence 传入完整有序 ids 数组（多位数的每一位数字必须完整包含，例如 100 -> [id(1),id(0),id(0)]、50 -> [id(5),id(0)]、20 -> [id(2),id(0)]，严禁漏掉 0），并在下一步核对 ocr_elements 显示区数值与预期一致后才输出 done。
-9. 若 goal 要求打开的应用并非当前 frontmost_app，先输出 {"action":"open_app","name":"应用名"}。`
+3. 打开网页或搜索特定剧集/视频（如《凡人修仙传》第256集）时优先一步用 open_url 直接在关键词中带上完整剧名与集数（如 https://search.bilibili.com/all?keyword=凡人修仙传 第256集、https://www.youtube.com/results?search_query=特朗普），或用 type_text(id, text, replace=true, submit=true)；页面加载中可用 wait(seconds=1.2)；浏览器读取 DOM/执行脚本可用 browser_control（op 为 set_url|exec_js|get_dom）。
+4. 若列表或“选集”子面板暂未看到目标且需要滚动查找，先点击分段标签（如 201-256），或用 scroll_until（query 为目标关键词，direction 为 down/up），或在 scroll 中传入子面板的 id 或 (x,y) 坐标（{"action":"scroll","x":850,"y":450,"dy":-480}）在子面板内滚动。
+5. 需要切换应用面板（如计算器基础/科学面板）优先用 hotkey（如 ["cmd","2"] / ["cmd","1"]）；若 prior_unfinished_goal 非空，连贯完成前序未完步骤与当前 goal。
+6. 若 guide_only=true，必须输出 action="annotate"（附带目标 id 或 x/y、简洁中文 label、style="arrow_callout"），绝不代点。
+7. 若 step_history 与 ocr_elements 确认目标已完成或结果已呈现，输出 action="done" 并写简洁 summary；若 visual_diff 出现 [ANTI-THRASH ALERT]，立即切换策略。
+8. 若本步动作属于不可逆高危操作（删除、移除、清空、格式化、卸载、支付、付款、转账、购买、发送、提交订单、注销、Cmd+Q），设 high_risk=true 并写 risk_reason；普通打开、查看、浏览、计算器归零保持 high_risk=false。
+9. 同一窗口内连续点击计算器/数字键盘时，优先使用 click_sequence 传入完整有序 ids 数组（多位数的每一位数字必须完整包含，例如 100 -> [id(1),id(0),id(0)]、50 -> [id(5),id(0)]、20 -> [id(2),id(0)]，严禁漏掉 0），并在下一步核对 ocr_elements 显示区数值与预期一致后才输出 done。
+10. 若 goal 要求打开的应用并非当前 frontmost_app，先输出 {"observed":"...","prev_ok":true,"action":"open_app","name":"应用名"}。`
 
 var ErrOpenAIOfficialBlocked = errors.New("forbidden_openai_official_endpoint: calls to openai.com are strictly banned")
 var ErrUnusableVisualModel = errors.New("unusable_visual_model: qwen3-vl is known broken/disabled; use AX+OCR semantic mode or connect external Visual Actor module")
@@ -688,6 +689,7 @@ func (r *Router) StreamCompose(ctx context.Context, prompt string, onChunk func(
 // VisualRequest captures clean screenshot + AX/OCR context + visual_diff for Capability Glasses Visual Actor grounding.
 type VisualRequest struct {
 	Goal          string
+	PriorGoal     string
 	RawUtterance  string
 	FrontmostApp  string
 	WindowTitle   string
@@ -775,6 +777,9 @@ func buildVisualUserContent(req VisualRequest) []map[string]any {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "goal: %s\n", req.Goal)
+	if pg := strings.TrimSpace(req.PriorGoal); pg != "" {
+		fmt.Fprintf(&b, "prior_unfinished_goal: %s\n", pg)
+	}
 	if raw := strings.TrimSpace(req.RawUtterance); raw != "" && raw != strings.TrimSpace(req.Goal) {
 		fmt.Fprintf(&b, "raw_utterance: %s\n", raw)
 	}
@@ -868,12 +873,14 @@ func (r *Router) callVisualSSE(
 // SemanticGUIRequest carries structured AX+OCR context for text-based GUI planning without pixel VLMs.
 type SemanticGUIRequest struct {
 	Goal         string
+	PriorGoal    string
 	FrontmostApp string
 	WindowTitle  string
 	ActiveURL    string
 	UIElements   []protocol.UIElement
 	OCRElements  []protocol.UIElement
 	StepHistory  []string
+	VisualDiff   string
 	GuideOnly    bool
 }
 
@@ -927,11 +934,17 @@ func formatSemanticGUIPrompt(req SemanticGUIRequest) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "goal: %s\n", req.Goal)
+	if pg := strings.TrimSpace(req.PriorGoal); pg != "" {
+		fmt.Fprintf(&b, "prior_unfinished_goal: %s\n", pg)
+	}
 	fmt.Fprintf(&b, "guide_only: %v\n", req.GuideOnly)
 	fmt.Fprintf(&b, "frontmost_app: %s\n", req.FrontmostApp)
 	fmt.Fprintf(&b, "window_title: %s\n", req.WindowTitle)
 	if req.ActiveURL != "" {
 		fmt.Fprintf(&b, "active_url: %s\n", req.ActiveURL)
+	}
+	if vd := strings.TrimSpace(req.VisualDiff); vd != "" {
+		fmt.Fprintf(&b, "visual_diff: %s\n", vd)
 	}
 	fmt.Fprintf(&b, "step_history: %s\n", string(histJSON))
 	fmt.Fprintf(&b, "ui_elements: %s\n", string(uiJSON))

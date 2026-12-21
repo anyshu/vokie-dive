@@ -1380,6 +1380,15 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate, AVSpeechS
             let s = stepText.map { " · \($0)" } ?? ""
             taskLabel?.stringValue = "\(r)\(s)"
             taskLabel?.textColor = .systemCyan
+        } else if let summary = stepText, !summary.isEmpty {
+            taskLabel?.stringValue = summary
+            if summary.hasPrefix("⚠️") {
+                taskLabel?.textColor = .systemOrange
+            } else if summary.hasPrefix("✅") {
+                taskLabel?.textColor = .systemGreen
+            } else {
+                taskLabel?.textColor = .secondaryLabelColor
+            }
         } else {
             taskLabel?.stringValue = (currentSessionMode == "co_writing") ? "待续写" : "空闲"
             taskLabel?.textColor = .secondaryLabelColor

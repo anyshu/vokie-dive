@@ -251,4 +251,54 @@ flowchart LR
   - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`5799ms`，`6 turns verified`，零双标点）
   - `Security Negative Checks`：**PASS**（`0ms`，`openai.com->403`、`qwen3-vl->400`，`/traces` 扫描 `4019` 字节 `raw_sk_leaks=0`）
 
+---
+
+## 十一、v3.5 真闭环观察-稳定-核验、写后新鲜帧与单主控 GUI 抢占
+
+### 1. 真机复盘（`sess_15ef4064590c`）暴露的 6 项根因
+
+1. **写后陈旧帧复用（Pre-Mutation Stale Frame）**：`ActionExecutor` 执行动作并调用 `invalidateObservationCache()` 后，`captureAndObserve()` 仍可能命中操作前 `<0.85s` 的 `SCStream` 环形缓冲区旧帧（`frameAge < 0.85s`），且 `desktopIndependentWindow` 独立窗口截图漏掉浮动菜单/弹出面板；同时 `waitForScreenSettle` 未区分新旧 `seq`，导致网页导航或面板切换后过早返回。
+2. **并发 GUI 语音轮次互搏（Multi-Loop Race）**：连续多轮语音指令同时启动多个 `runMultiStepGUILoopWithUtterance`，相互抢鼠标、交错执行且缺乏中断前序目标的上下文交接（`prior_unfinished_goal`）。
+3. **无验证的模板占位与空转（`click_id=0` & Anti-Thrash 缺失）**：模型偶发保留模板占位 `click_id=0` 直接下发 Host RPC，或页面加载/无效点击导致 `screen_pixels_changed=false` 时持续重复点击同一坐标。
+4. **`command` 模式粘滞为 `dictation`**：在 `mode="command"` 且未创建文档（`!doc_created`）时，偶发背景旁白被判为 `dictate_append` 后将 `Working.Mode` 永久切换为 `dictation`/`co_writing`，后续对话失去命令态语义。
+5. **非浏览器/网页导航 URL 编码与等待窗不足**：`openURL` 缺少方案校验与非 ASCII/CJK 查询串编码；浏览器内链接点击、`submit=true` 输入及 `Cmd+1/2` / `Enter` 快捷键等待窗偏短，未将焦点及时切换至新拉起的浏览器。
+6. **无“先看再做”显式核验字段与窗口变动重试失配**：视觉规划缺少前置 `observed`/`prev_ok` 显式核验字段；遇到 `stale_observation` 窗口移动/缩放时仍尝试 2x Retina ROI 重试而非直接重新截屏观察。
+
+### 2. v3.5 架构修复落点
+
+| 模块 | v3.5 核心修复 |
+| :--- | :--- |
+| **`ScreenObserver.swift`** | 新增 `_lastMutationTs`/`_lastMutationSeq` 与只读 `isTargetPinned`；`invalidateObservationCache()` 记录变异时间戳与流序号；新增纯函数 `isStreamFrameFreshAfterMutation` 强制要求写后帧满足 `streamTs >= mutTs + 0.05 && streamSeq > mutSeq`（否则短轮询至多 `140ms` 或回退 `SCScreenshotManager.captureImage`）；`captureAndObserve()` 对真前台窗口启用显示级裁剪捕捉弹出层/菜单；`waitForScreenSettle` 以 `baselineSeq` 区分新帧运动与静默。 |
+| **`ActionExecutor.swift` & `main.swift`** | 新增纯函数 `normalizeWebURL`（拒绝 `file:`/`javascript:`/`data:`，自动补全 `https://`，安全百分号编码 CJK/空格）；`openURL` 启动后轮询拉起前台应用同步 `preferredTargetPID`；浏览器内 `clickByID(link)`、`typeTextCore(submit=true)` 与 `sendHotkey(enter/cmd+1/2)` 升级等待窗；`main.swift` 新增第 31 项自检 `postMutationFrameFreshnessAndURLGuardPassed`。 |
+| **`modelclient.go` & `session.go`** | `VisualRequest` 新增 `PriorGoal`，`SemanticGUIRequest` 新增 `PriorGoal`/`VisualDiff`；收紧 `LiveDirectorSystemPrompt` 规则 1 拦截 `command` 态背景旁白；`session.go` `UpdateAfterDirector` 防止 `command` + `!DocCreated` 被偶发 `dictate_append` 粘滞；`VisualActorSystemPrompt`/`SemanticGUISystemPrompt` 升级为 `observed` + `prev_ok` 先行闭环 Schema（含 `open_url`/`wait`/正整数 `id`/`Cmd+2` 科学面板切换/终点视觉核验）。 |
+| **`server.go`** | 新增 `guiPreemptMu`/`guiExecMu` 单主控抢占槽 `acquireGUILoopSlot` 与 `cancelActiveGUILoop`（接入 `emergency_stop`/`handleStop`/`handleSessionReset`/`reset_memory`/`human_yield_start`），抢占时发 `abort_execution` 并按取消词表决策是否继承 `prior_unfinished_goal`；新增 `normalizePlannedGUIAction` 自愈/拒绝对 `click_id=0` 与空 `open_url`；`guardAndExecuteGUIStep` 默认对变更型 ReAct 动作注入 `wait_settle=true`；新增连续无变化 `unchangedStreak >= 2` 的 `[ANTI-THRASH ALERT]` 与 `stale_observation` 跳过 ROI 重试；`pixel_vlm_step` trace 记录 `observed` 与 `prev_ok`。 |
+| **单测与 E2E (`server_test.go`, `session_test.go`, `skydive-e2e-live`)** | 新增 `TestConcurrentGUILoopPreemptionAndHandoff`、`TestNormalizePlannedGUIActionAndDefaultWaitSettle`、`TestCommandModeDoesNotStickToDictationOnIncidentalAppend`；`skydive-e2e-live` 在计算器 E2E 新增第 6 项多步切换科学面板计算 `√2`（核验 `1.414` 与 `Cmd+1` 切回基础面板，校验 `/traces` 非空 `observed`）。 |
+
+### 3. v3.5.1 增量修复（基于 `sess_7a6f2006fba2` 与 `/tmp/skydive_som_debug.jpg` 复盘）
+
+- **`LocalDuplexSpeech.swift`**：`.openBrowser` 设置 `allowPartialExecution = false`（仅保留 `.scroll` / `.shortcut` / `.mediaKey` 部分语音即刻执行），避免半句如 `"打开浏览器播放凡人修仙传..."` 抢先触发 `openBrowser`。
+- **`fastpath.go` & `fastpath_test.go`**：新增 `isPureAppTarget` 与 `HasCompoundClause`，拦截伪应用名（如 `"浏览器播放凡人修仙传"`）与单字 ASR 碎片（如 `"浏"`），并新增 `TestOpenAppRejectsCompoundCommandsAndFragments`。
+- **`modelclient.go`**：`LiveDirectorSystemPrompt` 完整保留多步目标（剧名/集数/关键词/算式）；`VisualActorSystemPrompt` 与 `SemanticGUISystemPrompt` 补充 `step_badge` 中文动作标签、深层剧集/搜索 `open_url` 直达以及子面板定向 `scroll(id/x,y)` 规则。
+- **`ActionExecutor.swift` & `main.swift`**：`scroll` 升级为 `async` 支持定向 `id`/`(x,y)` 与 `waitForScreenSettle`；`openURL` 激活默认 `https://` 浏览器并携带 `.activateAllWindows` 置顶全部窗口；`normalizeWebURL` 拒绝 `mailto:`/`about:` 与非 `http(s)` scheme 同时保留 `host:port`；`typeTextCore` `cursorless` `kAXValueAttribute` 早返回路径补齐 `waitSettle`；`main.swift` 扩展 `postMutationFrameFreshnessAndURLGuardPassed`。
+- **`ScreenObserver.swift`**：新增 `isLargeRichAXWindow` 判定，对大面积 `clean` 富 AX 浏览器窗口（`>450k px²` 且 `>=20` 交互 AX 控件）自动启用快速 OCR，同时在计算器等小尺寸原生窗口保留 `accurate` OCR。
+- **`OverlayHUD.swift` & `server.go`**：新增中文实时步态（`formatHumanStepStatus`）与持久 `✅`/`⚠️` 完成后摘要展示；新增 L0 `open_app` 失败回退至 `LiveDirector`（`l0_open_app_failed_fallthrough`）、`IntentGUIFast` 复合句防截断守卫、将 `"scroll"` 纳入 `isMutatingReActAction`，并新增 `TestV351L0FallthroughCompoundGuardAndHumanHUDStatus`。
+- **`session.go` & `session_test.go`**：`loadSession()` 对历史遗留污染状态（`!DocCreated && (ModeDictation || ModeCoWriting)`）自动自愈回 `ModeCommand`，并新增 `TestLoadSessionHealsPoisonedDictationMode`。
+
+### 4. v3.5 / v3.5.1 构建、单测、独立审阅与 8/8 实机联调验收结果
+
+- **Worktree 构建与全量单测**：
+  - `./build.sh --release --test`：**PASS**（Go `CGO_ENABLED=0` 静态二进制编译与 Swift Release 编译签名全通过，`SkydiveHost --self-test` **31/31** 全 `true`，含 `postMutationFrameFreshnessAndURLGuardPassed: true`）。
+  - `(cd go-gateway && go test -count=1 -race ./...)`：**PASS**（`cmd/skydive-mcp`、`internal/e2e`、`internal/fastpath`、`internal/gateway` **22/22**、`internal/session` **2/2** 全绿）。
+- **独立审阅 (`v31-reviewer`)**：`VERDICT: APPROVE`（覆盖 v3.5 与 v3.5.1 增量，前序 `LOW-1` 与 `LOW-2` 均已闭环）。
+- **真实 5 进程 + 解锁桌面 8/8 实机联调 (`./go-gateway/bin/skydive-e2e-live`，总耗时 `41s`)**：**8/8 PASS**
+  - `Process1: jev_worker (:18761)`：**PASS**（`4540ms`）
+  - `Process2: skydive-gateway (:18762)`：**PASS**（`757ms`，`capability_glasses_pixel_vlm_active`）
+  - `Process3: SkydiveHost.app`：**PASS**（`2724ms`，`host_connected=true`）
+  - `Process4: skydive-doctor --live-model`：**PASS**（`1528ms`，`live_ttft=599ms`，`visual_ttft=241ms`，`deepseek-v4.1-flash`，`blocked=[qwen3-vl]`，`raw_key_leak=false`）
+  - `Process5: skydive-mcp (JSON-RPC 2.0)`：**PASS**（`89ms`，`initialize` + 7 工具）
+  - `Desktop E2E 1: Calculator (5+1 QA)`：**PASS**（`22543ms`，`capture_mode=window`，`ui_elements=25`，`ocr_verified=[15 80 30 785 1.414]`；`7+8=15` `1872ms`、`100-20=80` `1922ms`、`100-50-20=30` `1854ms`、`1000-250+35=785` `1719ms`；QA `"785"` `1026ms`；科学模式 `√2 = 1.41421356` `2434ms`；`pixel_vlm_steps=14(has_image=14,observed=14)`）
+  - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`7263ms`）
+  - `Security Negative Checks`：**PASS**（`0ms`，`openai.com->403`、`qwen3-vl->400`，`/traces` `raw_sk_leaks=0`）
+
+
 

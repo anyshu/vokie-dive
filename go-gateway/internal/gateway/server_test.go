@@ -1,0 +1,600 @@
+package gateway
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"vokie-dive/go-gateway/internal/modelclient"
+)
+
+func TestConcurrentGUILoopPreemptionAndHandoff(t *testing.T) {
+	var mu sync.Mutex
+	var recordedPrompts []string
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+
+		var textPrompt string
+		for _, m := range payload.Messages {
+			if m.Role != "user" {
+				continue
+			}
+			if arr, ok := m.Content.([]any); ok {
+				for _, item := range arr {
+					if part, ok := item.(map[string]any); ok && part["type"] == "text" {
+						textPrompt, _ = part["text"].(string)
+					}
+				}
+			}
+		}
+
+		mu.Lock()
+		recordedPrompts = append(recordedPrompts, textPrompt)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		out := `{"observed":"完成","prev_ok":true,"action":"done","summary":"ok"}`
+		if strings.HasPrefix(textPrompt, "goal: 打开B站看凡人修仙传\n") || strings.HasPrefix(textPrompt, "goal: 打开计算器\n") {
+			out = `{"observed":"准备打开","prev_ok":true,"action":"open_app","name":"Safari"}`
+		} else if !strings.Contains(textPrompt, "step 1:") {
+			out = `{"observed":"执行中","prev_ok":true,"action":"click","x":220,"y":180}`
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockVLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockVLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 100 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	var inFlightExec atomic.Int32
+	var maxConcurrentExec atomic.Int32
+	var abortCount atomic.Int32
+	slowExecStarted := make(chan struct{}, 4)
+	releaseSlowExec := make(chan struct{}, 4)
+	blockSlowExec := atomic.Bool{}
+	blockSlowExec.Store(true)
+
+	frameB64 := base64.StdEncoding.EncodeToString([]byte("frame-preempt-1"))
+
+	go func() {
+		for {
+			msg, err := client.ReadJSON(3 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "abort_execution":
+				abortCount.Add(1)
+				select {
+				case releaseSlowExec <- struct{}{}:
+				default:
+				}
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 1,
+					"frontmost_app":     "Finder",
+					"frontmost_pid":     101,
+					"screenshot_b64":    frameB64,
+					"ui_elements":       []map[string]any{{"id": 1, "source": "ax", "role": "button", "text": "确定"}},
+					"ocr_elements":      []map[string]any{},
+				})
+			case "execute_action":
+				cur := inFlightExec.Add(1)
+				for {
+					prevMax := maxConcurrentExec.Load()
+					if cur <= prevMax || maxConcurrentExec.CompareAndSwap(prevMax, cur) {
+						break
+					}
+				}
+				act, _ := msg["action"].(map[string]any)
+				if act["action"] == "open_app" && blockSlowExec.Load() {
+					select {
+					case slowExecStarted <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseSlowExec:
+					case <-time.After(800 * time.Millisecond):
+					}
+				}
+				inFlightExec.Add(-1)
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Phase 1: Loop A preempted by Loop B without cancellation words -> Loop B inherits PriorGoal
+	type loopRes struct {
+		detail string
+		err    error
+	}
+	resACh := make(chan loopRes, 1)
+	go func() {
+		d, _, _, e := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "打开B站看凡人修仙传", "打开B站看凡人修仙传", false, 6)
+		resACh <- loopRes{detail: d, err: e}
+	}()
+
+	select {
+	case <-slowExecStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Loop A execute_action to start")
+	}
+
+	dB, _, _, errB := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "搜索凡人修仙传", "搜索凡人修仙传", false, 6)
+	if errB != nil {
+		t.Fatalf("Loop B failed: %v", errB)
+	}
+	if dB != "ok" {
+		t.Fatalf("expected Loop B to complete cleanly, got %q", dB)
+	}
+
+	resA := <-resACh
+	if resA.err == nil {
+		t.Fatalf("expected Loop A to be cancelled on preemption, got nil err (detail=%q)", resA.detail)
+	}
+	if abortCount.Load() == 0 {
+		t.Fatalf("expected abort_execution to be sent to host on preemption")
+	}
+	if maxConcurrentExec.Load() != 1 {
+		t.Fatalf("expected strict single-owner execute_action (maxConcurrent=1), got %d", maxConcurrentExec.Load())
+	}
+
+	mu.Lock()
+	var sawPriorGoalInB bool
+	for _, p := range recordedPrompts {
+		if strings.Contains(p, "goal: 搜索凡人修仙传") && strings.Contains(p, "prior_unfinished_goal: 打开B站看凡人修仙传") {
+			sawPriorGoalInB = true
+		}
+	}
+	recordedPrompts = nil
+	mu.Unlock()
+	if !sawPriorGoalInB {
+		t.Fatalf("expected Loop B prompt to inherit prior_unfinished_goal=打开B站看凡人修仙传")
+	}
+
+	// Phase 2: Loop C preempted by Loop D WITH "算了" -> Loop D MUST NOT inherit PriorGoal
+	resCCh := make(chan loopRes, 1)
+	go func() {
+		d, _, _, e := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "打开计算器", "打开计算器", false, 6)
+		resCCh <- loopRes{detail: d, err: e}
+	}()
+
+	select {
+	case <-slowExecStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Loop C execute_action to start")
+	}
+
+	dD, _, _, errD := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "打开备忘录", "算了改开备忘录", false, 6)
+	if errD != nil || dD != "ok" {
+		t.Fatalf("expected Loop D to complete cleanly, got detail=%q err=%v", dD, errD)
+	}
+	resC := <-resCCh
+	if resC.err == nil {
+		t.Fatalf("expected Loop C to be cancelled on preemption")
+	}
+	if maxConcurrentExec.Load() != 1 {
+		t.Fatalf("expected maxConcurrent=1 across Phase 2, got %d", maxConcurrentExec.Load())
+	}
+
+	mu.Lock()
+	for _, p := range recordedPrompts {
+		if strings.Contains(p, "goal: 打开备忘录") && strings.Contains(p, "prior_unfinished_goal:") {
+			mu.Unlock()
+			t.Fatalf("Loop D with '算了' must NOT inherit prior_unfinished_goal, got prompt:\n%s", p)
+		}
+	}
+	mu.Unlock()
+}
+
+func TestNormalizePlannedGUIActionAndDefaultWaitSettle(t *testing.T) {
+	// 1. Unit assertions for normalizePlannedGUIAction
+	a1, heal1, err1 := normalizePlannedGUIAction(map[string]any{"action": " click_id ", "id": float64(0), "text": "搜索"}, nil)
+	if err1 != "" || heal1 == "" || a1["action"] != "click_text" || a1["text"] != "搜索" {
+		t.Fatalf("expected click_id=0 with text to heal to click_text, got act=%v heal=%q err=%q", a1, heal1, err1)
+	}
+
+	a2, heal2, err2 := normalizePlannedGUIAction(map[string]any{"action": "click_id", "id": float64(0), "x": float64(320), "y": float64(180)}, nil)
+	if err2 != "" || heal2 == "" || a2["action"] != "click" {
+		t.Fatalf("expected click_id=0 with valid (x,y) to heal to click, got act=%v heal=%q err=%q", a2, heal2, err2)
+	}
+
+	_, _, err3 := normalizePlannedGUIAction(map[string]any{"action": "click_id", "id": float64(0), "x": float64(500), "y": float64(500)}, nil)
+	if err3 == "" {
+		t.Fatalf("expected click_id=0 with default (500,500) and no text to fail validation")
+	}
+
+	a4, _, err4 := normalizePlannedGUIAction(map[string]any{"action": "open_url", "url": "", "text": "bilibili.com"}, nil)
+	if err4 != "" || a4["url"] != "bilibili.com" {
+		t.Fatalf("expected open_url to promote text->url, got act=%v err=%q", a4, err4)
+	}
+	if _, _, err5 := normalizePlannedGUIAction(map[string]any{"action": "open_url", "url": ""}, nil); err5 == "" {
+		t.Fatalf("expected open_url with empty url & text to fail validation")
+	}
+
+	// 2. ReAct integration: invalid click_id=0 skips Host RPC, mutating actions inject wait_settle=true,
+	//    and unchanged frame hash streak >= 2 injects [ANTI-THRASH ALERT]
+	var mu sync.Mutex
+	var stepCount int
+	var prompts []string
+	var dispatchedActions []map[string]any
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		var textPrompt string
+		for _, m := range payload.Messages {
+			if m.Role == "user" {
+				if arr, ok := m.Content.([]any); ok {
+					for _, item := range arr {
+						if part, ok := item.(map[string]any); ok && part["type"] == "text" {
+							textPrompt, _ = part["text"].(string)
+						}
+					}
+				}
+			}
+		}
+
+		mu.Lock()
+		stepCount++
+		cur := stepCount
+		prompts = append(prompts, textPrompt)
+		mu.Unlock()
+
+		var out string
+		switch cur {
+		case 1:
+			out = `{"observed":"首页加载","prev_ok":true,"action":"click_id","id":0,"x":500,"y":500}`
+		case 2:
+			out = `{"observed":"需要点目标","prev_ok":false,"action":"click","x":120,"y":80}`
+		case 3:
+			out = `{"observed":"再试一次","prev_ok":false,"action":"click","x":130,"y":90}`
+		case 4:
+			out = `{"observed":"像素无变化，改用open_url","prev_ok":false,"action":"open_url","url":"https://www.bilibili.com"}`
+		default:
+			out = `{"observed":"已到达目标","prev_ok":true,"action":"done","summary":"已打开B站"}`
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockVLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockVLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 100 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	sameFrameB64 := base64.StdEncoding.EncodeToString([]byte("unchanged-frame-bytes"))
+	changedFrameB64 := base64.StdEncoding.EncodeToString([]byte("changed-frame-bytes"))
+	currentFrame := sameFrameB64
+
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				mu.Lock()
+				img := currentFrame
+				mu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 1,
+					"frontmost_app":     "Google Chrome",
+					"frontmost_pid":     202,
+					"screenshot_b64":    img,
+					"ui_elements":       []map[string]any{{"id": 1, "source": "ax", "role": "button", "text": "刷新"}},
+					"ocr_elements":      []map[string]any{},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				mu.Lock()
+				dispatchedActions = append(dispatchedActions, act)
+				if act["action"] == "open_url" {
+					currentFrame = changedFrameB64
+				}
+				mu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	detail, _, _, loopErr := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "打开B站", "打开B站", false, 8)
+	if loopErr != nil || detail != "已打开B站" {
+		t.Fatalf("expected clean completion '已打开B站', got detail=%q err=%v", detail, loopErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Step 1 click_id=0 must have skipped Host RPC, leaving 3 dispatched actions (click, click, open_url)
+	if len(dispatchedActions) != 3 {
+		t.Fatalf("expected 3 dispatched execute_action RPCs (step 1 rejected without RPC), got %d: %v", len(dispatchedActions), dispatchedActions)
+	}
+	for i, da := range dispatchedActions {
+		if ws, _ := da["wait_settle"].(bool); !ws {
+			t.Fatalf("expected dispatched action #%d (%v) to have wait_settle=true", i, da["action"])
+		}
+	}
+
+	// Step 4 prompt (after 2 unchanged steps: step 2 & step 3) must contain [ANTI-THRASH ALERT
+	if len(prompts) < 4 || !strings.Contains(prompts[3], "[ANTI-THRASH ALERT") {
+		t.Fatalf("expected step 4 prompt to include [ANTI-THRASH ALERT, got prompts=%v", prompts)
+	}
+}
+
+func TestV351L0FallthroughCompoundGuardAndHumanHUDStatus(t *testing.T) {
+	// 1. formatHumanStepStatus & isMutatingReActAction checks
+	if !isMutatingReActAction(map[string]any{"action": "scroll", "dy": -400}) {
+		t.Fatalf("expected isMutatingReActAction to include scroll")
+	}
+	status := formatHumanStepStatus(1, 16, map[string]any{
+		"observed":   "看见桌面",
+		"step_badge": "直达B站搜凡人256集",
+		"action":     "open_url",
+		"url":        "https://search.bilibili.com/all?keyword=凡人修仙传",
+	})
+	if status != "第1/16步 · 看见桌面 → 直达B站搜凡人256集" {
+		t.Fatalf("unexpected formatHumanStepStatus: %q", status)
+	}
+	fallbackStatus := formatHumanStepStatus(2, 16, map[string]any{
+		"observed": "网页已加载",
+		"action":   "open_url",
+		"url":      "https://search.bilibili.com/all?keyword=test",
+	})
+	if !strings.Contains(fallbackStatus, "第2/16步 · 网页已加载 → 直达网页 search.bilibili.com") {
+		t.Fatalf("unexpected fallback formatHumanStepStatus: %q", fallbackStatus)
+	}
+
+	// 2. L0 open_app failure falls through to LiveDirector + IntentGUIFast compound guard
+	var mu sync.Mutex
+	var directorCalls int
+	var visualCalls int
+	var executedActions []map[string]any
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+
+		var sysPrompt string
+		var userText string
+		for _, m := range payload.Messages {
+			if m.Role == "system" {
+				sysPrompt, _ = m.Content.(string)
+			}
+			if m.Role == "user" {
+				switch v := m.Content.(type) {
+				case string:
+					userText = v
+				case []any:
+					for _, it := range v {
+						if part, ok := it.(map[string]any); ok && part["type"] == "text" {
+							userText, _ = part["text"].(string)
+						}
+					}
+				}
+			}
+		}
+
+		var out string
+		if strings.Contains(sysPrompt, "LiveDirector") {
+			mu.Lock()
+			directorCalls++
+			mu.Unlock()
+			if strings.Contains(userText, "播放《凡人修仙传》") {
+				// Simulate LiveDirector returning IntentGUIFast with truncated goal="打开浏览器"
+				out = `{"intent":"gui_fast","target_text":"","write_mode":"none","next_mode":"command","goal":"打开浏览器","hotkey":[],"compose_delegate":false}`
+			} else {
+				// L0 failed open_app("不存在应用") fell through to LiveDirector
+				out = `{"intent":"gui_grounding_needed","target_text":"","write_mode":"none","next_mode":"command","goal":"打开备选应用","hotkey":[],"compose_delegate":false}`
+			}
+		} else {
+			mu.Lock()
+			visualCalls++
+			vc := visualCalls
+			mu.Unlock()
+			if strings.Contains(userText, "step 1:") {
+				out = `{"observed":"已完成","prev_ok":true,"action":"done","summary":"导航完成"}`
+			} else if vc%2 == 1 {
+				out = `{"observed":"桌面","prev_ok":true,"action":"open_url","url":"https://search.bilibili.com/all?keyword=凡人修仙传","step_badge":"直达B站搜凡人"}`
+			} else {
+				out = `{"observed":"完成","prev_ok":true,"action":"done","summary":"完成"}`
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockLLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockLLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 100 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	frameB64 := base64.StdEncoding.EncodeToString([]byte("frame-v351"))
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 1,
+					"frontmost_app":     "Finder",
+					"frontmost_pid":     101,
+					"screenshot_b64":    frameB64,
+					"ui_elements":       []map[string]any{},
+					"ocr_elements":      []map[string]any{},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				mu.Lock()
+				executedActions = append(executedActions, act)
+				mu.Unlock()
+				res := map[string]any{"ok": true}
+				if act["action"] == "open_app" && act["name"] == "不存在应用" {
+					res = map[string]any{"ok": false, "error": "app_not_found"}
+				}
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     res,
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Case A: L0 open_app("不存在应用") returns ok:false -> must fall through to LiveDirector & ReAct loop (never falsely return fastpath-l0)
+	taskA, errA := srv.ProcessUtterance(context.Background(), "打开不存在应用", "http", true)
+	if errA != nil {
+		t.Fatalf("Case A failed: %v", errA)
+	}
+	if taskA.Model == "fastpath-l0" {
+		t.Fatalf("Case A must fall through from failed L0 open_app to LiveDirector, got model=%q detail=%q", taskA.Model, taskA.Detail)
+	}
+
+	// Case B: Compound utterance "打开浏览器播放《凡人修仙传》" when LiveDirector emits IntentGUIFast(goal="打开浏览器")
+	// MUST NOT match L0 open_app("Google Chrome"), MUST run ReAct loop (open_url)
+	taskB, errB := srv.ProcessUtterance(context.Background(), "打开浏览器播放《凡人修仙传》", "http", true)
+	if errB != nil {
+		t.Fatalf("Case B failed: %v", errB)
+	}
+	if strings.Contains(taskB.Model, "fastpath-l0") || strings.Contains(taskB.Detail, "gui_fast->fastpath") {
+		t.Fatalf("Case B compound utterance must NOT be truncated to L0 fastpath, got model=%q detail=%q", taskB.Model, taskB.Detail)
+	}
+	if !strings.Contains(taskB.Detail, "gui_fast->react:") {
+		t.Fatalf("Case B expected gui_fast->react execution, got detail=%q", taskB.Detail)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if directorCalls < 2 {
+		t.Fatalf("expected LiveDirector called for both Case A fallthrough and Case B, got %d", directorCalls)
+	}
+	sawOpenURL := false
+	for _, ea := range executedActions {
+		if ea["action"] == "open_url" {
+			sawOpenURL = true
+		}
+		if ea["action"] == "open_app" && ea["name"] == "Google Chrome" {
+			t.Fatalf("compound utterance must NEVER dispatch L0 open_app(Google Chrome)")
+		}
+	}
+	if !sawOpenURL {
+		t.Fatalf("expected Case B ReAct loop to execute open_url, got %v", executedActions)
+	}
+}

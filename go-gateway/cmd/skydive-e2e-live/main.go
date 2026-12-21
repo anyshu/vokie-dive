@@ -430,10 +430,10 @@ func run() int {
 	// Reset mode cursorless back to false for normal desktop checks or keep clean state
 	_, _, _, _ = r.httpJSON(http.MethodPost, r.gwURL+"/mode", map[string]any{"cursorless": false}, 3*time.Second)
 
-	// 6. Real Desktop App E2E 1: Calculator.app (4 calc + 1 screen QA + AR annotate)
+	// 6. Real Desktop App E2E 1: Calculator.app (4 basic + 1 QA + 1 scientific √2)
 	s6Start := time.Now()
 	calcOK, calcDetail := r.runCalculatorE2E(hostBin)
-	r.record("Desktop E2E 1: Calculator (4+1 QA)", calcOK, s6Start, calcDetail)
+	r.record("Desktop E2E 1: Calculator (5+1 QA)", calcOK, s6Start, calcDetail)
 
 	// 7. Real Desktop App E2E 2: TextEdit.app 6-turn real document flow
 	s7Start := time.Now()
@@ -446,7 +446,7 @@ func run() int {
 	r.record("Security Negative Checks", secOK, s8Start, secDetail)
 
 	// 9. Summary table
-	fmt.Println("\n==================== VOKIE DIVE v3.4 LIVE E2E SUMMARY ====================")
+	fmt.Println("\n==================== VOKIE DIVE v3.5.1 LIVE E2E SUMMARY ====================")
 	allPass := true
 	for _, res := range r.results {
 		if res.Status != "PASS" {
@@ -727,7 +727,56 @@ func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
 		return false, fmt.Sprintf("Calculator QA expected annotate + 785 in detail, got %q", qaDetail)
 	}
 
-	// Verify /traces contains pixel_vlm_step with has_image=true
+	// 6th check: Multi-Step Mode-Switching Scientific Calculation (√2 ≈ 1.414...)
+	sciInstruction := "在计算器中计算根号二等于多少"
+	sciCode, sciResp, sciRaw, sciErr := r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": sciInstruction,
+		"source":      "e2e",
+	}, 60*time.Second)
+	if sciErr != nil || sciCode != 200 {
+		return false, fmt.Sprintf("Calculator scientific √2 failed: code=%d err=%v raw=%s", sciCode, sciErr, sciRaw)
+	}
+	fmt.Printf("  [Calculator Scientific %q] %v\n", sciInstruction, sciResp)
+	sciTask, _ := sciResp["task"].(map[string]any)
+	sciModel, _ := sciTask["model"].(string)
+	if strings.Contains(sciModel, "calc-deterministic") {
+		return false, fmt.Sprintf("Calculator scientific √2 illegally used calc-deterministic crutch: model=%q", sciModel)
+	}
+	if !strings.Contains(sciModel, "deepseek-v4.1-flash") &&
+		!strings.Contains(sciModel, "qwen4-35b-a3b") &&
+		!strings.Contains(sciModel, "Qwen3.8-27B") &&
+		!strings.Contains(sciModel, "holo4-27b-nvfp4") {
+		return false, fmt.Sprintf("Calculator scientific √2 missing real visual model in task.model=%q", sciModel)
+	}
+	usedModels = append(usedModels, sciModel)
+
+	time.Sleep(150 * time.Millisecond)
+	_, sciObs, _, sciObsErr := r.httpJSON(http.MethodGet, r.gwURL+"/observe", nil, 8*time.Second)
+	if sciObsErr != nil {
+		return false, "GET /observe after √2 failed: " + sciObsErr.Error()
+	}
+	sciOCR := extractOCRTexts(sciObs)
+	sciMatched := false
+	for _, txt := range sciOCR {
+		norm := normalizeE2ECalcDisplay(txt)
+		normCommaDot := normalizeE2ECalcDisplay(strings.ReplaceAll(txt, ",", "."))
+		if strings.Contains(norm, "1.414") || strings.Contains(normCommaDot, "1.414") {
+			sciMatched = true
+			break
+		}
+	}
+	if !sciMatched {
+		return false, fmt.Sprintf("Calculator scientific √2 expected ocr_elements containing '1.414', got %v", sciOCR)
+	}
+	verified = append(verified, "1.414")
+
+	// Restore Basic Calculator mode cleanly at the end of runCalculatorE2E
+	_, _, _, _ = r.httpJSON(http.MethodPost, r.gwURL+"/enqueue", map[string]any{
+		"instruction": "在计算器按快捷键 Cmd+1 切回基础计算器",
+		"source":      "e2e",
+	}, 20*time.Second)
+
+	// Verify /traces contains pixel_vlm_step with has_image=true and non-empty observed
 	trCode, trResp, trRaw, trErr := r.httpJSON(http.MethodGet, r.gwURL+"/traces", nil, 5*time.Second)
 	if trErr != nil || trCode != 200 {
 		return false, fmt.Sprintf("GET /traces failed: code=%d err=%v raw=%s", trCode, trErr, trRaw)
@@ -735,6 +784,7 @@ func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
 	tracesList, _ := trResp["traces"].([]any)
 	pixelStepCount := 0
 	pixelWithImageCount := 0
+	pixelWithObservedCount := 0
 	for _, item := range tracesList {
 		tr, _ := item.(map[string]any)
 		if tr["kind"] == "pixel_vlm_step" {
@@ -743,15 +793,18 @@ func (r *runner) runCalculatorE2E(hostBin string) (bool, string) {
 				if hi, _ := meta["has_image"].(bool); hi {
 					pixelWithImageCount++
 				}
+				if obsStr, _ := meta["observed"].(string); strings.TrimSpace(obsStr) != "" {
+					pixelWithObservedCount++
+				}
 			}
 		}
 	}
-	if pixelStepCount == 0 || pixelWithImageCount == 0 {
-		return false, fmt.Sprintf("expected /traces pixel_vlm_step with has_image=true, got pixel_steps=%d has_image=%d", pixelStepCount, pixelWithImageCount)
+	if pixelStepCount == 0 || pixelWithImageCount == 0 || pixelWithObservedCount == 0 {
+		return false, fmt.Sprintf("expected /traces pixel_vlm_step with has_image=true & non-empty observed, got pixel_steps=%d has_image=%d observed=%d", pixelStepCount, pixelWithImageCount, pixelWithObservedCount)
 	}
 
-	return true, fmt.Sprintf("capture_mode=%s ui_elements=%d ocr_verified=%v qa=%q pixel_vlm_steps=%d(has_image=%d) models=%v",
-		capMode, int(uiCount), verified, clipSnippet(qaDetail, 48), pixelStepCount, pixelWithImageCount, usedModels)
+	return true, fmt.Sprintf("capture_mode=%s ui_elements=%d ocr_verified=%v qa=%q pixel_vlm_steps=%d(has_image=%d,observed=%d) models=%v",
+		capMode, int(uiCount), verified, clipSnippet(qaDetail, 48), pixelStepCount, pixelWithImageCount, pixelWithObservedCount, usedModels)
 }
 
 func (r *runner) runTextEditE2E(tempDataDir string) (bool, string) {

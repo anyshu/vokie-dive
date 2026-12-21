@@ -375,7 +375,7 @@ final class ActionExecutor {
             prev.activate(options: [])
         }
         if e.prevScrollDY != 0 {
-            _ = scroll(dx: 0, dy: -e.prevScrollDY)
+            _ = await scroll(dx: 0, dy: -e.prevScrollDY)
         }
         ScreenObserver.shared.invalidateSecureCache()
         return ["ok": true, "tx_id": txID, "restored_pid": e.prevFrontmostPID]
@@ -608,7 +608,11 @@ final class ActionExecutor {
         case "scroll":
             let dy = Int32(numberValue(actionDict["dy"]) ?? -300.0)
             let dx = Int32(numberValue(actionDict["dx"]) ?? 0.0)
-            result = scroll(dx: dx, dy: dy)
+            let targetID = numberValue(actionDict["id"]).map { Int($0) }
+            let hasXY = (actionDict["x"] != nil && actionDict["y"] != nil)
+            let x = hasXY ? numberValue(actionDict["x"]) : nil
+            let y = hasXY ? numberValue(actionDict["y"]) : nil
+            result = await scroll(dx: dx, dy: dy, targetID: targetID, x: x, y: y, waitSettle: waitSettle)
 
         case "scroll_until":
             let query = (actionDict["query"] as? String ?? actionDict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -867,14 +871,106 @@ final class ActionExecutor {
         return res
     }
 
-    private func openURL(_ urlString: String, waitSettle: Bool = false) async -> [String: Any] {
-        guard !urlString.isEmpty else {
-            return ["ok": false, "error": "Empty URL"]
+    private func isFrontmostBrowser() -> Bool {
+        BrowserBridge.isSupportedBrowser(NSWorkspace.shared.frontmostApplication?.localizedName ?? "")
+    }
+
+    static func normalizeWebURL(_ raw: String) -> (url: String?, error: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (nil, "Empty URL")
         }
-        let normalized = (urlString.hasPrefix("http://") || urlString.hasPrefix("https://"))
-            ? urlString
-            : "https://\(urlString)"
-        return await runOpenProcess(args: [normalized], minWaitMs: 450, maxWaitMs: 2000, waitSettle: waitSettle, label: "open_url(\(normalized))")
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("javascript:") || lower.hasPrefix("file:") || lower.hasPrefix("data:") || lower.hasPrefix("mailto:") || lower.hasPrefix("about:") {
+            return (nil, "Rejected unsafe URL scheme")
+        }
+        if !lower.hasPrefix("http://"), !lower.hasPrefix("https://"),
+           let colonRange = trimmed.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#, options: .regularExpression) {
+            let afterColon = trimmed[colonRange.upperBound...]
+            let isHostPort = afterColon.range(of: #"^[0-9]+($|[/?#])"#, options: .regularExpression) != nil
+            if !isHostPort {
+                return (nil, "Rejected or unsupported URL scheme")
+            }
+        }
+        var candidate = trimmed
+        if let schemeRange = candidate.range(of: "://") {
+            let scheme = candidate[..<schemeRange.lowerBound].lowercased()
+            guard scheme == "http" || scheme == "https" else {
+                return (nil, "Unsupported URL scheme (only http/https allowed)")
+            }
+            candidate = scheme + String(candidate[schemeRange.lowerBound...])
+        } else {
+            candidate = "https://\(candidate)"
+        }
+        let validURL: URL?
+        if let u = URL(string: candidate),
+           let scheme = u.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           let host = u.host,
+           !host.isEmpty,
+           !candidate.contains(where: { $0.isWhitespace }) {
+            validURL = u
+        } else {
+            let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%")
+            if let encoded = candidate.addingPercentEncoding(withAllowedCharacters: allowed),
+               let u = URL(string: encoded),
+               let scheme = u.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https"),
+               let host = u.host,
+               !host.isEmpty {
+                validURL = u
+            } else {
+                validURL = nil
+            }
+        }
+        guard let finalURL = validURL,
+              let comps = URLComponents(url: finalURL, resolvingAgainstBaseURL: false),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host,
+              !host.isEmpty else {
+            return (nil, "Invalid web URL")
+        }
+        return (finalURL.absoluteString, nil)
+    }
+
+    private func openURL(_ urlString: String, waitSettle: Bool = false) async -> [String: Any] {
+        let norm = Self.normalizeWebURL(urlString)
+        guard let normalized = norm.url else {
+            return ["ok": false, "error": norm.error ?? "Invalid URL"]
+        }
+        let res = await runOpenProcess(args: [normalized], minWaitMs: 380, maxWaitMs: 1500, waitSettle: waitSettle, label: "open_url(\(normalized))")
+        if (res["ok"] as? Bool) == true {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            if let httpsURL = URL(string: "https://"),
+               let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: httpsURL),
+               let handlerBundle = Bundle(url: handlerURL)?.bundleIdentifier,
+               let browserApp = NSRunningApplication.runningApplications(withBundleIdentifier: handlerBundle).first,
+               browserApp.processIdentifier != ownPID {
+                browserApp.activate(options: [.activateAllWindows])
+            } else if let front = NSWorkspace.shared.frontmostApplication,
+                      front.processIdentifier != ownPID,
+                      BrowserBridge.isSupportedBrowser(front.localizedName ?? "") {
+                front.activate(options: [.activateAllWindows])
+            }
+            let deadline = CFAbsoluteTimeGetCurrent() + 0.5
+            while CFAbsoluteTimeGetCurrent() < deadline {
+                if let front = NSWorkspace.shared.frontmostApplication,
+                   front.processIdentifier != ownPID,
+                   front.bundleIdentifier != "com.apple.loginwindow" {
+                    if BrowserBridge.isSupportedBrowser(front.localizedName ?? "") {
+                        front.activate(options: [.activateAllWindows])
+                    }
+                    if !ScreenObserver.shared.isTargetPinned {
+                        ScreenObserver.shared.setPreferredTargetPID(front.processIdentifier)
+                        ScreenObserver.shared.pushFocusContextNow()
+                    }
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+        return res
     }
 
     private func runOpenProcess(
@@ -970,7 +1066,9 @@ final class ActionExecutor {
         count: Int,
         waitSettle: Bool = false,
         pillText: String? = nil,
-        cancelGen: UInt64? = nil
+        cancelGen: UInt64? = nil,
+        minSettleMs: Int = 90,
+        maxSettleMs: Int = 450
     ) async -> [String: Any] {
         let gen = cancelGen ?? currentCancelGen()
         if isCancelled(since: gen) {
@@ -1018,7 +1116,7 @@ final class ActionExecutor {
         }
         var out: [String: Any] = ["ok": true, "detail": "clicked (\(Int(x)), \(Int(y)))"]
         if waitSettle {
-            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 90, maxWaitMs: 450)
+            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: minSettleMs, maxWaitMs: maxSettleMs)
         }
         return out
     }
@@ -1330,7 +1428,11 @@ final class ActionExecutor {
                 ScreenObserver.shared.pushFocusContextNow()
                 var settled = false
                 if waitSettle {
-                    settled = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 120, maxWaitMs: 600)
+                    let isBrowserLink = (el.role == "link" && isFrontmostBrowser())
+                    settled = await ScreenObserver.shared.waitForScreenSettle(
+                        minWaitMs: isBrowserLink ? 260 : 120,
+                        maxWaitMs: isBrowserLink ? 1200 : 600
+                    )
                 }
                 let detailPrefix = cursorless ? "cursorless_ax_pressed" : "ax_pressed"
                 return [
@@ -1352,6 +1454,7 @@ final class ActionExecutor {
             AXUIElementSetAttributeValue(axRef, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
 
+        let isBrowserLink = (el.role == "link" && isFrontmostBrowser())
         let shortLabel = el.text.isEmpty ? "#\(effectiveID)" : el.text
         let res = await clickNormalized(
             x: Double(el.x),
@@ -1359,7 +1462,9 @@ final class ActionExecutor {
             count: count,
             waitSettle: waitSettle,
             pillText: "点击 \(shortLabel)",
-            cancelGen: gen
+            cancelGen: gen,
+            minSettleMs: isBrowserLink ? 260 : 90,
+            maxSettleMs: isBrowserLink ? 1200 : 450
         )
         if (res["ok"] as? Bool) == true {
             return [
@@ -1975,7 +2080,7 @@ final class ActionExecutor {
 
         let displayAsleep = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
         if cursorless || displayAsleep || effectiveWriteMode == "replace_last" || effectiveWriteMode == "replace_selection" {
-            if let axResult = await tryNativeAXTextMutation(
+            if var axResult = await tryNativeAXTextMutation(
                 text: text,
                 submit: submit,
                 targetID: targetID,
@@ -1985,6 +2090,13 @@ final class ActionExecutor {
                 allowSecure: allowSecure,
                 liveFocus: liveFocus
             ) {
+                if waitSettle && submit && (axResult["ok"] as? Bool) == true {
+                    let browser = isFrontmostBrowser()
+                    axResult["settled"] = await ScreenObserver.shared.waitForScreenSettle(
+                        minWaitMs: browser ? 260 : 100,
+                        maxWaitMs: browser ? 1200 : 450
+                    )
+                }
                 return axResult
             }
         }
@@ -2030,7 +2142,15 @@ final class ActionExecutor {
                     }
                     try? await Task.sleep(nanoseconds: 60_000_000)
                 }
-                return ["ok": true, "detail": "cursorless_ax_typed #\(tid) (\(text.count) chars, submit=\(submit))"]
+                var out: [String: Any] = ["ok": true, "detail": "cursorless_ax_typed #\(tid) (\(text.count) chars, submit=\(submit))"]
+                if waitSettle && submit {
+                    let browser = isFrontmostBrowser()
+                    out["settled"] = await ScreenObserver.shared.waitForScreenSettle(
+                        minWaitMs: browser ? 260 : 100,
+                        maxWaitMs: browser ? 1200 : 450
+                    )
+                }
+                return out
             }
         }
 
@@ -2267,9 +2387,10 @@ final class ActionExecutor {
             ]
         }
         if waitSettle {
+            let browser = submit && isFrontmostBrowser()
             out["settled"] = await ScreenObserver.shared.waitForScreenSettle(
-                minWaitMs: submit ? 160 : 80,
-                maxWaitMs: submit ? 700 : 350
+                minWaitMs: submit ? (browser ? 260 : 100) : 80,
+                maxWaitMs: submit ? (browser ? 1200 : 450) : 350
             )
         }
         return out
@@ -2343,7 +2464,19 @@ final class ActionExecutor {
         try? await Task.sleep(nanoseconds: 30_000_000)
         var out: [String: Any] = ["ok": true, "detail": "hotkey \(keys.joined(separator: "+"))"]
         if waitSettle {
-            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 90, maxWaitMs: 400)
+            let loweredKeys = Set(keys.map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) })
+            let isNavOrModeSwitch = loweredKeys.contains("enter")
+                || loweredKeys.contains("return")
+                || (modifiers.contains(.maskCommand) && (loweredKeys.contains("1") || loweredKeys.contains("2")))
+            if isNavOrModeSwitch {
+                let browser = isFrontmostBrowser()
+                out["settled"] = await ScreenObserver.shared.waitForScreenSettle(
+                    minWaitMs: browser ? 260 : 110,
+                    maxWaitMs: browser ? 1200 : 550
+                )
+            } else {
+                out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 90, maxWaitMs: 400)
+            }
         }
         return out
     }
@@ -2384,16 +2517,40 @@ final class ActionExecutor {
         return CGPoint(x: frontRect.midX, y: frontRect.midY)
     }
 
-    private func scroll(dx: Int32, dy: Int32) -> [String: Any] {
+    private func scroll(
+        dx: Int32,
+        dy: Int32,
+        targetID: Int? = nil,
+        x: Double? = nil,
+        y: Double? = nil,
+        waitSettle: Bool = false
+    ) async -> [String: Any] {
         let src = makeAIEventSource()
         guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
             return ["ok": false, "error": "Failed to create scroll CGEvent"]
         }
-        if let targetLocation = preferredScrollLocation() {
+        var targetedPt: CGPoint? = nil
+        if let tid = targetID, let el = ScreenObserver.shared.latestElement(for: tid) {
+            targetedPt = normalizedToScreenPoint(x: Double(el.x), y: Double(el.y))
+        } else if let nx = x, let ny = y {
+            targetedPt = normalizedToScreenPoint(x: nx, y: ny)
+        }
+        if let pt = targetedPt {
+            ev.location = pt
+            postAIEvent(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))
+            await MainActor.run {
+                OverlayHUD.shared.dodgeIfOverlapping(at: pt)
+                OverlayHUD.shared.updateCursorPill(at: pt, label: "滚动")
+            }
+        } else if let targetLocation = preferredScrollLocation() {
             ev.location = targetLocation
         }
         postAIEvent(ev)
-        return ["ok": true, "detail": "scroll dy=\(dy)"]
+        var out: [String: Any] = ["ok": true, "detail": "scroll dy=\(dy)"]
+        if waitSettle {
+            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 110, maxWaitMs: 360)
+        }
+        return out
     }
 
     private func scrollUntil(query: String, direction: String, amount: Int32, maxScrolls: Int) async -> [String: Any] {
@@ -2428,7 +2585,7 @@ final class ActionExecutor {
             if isCancelled(since: gen) {
                 return abortedResult()
             }
-            _ = scroll(dx: 0, dy: dy)
+            _ = await scroll(dx: 0, dy: dy)
             ScreenObserver.shared.invalidateObservationCache()
             try? await Task.sleep(nanoseconds: 220_000_000)
             if isCancelled(since: gen) {

@@ -231,8 +231,16 @@ func (k *LiveSessionKernel) UpdateAfterDirector(d protocol.DirectorDecision, osC
 	defer k.mu.Unlock()
 	now := k.nowFunc()
 	k.ensureFreshLocked(now)
+	prevMode := k.working.Mode
 	if d.NextMode != "" {
-		k.working.Mode = d.NextMode
+		if prevMode == protocol.ModeCommand &&
+			!k.working.DocCreated &&
+			d.Intent == protocol.IntentDictateAppend &&
+			(d.NextMode == protocol.ModeDictation || d.NextMode == protocol.ModeCoWriting) {
+			k.working.Mode = protocol.ModeCommand
+		} else {
+			k.working.Mode = d.NextMode
+		}
 	}
 	if osCtx.FrontmostApp != "" {
 		k.working.ActiveApp = osCtx.FrontmostApp
@@ -620,6 +628,9 @@ func (k *LiveSessionKernel) loadSession() {
 	k.createdAt = time.Unix(snap.CreatedAt, 0)
 	k.lastActivity = last
 	k.working = snap.Working
+	if !k.working.DocCreated && (k.working.Mode == protocol.ModeDictation || k.working.Mode == protocol.ModeCoWriting) {
+		k.working.Mode = protocol.ModeCommand
+	}
 	k.timeline = snap.Timeline
 	k.lastOSContext = snap.LastOSContext
 }

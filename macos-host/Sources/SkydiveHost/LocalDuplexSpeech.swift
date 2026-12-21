@@ -472,8 +472,10 @@ enum LocalInstantCommand: Equatable, Sendable {
     /// partials like "在B站搜索凡..." never fire prematurely.
     var allowPartialExecution: Bool {
         switch self {
-        case .scroll, .shortcut, .mediaKey, .openBrowser:
+        case .scroll, .shortcut, .mediaKey:
             return true
+        case .openBrowser:
+            return false
         }
     }
 

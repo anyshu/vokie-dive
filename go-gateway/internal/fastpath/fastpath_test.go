@@ -13,3 +13,31 @@ func TestUtteranceMentionsApp(t *testing.T) {
 		t.Fatalf("expected UtteranceMentionsApp false for Notes vs Calculator")
 	}
 }
+
+func TestOpenAppRejectsCompoundCommandsAndFragments(t *testing.T) {
+	eng := NewEngine()
+	rejected := []string{
+		"打开浏览器播放凡人修仙传",
+		"打开浏览器，播放《凡人修仙传》",
+		"打开谷歌浏览器搜索特朗普",
+		"打开浏",
+	}
+	for _, u := range rejected {
+		res := eng.Match(u, "Finder", "command")
+		if res.Matched {
+			t.Fatalf("expected Match(%q) to be rejected (Matched=false), got %+v", u, res)
+		}
+	}
+
+	accepted := []string{
+		"打开浏览器",
+		"帮我打开计算器",
+		"打开Google Chrome",
+	}
+	for _, u := range accepted {
+		res := eng.Match(u, "Finder", "command")
+		if !res.Matched {
+			t.Fatalf("expected Match(%q) to be accepted (Matched=true), got %+v", u, res)
+		}
+	}
+}

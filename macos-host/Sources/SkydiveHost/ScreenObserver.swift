@@ -567,6 +567,12 @@ final class ScreenObserver: @unchecked Sendable {
     private var _focusPollTimer: DispatchSourceTimer?
     private var _preferredTargetPID: pid_t = -1
     private var _pinnedTargetPID: Bool = false
+    private var _lastMutationTs: CFAbsoluteTime = 0
+    private var _lastMutationSeq: UInt64 = 0
+
+    var isTargetPinned: Bool {
+        withLock { _pinnedTargetPID }
+    }
 
     var onOSFocusContextChanged: ((OSFocusContext) -> Void)?
     var onDesktopEvent: (([String: Any]) -> Void)?
@@ -672,6 +678,22 @@ final class ScreenObserver: @unchecked Sendable {
             }
         }
         return (false, nil)
+    }
+
+    static func isStreamFrameFreshAfterMutation(
+        streamTs: CFAbsoluteTime,
+        streamSeq: UInt64,
+        lastMutationTs: CFAbsoluteTime,
+        lastMutationSeq: UInt64,
+        now: CFAbsoluteTime
+    ) -> Bool {
+        guard streamTs > 0 && (now - streamTs) < 0.85 else {
+            return false
+        }
+        if lastMutationTs > 0 && (now - lastMutationTs) <= 2.0 {
+            return streamTs >= (lastMutationTs + 0.05) && streamSeq > lastMutationSeq
+        }
+        return true
     }
 
     static func isElementOrAncestorSecure(_ element: AXUIElement, maxDepth: Int = 6) -> Bool {
@@ -1523,6 +1545,8 @@ final class ScreenObserver: @unchecked Sendable {
         withLock {
             _obsCacheDirty = true
             _dirtyMotionFrames += 1
+            _lastMutationTs = CFAbsoluteTimeGetCurrent()
+            _lastMutationSeq = _streamFrameSeq
         }
     }
 
@@ -3192,6 +3216,7 @@ final class ScreenObserver: @unchecked Sendable {
                      _dirtyMotionFrames == 0,
                      frontPID == _cachedObsPID,
                      activeDisplayID == _currentStreamDisplayID,
+                     _cachedObsTime >= (_lastMutationTs + 0.05),
                      (checkTs - _cachedObsTime) <= 2.0,
                      let obs = _cachedObservation else {
                    return nil
@@ -3201,9 +3226,28 @@ final class ScreenObserver: @unchecked Sendable {
             return cached
         }
 
+        let prePollState = withLock { (running: _isStreaming, mutTs: _lastMutationTs) }
+        if prePollState.running, prePollState.mutTs > 0,
+           (CFAbsoluteTimeGetCurrent() - prePollState.mutTs) <= 2.0 {
+            for _ in 0..<4 {
+                let pollNow = CFAbsoluteTimeGetCurrent()
+                let isFresh = withLock {
+                    Self.isStreamFrameFreshAfterMutation(
+                        streamTs: _latestStreamTime,
+                        streamSeq: _streamFrameSeq,
+                        lastMutationTs: _lastMutationTs,
+                        lastMutationSeq: _lastMutationSeq,
+                        now: pollNow
+                    )
+                }
+                if isFresh { break }
+                try? await Task.sleep(nanoseconds: 35_000_000)
+            }
+        }
+
         // Check live SCStream ring buffer first (0ms capture)
         let streamSnap = withLock {
-            (running: _isStreaming, pixelBuffer: _latestStreamPixelBuffer, ts: _latestStreamTime, dispID: _currentStreamDisplayID, dispBounds: _currentStreamBounds)
+            (running: _isStreaming, pixelBuffer: _latestStreamPixelBuffer, ts: _latestStreamTime, dispID: _currentStreamDisplayID, dispBounds: _currentStreamBounds, seq: _streamFrameSeq, mutTs: _lastMutationTs, mutSeq: _lastMutationSeq)
         }
         let streamRunning = streamSnap.running
         let streamPixelBuffer = streamSnap.pixelBuffer
@@ -3220,7 +3264,14 @@ final class ScreenObserver: @unchecked Sendable {
         var usedStream = false
         var frameAgeMs = streamRunning && streamTs > 0 ? max(0, Int((frameAgeSec * 1000.0).rounded())) : -1
 
-        if streamRunning, streamSnap.dispID == activeDisplayID, frameAgeSec < 0.85,
+        let streamFresh = Self.isStreamFrameFreshAfterMutation(
+            streamTs: streamTs,
+            streamSeq: streamSnap.seq,
+            lastMutationTs: streamSnap.mutTs,
+            lastMutationSeq: streamSnap.mutSeq,
+            now: nowTs
+        )
+        if streamRunning, streamSnap.dispID == activeDisplayID, streamFresh,
            let livePB = streamPixelBuffer,
            let liveImg = makeCGImage(from: livePB) {
             if !forceFullscreen, let winInfo = winPreview {
@@ -3278,27 +3329,33 @@ final class ScreenObserver: @unchecked Sendable {
                         }) ?? matchingWindows.first
                     }()
 
+                    let isTrueFrontmost = (NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID)
+                    var usesDisplayCrop = false
                     let filter: SCContentFilter
-                    if let win = candidateWindow, activePopup == nil {
-                        filter = SCContentFilter(desktopIndependentWindow: win)
-                        captureRect = win.frame
-                        captureMode = "window"
-                        windowTitle = win.title ?? ""
+                    if let win = candidateWindow {
+                        if activePopup == nil && (!regionUnionPopup || !isTrueFrontmost) {
+                            filter = SCContentFilter(desktopIndependentWindow: win)
+                            captureRect = win.frame
+                            captureMode = "window"
+                            windowTitle = win.title ?? ""
+                        } else {
+                            let myPID = ProcessInfo.processInfo.processIdentifier
+                            let excludedApps = content.applications.filter { $0.processID == myPID }
+                            filter = SCContentFilter(display: targetDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+                            captureRect = Self.unionWindowAndPopupRect(windowRect: win.frame, popupRect: activePopup, displayBounds: targetBounds)
+                            captureMode = (activePopup != nil) ? "window_union_popup" : "window"
+                            windowTitle = win.title ?? ""
+                            usesDisplayCrop = true
+                        }
                     } else {
                         let myPID = ProcessInfo.processInfo.processIdentifier
                         let excludedApps = content.applications.filter { $0.processID == myPID }
                         filter = SCContentFilter(display: targetDisplay, excludingApplications: excludedApps, exceptingWindows: [])
-                        if let win = candidateWindow, let pop = activePopup {
-                            captureRect = Self.unionWindowAndPopupRect(windowRect: win.frame, popupRect: pop, displayBounds: targetBounds)
-                            captureMode = "window_union_popup"
-                            windowTitle = win.title ?? ""
-                        } else {
-                            captureRect = targetBounds
-                            captureMode = "display"
-                            windowTitle = content.windows.first(where: {
-                                $0.owningApplication?.processID == frontPID && $0.isOnScreen && ($0.title?.isEmpty == false)
-                            })?.title ?? ""
-                        }
+                        captureRect = targetBounds
+                        captureMode = "display"
+                        windowTitle = content.windows.first(where: {
+                            $0.owningApplication?.processID == frontPID && $0.isOnScreen && ($0.title?.isEmpty == false)
+                        })?.title ?? ""
                     }
                     activeFilter = filter
 
@@ -3313,7 +3370,7 @@ final class ScreenObserver: @unchecked Sendable {
                     config.height = targetHeight
                     config.showsCursor = true
                     config.pixelFormat = kCVPixelFormatType_32BGRA
-                    if captureMode == "window_union_popup" {
+                    if usesDisplayCrop {
                         config.sourceRect = CGRect(
                             x: captureRect.origin.x - targetBounds.origin.x,
                             y: captureRect.origin.y - targetBounds.origin.y,
@@ -3378,7 +3435,8 @@ final class ScreenObserver: @unchecked Sendable {
                 || interactiveAX.count < 12
                 || labeledInteractiveAX.count < 10
                 || (interactiveAX.count > 0 && emptyAXTextCount * 2 >= interactiveAX.count))
-        let ocrFastMode = useFastOCR
+        let isLargeRichAXWindow = (somMode == "clean" && roiFocus == nil && interactiveAX.count >= 20 && (captureRect.width * captureRect.height) > 450_000)
+        let ocrFastMode = useFastOCR || isLargeRichAXWindow
         let ocrElements: [UIElement] = needsOCR
             ? runIncrementalVisionOCR(rawDownscaled, pid: frontPID, captureRect: captureRect, fast: ocrFastMode)
             : []
@@ -3536,6 +3594,7 @@ final class ScreenObserver: @unchecked Sendable {
 
     func waitForScreenSettle(minWaitMs: Int, maxWaitMs: Int) async -> Bool {
         let start = Date()
+        let baselineSeq = withLock { _streamFrameSeq }
         if minWaitMs > 0 {
             try? await Task.sleep(nanoseconds: UInt64(minWaitMs) * 1_000_000)
         }
@@ -3549,24 +3608,30 @@ final class ScreenObserver: @unchecked Sendable {
 
         if streamSnap.active && streamSnap.age < 0.8 {
             var sawChange = false
+            var lastSeenSeq = baselineSeq
             var quietSince: CFAbsoluteTime? = nil
             while Int(Date().timeIntervalSince(start) * 1000.0) < maxWaitMs {
                 let now = CFAbsoluteTimeGetCurrent()
                 let stats = withLock {
                     (tiles: _latestActiveTiles, diff: _latestGlobalDiff, seq: _streamFrameSeq)
                 }
-                if stats.tiles >= 3 || stats.diff >= (3.5 / 255.0) {
+                if stats.seq != lastSeenSeq && (stats.tiles >= 3 || stats.diff >= (3.5 / 255.0)) {
                     sawChange = true
                     quietSince = nil
-                } else if stats.seq >= 2 {
+                    lastSeenSeq = stats.seq
+                } else {
+                    if stats.seq != lastSeenSeq {
+                        if stats.seq > baselineSeq {
+                            sawChange = sawChange || stats.tiles > 0 || stats.diff >= (1.5 / 255.0)
+                        }
+                        lastSeenSeq = stats.seq
+                    }
                     if quietSince == nil {
                         quietSince = now
                     }
-                    // Avoid false settle on blank skeletons: require either observed change + 160ms quiet,
-                    // or >= 320ms continuous stillness past minWaitMs.
                     if let qs = quietSince {
                         let quietMs = (now - qs) * 1000.0
-                        if (sawChange && quietMs >= 160.0) || (!sawChange && quietMs >= 320.0) {
+                        if (sawChange && quietMs >= 150.0) || (!sawChange && quietMs >= 240.0) {
                             return true
                         }
                     }

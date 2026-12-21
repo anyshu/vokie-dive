@@ -1284,6 +1284,41 @@ func runSelfTest() -> Never {
             && punctCase1 && punctCase2 && punctCase3 && punctCase4
             && bidiSanitized && axStaticRetained
 
+        // v3.5 Self-Test 31: Post-mutation stream frame freshness & web URL normalization guard
+        let mutTs: CFAbsoluteTime = 1000.0
+        let mutSeq: UInt64 = 42
+        let preMutFresh = ScreenObserver.isStreamFrameFreshAfterMutation(
+            streamTs: 1000.01, streamSeq: 42, lastMutationTs: mutTs, lastMutationSeq: mutSeq, now: 1000.10
+        )
+        let sameSeqFresh = ScreenObserver.isStreamFrameFreshAfterMutation(
+            streamTs: 1000.08, streamSeq: 42, lastMutationTs: mutTs, lastMutationSeq: mutSeq, now: 1000.10
+        )
+        let postMutFresh = ScreenObserver.isStreamFrameFreshAfterMutation(
+            streamTs: 1000.06, streamSeq: 43, lastMutationTs: mutTs, lastMutationSeq: mutSeq, now: 1000.10
+        )
+        let staleStreamFresh = ScreenObserver.isStreamFrameFreshAfterMutation(
+            streamTs: 999.0, streamSeq: 99, lastMutationTs: 0, lastMutationSeq: 0, now: 1000.10
+        )
+        let urlCJK = ActionExecutor.normalizeWebURL("https://search.bilibili.com/all?keyword=凡人修仙传")
+        let urlAutoHTTPS = ActionExecutor.normalizeWebURL("bilibili.com")
+        let urlFile = ActionExecutor.normalizeWebURL("file:///etc/passwd")
+        let urlJS = ActionExecutor.normalizeWebURL("javascript:alert(1)")
+        let urlMailto = ActionExecutor.normalizeWebURL("mailto:a@b.com")
+        let urlAbout = ActionExecutor.normalizeWebURL("about:blank")
+        let urlHostPort = ActionExecutor.normalizeWebURL("localhost:8080/test")
+        let postMutationFrameFreshnessAndURLGuardPassed =
+            preMutFresh == false
+            && sameSeqFresh == false
+            && postMutFresh == true
+            && staleStreamFresh == false
+            && (urlCJK.url.flatMap { URL(string: $0) } != nil)
+            && urlAutoHTTPS.url == "https://bilibili.com"
+            && urlFile.url == nil
+            && urlJS.url == nil
+            && urlMailto.url == nil
+            && urlAbout.url == nil
+            && urlHostPort.url == "https://localhost:8080/test"
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -1334,6 +1369,7 @@ func runSelfTest() -> Never {
             "softYieldAndOptionDPassed": softYieldAndOptionDPassed,
             "secureFieldPostHealPassed": secureFieldPostHealPassed,
             "axDirectAndUTF16SplicePassed": axDirectAndUTF16SplicePassed,
+            "postMutationFrameFreshnessAndURLGuardPassed": postMutationFrameFreshnessAndURLGuardPassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -1377,6 +1413,7 @@ func runSelfTest() -> Never {
             && softYieldAndOptionDPassed
             && secureFieldPostHealPassed
             && axDirectAndUTF16SplicePassed
+            && postMutationFrameFreshnessAndURLGuardPassed
         ) ? 0 : 1
         sem.signal()
     }

@@ -92,6 +92,59 @@ func (e *Engine) RecordDeixis(xy []int) {
 	e.lastDeixisAt = e.nowFunc()
 }
 
+var compoundActionTokens = []string{
+	"播放", "搜索", "搜", "查找", "找", "看", "观看", "输入", "写", "计算", "算",
+	"点击", "点", "选择", "选", "跳转到", "跳转", "进入", "访问", "然后", "并且",
+	"并", "再", "接着", "去", "在", "里面", "第", "集", "视频", "网页", "网站",
+	"网址", "文档", "标题", "这个", "链接", "《", "》", "，", ",", "、", ":", "：",
+}
+
+// HasCompoundClause reports whether s contains compound action or clause tokens beyond a pure app-open request.
+func HasCompoundClause(s string) bool {
+	u := strings.TrimSpace(strings.TrimRight(s, "。！？，,.!?"))
+	if u == "" {
+		return false
+	}
+	if m := reOpenApp.FindStringSubmatch(u); len(m) == 2 && isPureAppTarget(strings.TrimSpace(m[1])) {
+		return false
+	}
+	for _, tok := range compoundActionTokens {
+		if strings.Contains(u, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPureAppTarget(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	runes := []rune(raw)
+	if len(runes) > 18 {
+		return false
+	}
+	hasNonASCII := false
+	for _, r := range runes {
+		if r > 0x7F {
+			hasNonASCII = true
+			break
+		}
+	}
+	if hasNonASCII && len(runes) < 2 {
+		return false
+	}
+	if _, isKnownAlias := AppAliases[strings.ToLower(raw)]; isKnownAlias {
+		return true
+	}
+	for _, tok := range compoundActionTokens {
+		if strings.Contains(raw, tok) {
+			return false
+		}
+	}
+	return true
+}
+
 // Match attempts deterministic L0 routing before calling any LLM/VLM.
 func (e *Engine) Match(utterance, frontmostApp, sessionMode string) RuleResult {
 	u := strings.TrimSpace(strings.TrimRight(utterance, "。！？，,.!?"))
@@ -104,8 +157,7 @@ func (e *Engine) Match(utterance, frontmostApp, sessionMode string) RuleResult {
 
 	if m := reOpenApp.FindStringSubmatch(u); len(m) == 2 && !inWriting {
 		raw := strings.TrimSpace(m[1])
-		// Reject phrases that actually describe creating/writing a document rather than opening an app
-		if !strings.Contains(raw, "文档") && !strings.Contains(raw, "标题") && !strings.Contains(raw, "这个") && !strings.Contains(raw, "链接") {
+		if isPureAppTarget(raw) {
 			appName := raw
 			if alias, ok := AppAliases[strings.ToLower(raw)]; ok {
 				appName = alias

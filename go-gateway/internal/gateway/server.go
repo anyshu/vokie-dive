@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -86,6 +87,14 @@ type Server struct {
 	totalTurns    atomic.Int64
 	lastObs       *protocol.ObservationResponse
 	installedApps []string
+
+	guiPreemptMu        sync.Mutex
+	guiExecMu           sync.Mutex
+	activeGUICancel     context.CancelFunc
+	activeGUIGoal       string
+	activeGUIStartedAt  time.Time
+	lastInterruptedGoal string
+	lastInterruptedAt   time.Time
 
 	ConfirmTimeout time.Duration
 }
@@ -374,6 +383,7 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 
 	case "human_yield_start":
 		reason, _ := msg["reason"].(string)
+		s.cancelActiveGUILoop("human_yield:"+reason, true)
 		var xy []int
 		if arr, ok := msg["human_cursor_xy"].([]any); ok {
 			for _, v := range arr {
@@ -393,6 +403,7 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 
 	case "emergency_stop":
 		reason, _ := msg["reason"].(string)
+		s.cancelActiveGUILoop("emergency_stop:"+reason, true)
 		s.Kernel.BumpEpoch("emergency_stop:" + reason)
 		s.setRunning(nil, nil)
 		s.Guard.ClearPendingConfirm()
@@ -414,6 +425,7 @@ func (s *Server) handleHostMessage(msg map[string]any) {
 		s.applyModeMap(msg)
 
 	case "reset_memory":
+		s.cancelActiveGUILoop("ws_reset_memory", true)
 		s.Kernel.ResetMemory(false)
 		s.RecordTrace("session_reset", "ws reset_memory", nil)
 		s.PushSessionAndHUD()
@@ -739,10 +751,25 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 	}
 	s.totalTurns.Add(1)
 	s.RecordTrace("asr_final", scrubbedInput, map[string]any{"source": source})
-	s.setRunning(&scrubbedInput, strPtr("routing"))
+	s.setRunning(&scrubbedInput, strPtr("正在理解意图..."))
 	s.PushSessionAndHUD()
 	defer func() {
-		s.setRunning(nil, nil)
+		summarySrc := task.Detail
+		if strings.TrimSpace(summarySrc) == "" {
+			summarySrc = task.Status
+		}
+		lowerDetail := strings.ToLower(summarySrc)
+		isWarn := task.Status == "failed" ||
+			strings.Contains(lowerDetail, "error") ||
+			strings.Contains(lowerDetail, "repeat_breaker") ||
+			strings.Contains(lowerDetail, "max_steps") ||
+			strings.Contains(lowerDetail, "cancelled")
+		prefix := "✅ "
+		if isWarn {
+			prefix = "⚠️ "
+		}
+		finalBadge := prefix + clipRunes(summarySrc, 42)
+		s.setRunning(nil, &finalBadge)
 		s.PushSessionAndHUD()
 	}()
 
@@ -785,6 +812,7 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 
 	// 1. L0 Fastpath (<15ms deterministic execution)
 	if fp := s.Fastpath.Match(effectiveUtterance, osCtx.FrontmostApp, snap.Working.Mode); fp.Matched {
+		l0Fallthrough := false
 		task.Intent = fp.Intent
 		task.Detail = fp.Detail
 		task.Model = "fastpath-l0"
@@ -808,7 +836,18 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 					PrevFrontmostPID: osCtx.FrontmostPID,
 				})
 				s.Kernel.SetActiveDocCreated(targetApp, false)
-				if dispatchToHost {
+				if dispatchToHost && s.hasHostConn() {
+					resp := s.dispatchExecute(ctx, epoch, txID, duplex.TierS1, fp.Action)
+					if res, ok := resp["result"].(map[string]any); ok {
+						if okFlag, has := res["ok"].(bool); has && !okFlag {
+							l0Fallthrough = true
+							s.Kernel.SetActiveDocCreated(osCtx.FrontmostApp, false)
+							s.RecordTrace("l0_open_app_failed_fallthrough", targetApp, map[string]any{
+								"error": res["error"],
+							})
+						}
+					}
+				} else if dispatchToHost {
 					s.dispatchExecute(ctx, epoch, txID, duplex.TierS1, fp.Action)
 				}
 			}
@@ -825,11 +864,13 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 				s.dispatchExecute(ctx, epoch, "", duplex.ClassifySpeculativeTier(fp.Action), fp.Action)
 			}
 		}
-		s.Kernel.RecordTurn("user", scrubbedInput, fp.Intent)
-		task.Status = "completed"
-		task.FinishedAt = time.Now().Unix()
-		s.saveTask(task)
-		return task, nil
+		if !l0Fallthrough {
+			s.Kernel.RecordTurn("user", scrubbedInput, fp.Intent)
+			task.Status = "completed"
+			task.FinishedAt = time.Now().Unix()
+			s.saveTask(task)
+			return task, nil
+		}
 	}
 
 	// 2. LiveDirector (A800 qwen4-35b-a3b with Qwen3.8-27B HA failover)
@@ -963,7 +1004,9 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 			}
 			task.Detail = "gui_fast hotkey " + strings.Join(dec.Hotkey, "+")
 		} else if strings.TrimSpace(dec.Goal) != "" {
-			if fp := s.Fastpath.Match(dec.Goal, osCtx.FrontmostApp, protocol.ModeCommand); fp.Matched {
+			fpGoal := s.Fastpath.Match(dec.Goal, osCtx.FrontmostApp, protocol.ModeCommand)
+			if fpGoal.Matched && !fastpath.HasCompoundClause(effectiveUtterance) {
+				fp := fpGoal
 				task.Detail = "gui_fast->fastpath: " + fp.Detail
 				task.Model = dec.SourceModel + "+fastpath-l0"
 				if actName, _ := fp.Action["action"].(string); actName == "open_app" {
@@ -1047,10 +1090,273 @@ func hashFrameB64(s string) uint64 {
 	return h.Sum64()
 }
 
-func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uint64, goal, rawUtterance string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
+func asString(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func isCancelOrReplaceUtterance(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	for _, kw := range []string{"算了", "别", "取消", "不用", "停", "换个", "重新开始", "改开", "改成"} {
+		if strings.Contains(trimmed, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) cancelActiveGUILoop(reason string, clearHandoff bool) {
+	s.guiPreemptMu.Lock()
+	cancel := s.activeGUICancel
+	s.activeGUICancel = nil
+	s.activeGUIGoal = ""
+	s.activeGUIStartedAt = time.Time{}
+	if clearHandoff {
+		s.lastInterruptedGoal = ""
+		s.lastInterruptedAt = time.Time{}
+	}
+	s.guiPreemptMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+		s.RecordTrace("gui_loop_cancelled", reason, map[string]any{"clear_handoff": clearHandoff})
+	}
+}
+
+func (s *Server) acquireGUILoopSlot(parentCtx context.Context, goal, rawUtterance string, guideOnly bool) (loopCtx context.Context, release func(completedCleanly bool), inheritedPriorGoal string, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return nil, nil, "", err
+	}
+
+	var prevCancel context.CancelFunc
+	var prevGoal string
+	s.guiPreemptMu.Lock()
+	if s.activeGUICancel != nil {
+		prevCancel = s.activeGUICancel
+		prevGoal = s.activeGUIGoal
+		s.lastInterruptedGoal = prevGoal
+		s.lastInterruptedAt = time.Now()
+		s.activeGUICancel = nil
+		s.activeGUIGoal = ""
+		s.activeGUIStartedAt = time.Time{}
+	}
+	s.guiPreemptMu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+		if s.hasHostConn() {
+			_ = s.sendWS(map[string]any{"type": "abort_execution", "epoch": s.Kernel.Epoch()})
+		}
+		s.RecordTrace("gui_loop_preempted", prevGoal, map[string]any{"new_goal": goal})
+	}
+
+	s.guiExecMu.Lock()
+	if err := parentCtx.Err(); err != nil {
+		s.guiExecMu.Unlock()
+		return nil, nil, "", err
+	}
+
+	var loopCancel context.CancelFunc
+	loopCtx, loopCancel = context.WithCancel(parentCtx)
+	startedAt := time.Now()
+
+	s.guiPreemptMu.Lock()
+	s.activeGUICancel = loopCancel
+	s.activeGUIGoal = goal
+	s.activeGUIStartedAt = startedAt
+	if !guideOnly && s.lastInterruptedGoal != "" {
+		if isCancelOrReplaceUtterance(rawUtterance) {
+			s.lastInterruptedGoal = ""
+			s.lastInterruptedAt = time.Time{}
+		} else if time.Since(s.lastInterruptedAt) <= 25*time.Second && s.lastInterruptedGoal != goal {
+			inheritedPriorGoal = s.lastInterruptedGoal
+			s.lastInterruptedGoal = ""
+			s.lastInterruptedAt = time.Time{}
+		}
+	}
+	s.guiPreemptMu.Unlock()
+
+	var once sync.Once
+	release = func(completedCleanly bool) {
+		once.Do(func() {
+			loopCancel()
+			s.guiPreemptMu.Lock()
+			if s.activeGUIGoal == goal && s.activeGUIStartedAt.Equal(startedAt) {
+				s.activeGUICancel = nil
+				s.activeGUIGoal = ""
+				s.activeGUIStartedAt = time.Time{}
+			}
+			if completedCleanly && !guideOnly {
+				s.lastInterruptedGoal = ""
+				s.lastInterruptedAt = time.Time{}
+			}
+			s.guiPreemptMu.Unlock()
+			s.guiExecMu.Unlock()
+		})
+	}
+	return loopCtx, release, inheritedPriorGoal, nil
+}
+
+func normalizePlannedGUIAction(act map[string]any, allEls []protocol.UIElement) (map[string]any, string, string) {
+	if act == nil {
+		return nil, "", "empty action"
+	}
+	_ = allEls
+	actName := strings.TrimSpace(asString(act["action"]))
+	act["action"] = actName
+
+	switch actName {
+	case "click_id":
+		idVal, hasID := extractFloat(act["id"])
+		if !hasID || int(idVal) <= 0 {
+			for _, key := range []string{"text", "label", "name"} {
+				if txt := strings.TrimSpace(asString(act[key])); txt != "" {
+					act["action"] = "click_text"
+					act["text"] = txt
+					return act, fmt.Sprintf("healed click_id=0 with %s=%q -> click_text", key, txt), ""
+				}
+			}
+			xVal, hasX := extractFloat(act["x"])
+			yVal, hasY := extractFloat(act["y"])
+			if hasX && hasY && (xVal != 500 || yVal != 500) && xVal >= 0 && xVal <= 1000 && yVal >= 0 && yVal <= 1000 {
+				act["action"] = "click"
+				return act, fmt.Sprintf("healed click_id=0 with (%.0f,%.0f) -> click", xVal, yVal), ""
+			}
+			return act, "", "invalid click_id=0: provide a positive id from ui_elements, or use click(x,y) / click_text"
+		}
+	case "open_url":
+		u := strings.TrimSpace(asString(act["url"]))
+		if u == "" {
+			if txt := strings.TrimSpace(asString(act["text"])); txt != "" {
+				u = txt
+				act["url"] = u
+			}
+		}
+		if u == "" {
+			return act, "", "invalid open_url: missing url"
+		}
+	case "wait":
+		// Keep clean
+	}
+	return act, "", ""
+}
+
+func clipRunes(s string, max int) string {
+	trimmed := strings.TrimSpace(s)
+	if max <= 0 || trimmed == "" {
+		return ""
+	}
+	r := []rune(trimmed)
+	if len(r) <= max {
+		return trimmed
+	}
+	if max <= 1 {
+		return string(r[:max])
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func formatHumanStepStatus(step, maxSteps int, act map[string]any) string {
+	obs := clipRunes(asString(act["observed"]), 18)
+	badge := clipRunes(asString(act["step_badge"]), 20)
+	if badge == "" {
+		actName := strings.TrimSpace(asString(act["action"]))
+		switch actName {
+		case "open_url":
+			rawURL := strings.TrimSpace(asString(act["url"]))
+			host := rawURL
+			if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+				host = u.Host
+			}
+			if host != "" {
+				badge = "直达网页 " + clipRunes(host, 22)
+			} else {
+				badge = "直达网页"
+			}
+		case "open_app":
+			if name := clipRunes(asString(act["name"]), 14); name != "" {
+				badge = "打开 " + name
+			} else {
+				badge = "打开应用"
+			}
+		case "click_id":
+			if idVal, ok := extractFloat(act["id"]); ok && int(idVal) > 0 {
+				badge = fmt.Sprintf("点击 #%d", int(idVal))
+			} else {
+				badge = "点击控件"
+			}
+		case "click_sequence":
+			badge = "连续点击"
+		case "click_text":
+			if txt := clipRunes(asString(act["text"]), 12); txt != "" {
+				badge = "点击 " + txt
+			} else {
+				badge = "点击文字"
+			}
+		case "click":
+			badge = "点击目标"
+		case "type_text":
+			if txt := clipRunes(asString(act["text"]), 12); txt != "" {
+				badge = "输入 " + txt
+			} else {
+				badge = "输入文本"
+			}
+		case "hotkey":
+			badge = "快捷键"
+		case "scroll", "scroll_until":
+			badge = "滚动"
+		case "wait":
+			badge = "等待"
+		case "annotate":
+			badge = "屏幕标注"
+		case "done":
+			badge = "完成确认"
+		default:
+			if actName != "" {
+				badge = actName
+			} else {
+				badge = "执行动作"
+			}
+		}
+	}
+	if obs != "" {
+		return fmt.Sprintf("第%d/%d步 · %s → %s", step, maxSteps, obs, badge)
+	}
+	return fmt.Sprintf("第%d/%d步 · %s", step, maxSteps, badge)
+}
+
+func isMutatingReActAction(act map[string]any) bool {
+	actName := strings.TrimSpace(asString(act["action"]))
+	switch actName {
+	case "click", "click_id", "click_text", "click_sequence", "open_app", "open_url", "hotkey", "scroll", "scroll_until", "window_tile", "right_click", "drag":
+		return true
+	case "type_text":
+		sub, _ := act["submit"].(bool)
+		return sub
+	default:
+		return false
+	}
+}
+
+func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epoch uint64, goal, rawUtterance string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
 	if maxSteps <= 0 {
 		maxSteps = 12
 	}
+
+	ctx, release, inheritedPriorGoal, slotErr := s.acquireGUILoopSlot(parentCtx, goal, rawUtterance, guideOnly)
+	if slotErr != nil {
+		return "cancelled", 0, "", slotErr
+	}
+	completedCleanly := false
+	defer func() {
+		release(completedCleanly)
+	}()
 
 	snap := s.Kernel.Snapshot()
 	osCtx := snap.LastOSContext
@@ -1060,16 +1366,19 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			s.skillHits.Add(1)
 			if snap.Working.DryRun {
 				s.sendDryRunPreview(ctx, epoch, sk.Action, nil)
+				completedCleanly = true
 				return "dry_run_skill: " + goal, 0, "skill-cache", nil
 			}
 			if s.hasHostConn() {
 				resp := s.dispatchExecute(ctx, epoch, "", duplex.TierS2, sk.Action)
 				if res, ok := resp["result"].(map[string]any); ok {
 					if okFlag, _ := res["ok"].(bool); okFlag {
+						completedCleanly = true
 						return "skill_cache_hit: " + goal, 0, "skill-cache", nil
 					}
 				}
 			} else {
+				completedCleanly = true
 				return "skill_cache_hit: " + goal, 0, "skill-cache", nil
 			}
 		}
@@ -1083,6 +1392,8 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 	var lastWasHighRisk bool
 	var prevFrameHash uint64
 	var prevFrontApp string
+	unchangedStreak := 0
+	lastActName := ""
 
 	for step := 1; step <= maxSteps; step++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1091,6 +1402,8 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 		if s.Guard.ConsumePopupAbort() {
 			s.RecordTrace("popup_reobserve", "re-observing after popup/menu event", map[string]any{"step": step})
 		}
+		s.setRunning(&goal, strPtr(fmt.Sprintf("第%d/%d步 · 正在截屏观察...", step, maxSteps)))
+		s.PushSessionAndHUD()
 
 		// Observe latest screen state
 		var obs protocol.ObservationResponse
@@ -1101,6 +1414,9 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 				"som_mode":           "clean",
 				"region_union_popup": true,
 			}, 4*time.Second)
+			if obsErr != nil && ctx.Err() != nil {
+				return "cancelled", totalMs, modelUsed, ctx.Err()
+			}
 			if obsErr == nil {
 				if b, mErr := json.Marshal(obsResp); mErr == nil {
 					_ = json.Unmarshal(b, &obs)
@@ -1135,7 +1451,16 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 		visualDiff := ""
 		if executedSteps > 0 {
 			if prevFrameHash != 0 && currHash != 0 {
-				visualDiff = fmt.Sprintf("screen_pixels_changed=%v, prev_app=%s, curr_app=%s", currHash != prevFrameHash, prevFrontApp, obs.FrontmostApp)
+				changed := currHash != prevFrameHash
+				if !changed && prevFrontApp == obs.FrontmostApp && lastActName != "wait" {
+					unchangedStreak++
+				} else {
+					unchangedStreak = 0
+				}
+				visualDiff = fmt.Sprintf("screen_pixels_changed=%v, unchanged_streak=%d, prev_app=%s, curr_app=%s", changed, unchangedStreak, prevFrontApp, obs.FrontmostApp)
+				if unchangedStreak >= 2 {
+					visualDiff += " [ANTI-THRASH ALERT: 连续多步屏幕像素无变化，上一步动作未生效！严禁继续重复点击原位置！请基于当前截图改用快捷键 hotkey、open_url、带 replace+submit 的 type_text，或若页面空白加载中用 wait]"
+				}
 			} else {
 				visualDiff = fmt.Sprintf("prev_app=%s, curr_app=%s", prevFrontApp, obs.FrontmostApp)
 			}
@@ -1162,6 +1487,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			var visualModel string
 			act, stepMs, visualModel, planErr = s.Router.StreamVisualActionWithModel(ctx, modelclient.VisualRequest{
 				Goal:          goal,
+				PriorGoal:     inheritedPriorGoal,
 				RawUtterance:  rawUtterance,
 				FrontmostApp:  obs.FrontmostApp,
 				WindowTitle:   obs.WindowTitle,
@@ -1186,10 +1512,15 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 					"latency_ms": stepMs,
 					"has_image":  obs.ScreenshotB64 != "",
 					"action":     act["action"],
+					"observed":   act["observed"],
+					"prev_ok":    act["prev_ok"],
 				})
 			}
 		}
 		if !usePixelVLM || planErr != nil || act == nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "cancelled", totalMs, modelUsed, ctxErr
+			}
 			semanticGoal := goal
 			if strings.TrimSpace(rawUtterance) != "" && strings.TrimSpace(rawUtterance) != strings.TrimSpace(goal) {
 				semanticGoal = fmt.Sprintf("%s (原始口述: %s)", goal, rawUtterance)
@@ -1197,12 +1528,14 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			var semanticModel string
 			act, stepMs, semanticModel, planErr = s.Router.RouteSemanticGUIActionWithModel(ctx, modelclient.SemanticGUIRequest{
 				Goal:         semanticGoal,
+				PriorGoal:    inheritedPriorGoal,
 				FrontmostApp: obs.FrontmostApp,
 				WindowTitle:  obs.WindowTitle,
 				ActiveURL:    obs.ActiveURL,
 				UIElements:   obs.UIElements,
 				OCRElements:  obs.OCRElements,
 				StepHistory:  stepHistory,
+				VisualDiff:   visualDiff,
 				GuideOnly:    guideOnly,
 			})
 			totalMs += stepMs
@@ -1219,7 +1552,20 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			return "empty_action", totalMs, modelUsed, errors.New("empty_action_from_planner")
 		}
 
+		allEls := make([]protocol.UIElement, 0, len(obs.UIElements)+len(obs.OCRElements))
+		allEls = append(allEls, obs.UIElements...)
+		allEls = append(allEls, obs.OCRElements...)
+
+		var healNote, valErr string
+		act, healNote, valErr = normalizePlannedGUIAction(act, allEls)
+		if healNote != "" {
+			s.RecordTrace("action_healed", healNote, map[string]any{"step": step})
+		}
+		s.setRunning(&goal, strPtr(formatHumanStepStatus(step, maxSteps, act)))
+		s.PushSessionAndHUD()
+
 		actName, _ := act["action"].(string)
+		observedStr, _ := act["observed"].(string)
 		if actName == "done" {
 			summary, _ := act["summary"].(string)
 			if strings.TrimSpace(summary) == "" {
@@ -1228,6 +1574,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			if executedSteps == 1 && !snap.Working.DryRun && !lastWasHighRisk && !guideOnly && lastSingleAction != nil {
 				s.saveSingleStepSkill(obs.FrontmostApp, goal, lastSingleAction, osCtx.IsSecure, snap.Working.DryRun)
 			}
+			completedCleanly = true
 			return summary, totalMs, modelUsed, nil
 		}
 
@@ -1252,10 +1599,21 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			labelStr, _ := act["label"].(string)
 			summary, _ := act["summary"].(string)
 			summary = strings.TrimSpace(summary)
+			completedCleanly = true
 			if summary != "" && summary != strings.TrimSpace(labelStr) {
 				return fmt.Sprintf("annotate: %v (%s)", act["label"], summary), totalMs, modelUsed, nil
 			}
 			return fmt.Sprintf("annotate: %v", act["label"]), totalMs, modelUsed, nil
+		}
+
+		if valErr != "" {
+			s.RecordTrace("action_validation_rejected", valErr, map[string]any{"step": step, "action": actName})
+			prevFrameHash = currHash
+			prevFrontApp = obs.FrontmostApp
+			lastActName = actName
+			stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=%s id=%v ids=%v x=%v y=%v text=%v op=%v ok=false detail=%s",
+				step, observedStr, actName, act["id"], act["ids"], act["x"], act["y"], act["text"], act["op"], valErr))
+			continue
 		}
 
 		outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, act, step, maxSteps)
@@ -1266,16 +1624,22 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 			return "repeat_breaker_tripped: " + outcome.repeatSig, totalMs, modelUsed, nil
 		}
 		if outcome.dryRunPreviewed {
+			completedCleanly = true
 			return fmt.Sprintf("dry_run_preview(%s): %s", actName, outcome.repeatSig), totalMs, modelUsed, nil
 		}
 		if outcome.highRiskCancelled {
 			return "cancelled_high_risk", totalMs, modelUsed, nil
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "cancelled", totalMs, modelUsed, ctxErr
+		}
 
 		stepOK := outcome.stepOK
 		stepDetail := outcome.stepDetail
 
-		if !stepOK && s.hasHostConn() && s.Router.VisualReady() {
+		if !stepOK && strings.Contains(stepDetail, "stale_observation") {
+			stepDetail += " [WINDOW_RESIZED_OR_MOVED: 窗口尺寸或焦点已更新，下一步将直接基于新窗口尺寸重新截图观察]"
+		} else if !stepOK && s.hasHostConn() && s.Router.VisualReady() {
 			if rx, hasX := extractFloat(act["x"]); hasX {
 				if ry, hasY := extractFloat(act["y"]); hasY {
 					if roiResp, rErr := s.HostRPC(ctx, map[string]any{
@@ -1314,6 +1678,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 						roiOCRJSON, _ := json.Marshal(roiOCR)
 						if retryAct, rvms, rModel, rerr := s.Router.StreamVisualActionWithModel(ctx, modelclient.VisualRequest{
 							Goal:          goal + " (2x Retina ROI retry)",
+							PriorGoal:     inheritedPriorGoal,
 							RawUtterance:  rawUtterance,
 							FrontmostApp:  roiObs.FrontmostApp,
 							WindowTitle:   roiObs.WindowTitle,
@@ -1329,23 +1694,33 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 							if rModel != "" {
 								modelUsed = rModel
 							}
-							retryOut := s.guardAndExecuteGUIStep(ctx, epoch, goal, roiObs, retryAct, step, maxSteps)
-							if retryOut.highRiskArmed {
-								lastWasHighRisk = true
+							allRoiEls := make([]protocol.UIElement, 0, len(roiObs.UIElements)+len(roiObs.OCRElements))
+							allRoiEls = append(allRoiEls, roiObs.UIElements...)
+							allRoiEls = append(allRoiEls, roiObs.OCRElements...)
+							retryAct, _, retryValErr := normalizePlannedGUIAction(retryAct, allRoiEls)
+							if retryValErr != "" {
+								stepDetail = retryValErr
+							} else {
+								retryOut := s.guardAndExecuteGUIStep(ctx, epoch, goal, roiObs, retryAct, step, maxSteps)
+								if retryOut.highRiskArmed {
+									lastWasHighRisk = true
+								}
+								if retryOut.repeatTripped {
+									return "repeat_breaker_tripped: " + retryOut.repeatSig, totalMs, modelUsed, nil
+								}
+								if retryOut.dryRunPreviewed {
+									completedCleanly = true
+									return fmt.Sprintf("dry_run_preview(%v): %s", retryAct["action"], retryOut.repeatSig), totalMs, modelUsed, nil
+								}
+								if retryOut.highRiskCancelled {
+									return "cancelled_high_risk", totalMs, modelUsed, nil
+								}
+								act = retryAct
+								actName, _ = act["action"].(string)
+								observedStr, _ = act["observed"].(string)
+								stepOK = retryOut.stepOK
+								stepDetail = retryOut.stepDetail
 							}
-							if retryOut.repeatTripped {
-								return "repeat_breaker_tripped: " + retryOut.repeatSig, totalMs, modelUsed, nil
-							}
-							if retryOut.dryRunPreviewed {
-								return fmt.Sprintf("dry_run_preview(%v): %s", retryAct["action"], retryOut.repeatSig), totalMs, modelUsed, nil
-							}
-							if retryOut.highRiskCancelled {
-								return "cancelled_high_risk", totalMs, modelUsed, nil
-							}
-							act = retryAct
-							actName, _ = act["action"].(string)
-							stepOK = retryOut.stepOK
-							stepDetail = retryOut.stepDetail
 						}
 					}
 				}
@@ -1354,10 +1729,11 @@ func (s *Server) runMultiStepGUILoopWithUtterance(ctx context.Context, epoch uin
 
 		prevFrameHash = currHash
 		prevFrontApp = obs.FrontmostApp
+		lastActName = actName
 		executedSteps++
 		lastSingleAction = act
-		stepHistory = append(stepHistory, fmt.Sprintf("step %d: action=%s id=%v ids=%v x=%v y=%v text=%v op=%v ok=%v detail=%s",
-			step, actName, act["id"], act["ids"], act["x"], act["y"], act["text"], act["op"], stepOK, stepDetail))
+		stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=%s id=%v ids=%v x=%v y=%v text=%v op=%v ok=%v detail=%s",
+			step, observedStr, actName, act["id"], act["ids"], act["x"], act["y"], act["text"], act["op"], stepOK, stepDetail))
 	}
 
 	if executedSteps == 1 && !snap.Working.DryRun && !lastWasHighRisk && !guideOnly && lastSingleAction != nil {
@@ -1445,7 +1821,7 @@ func (s *Server) guardAndExecuteGUIStep(
 		}
 	}
 
-	s.setRunning(&goal, strPtr(fmt.Sprintf("step %d/%d: %s", step, maxSteps, actName)))
+	s.setRunning(&goal, strPtr(formatHumanStepStatus(step, maxSteps, act)))
 	s.PushSessionAndHUD()
 
 	if actName == "browser_control" {
@@ -1473,6 +1849,11 @@ func (s *Server) guardAndExecuteGUIStep(
 	}
 
 	if s.hasHostConn() {
+		if isMutatingReActAction(act) {
+			if _, has := act["wait_settle"]; !has {
+				act["wait_settle"] = true
+			}
+		}
 		execResp := s.dispatchExecute(ctx, sessionEpoch, "", duplex.ClassifySpeculativeTier(act), act)
 		if execResp == nil {
 			out.stepOK = false
@@ -1679,6 +2060,8 @@ func (s *Server) dispatchExecute(ctx context.Context, epoch uint64, txID, tier s
 	rpcTimeout := 4 * time.Second
 	if actName, _ := action["action"].(string); actName == "click_sequence" {
 		rpcTimeout = 8 * time.Second
+	} else if actName == "wait" {
+		rpcTimeout = 6 * time.Second
 	}
 	resp, err := s.HostRPC(ctx, msg, rpcTimeout)
 	if err != nil {
@@ -1839,6 +2222,7 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	if body.Reason == "" {
 		body.Reason = "http_stop"
 	}
+	s.cancelActiveGUILoop(body.Reason, true)
 	ep := s.Kernel.BumpEpoch(body.Reason)
 	_ = s.sendWS(map[string]any{"type": "abort_execution", "epoch": ep})
 	s.setRunning(nil, nil)
@@ -2249,6 +2633,7 @@ func (s *Server) handleSessionReset(w http.ResponseWriter, r *http.Request) {
 		ClearSkills      bool `json:"clear_skills"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	s.cancelActiveGUILoop("http_session_reset", true)
 	s.Kernel.ResetMemory(body.ClearPreferences)
 	if body.ClearSkills {
 		s.Fastpath.DeleteSkill("", "")
