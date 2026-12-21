@@ -296,9 +296,9 @@ func TestNormalizePlannedGUIActionAndDefaultWaitSettle(t *testing.T) {
 		case 1:
 			out = `{"observed":"首页加载","prev_ok":true,"action":"click_id","id":0,"x":500,"y":500}`
 		case 2:
-			out = `{"observed":"需要点目标","prev_ok":false,"action":"click","x":120,"y":80}`
+			out = `{"observed":"需要点目标","prev_ok":true,"action":"click","x":120,"y":80}`
 		case 3:
-			out = `{"observed":"再试一次","prev_ok":false,"action":"click","x":130,"y":90}`
+			out = `{"observed":"再试一次","prev_ok":true,"action":"click","x":130,"y":90}`
 		case 4:
 			out = `{"observed":"像素无变化，改用open_url","prev_ok":false,"action":"open_url","url":"https://www.bilibili.com"}`
 		default:
@@ -596,5 +596,207 @@ func TestV351L0FallthroughCompoundGuardAndHumanHUDStatus(t *testing.T) {
 	}
 	if !sawOpenURL {
 		t.Fatalf("expected Case B ReAct loop to execute open_url, got %v", executedActions)
+	}
+}
+
+func TestDeviationSelfCorrectionDeadzoneCrosshairAndSetSlider(t *testing.T) {
+	var mu sync.Mutex
+	type vlmReq struct {
+		textPrompt string
+		imageURLs  []string
+	}
+	var vlmReqs []vlmReq
+	var observeReqs []map[string]any
+	var executedActions []map[string]any
+	var stepIdx int
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+
+		var req vlmReq
+		for _, m := range payload.Messages {
+			if m.Role != "user" {
+				continue
+			}
+			if arr, ok := m.Content.([]any); ok {
+				for _, item := range arr {
+					part, _ := item.(map[string]any)
+					if part["type"] == "text" {
+						req.textPrompt, _ = part["text"].(string)
+					} else if part["type"] == "image_url" {
+						if iu, ok := part["image_url"].(map[string]any); ok {
+							if u, _ := iu["url"].(string); u != "" {
+								req.imageURLs = append(req.imageURLs, u)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		mu.Lock()
+		stepIdx++
+		cur := stepIdx
+		vlmReqs = append(vlmReqs, req)
+		mu.Unlock()
+
+		var out string
+		switch cur {
+		case 1:
+			out = `{"observed":"正在播放视频","prev_ok":true,"action":"click","x":500,"y":822,"step_badge":"尝试点击进度条50%"}`
+		case 2:
+			out = `{"observed":"点中了清晰度菜单，未跳转","prev_ok":false,"action":"click","x":492,"y":820,"step_badge":"微调尝试点击"}`
+		case 3:
+			out = `{"observed":"死区拦截，改用set_slider在按钮上方轨道调节50%","prev_ok":false,"action":"set_slider","x1":110,"x2":677,"y":800,"percent":50,"step_badge":"调节进度至50%"}`
+		default:
+			out = `{"observed":"视频进度已显示 10:02 / 20:04","prev_ok":true,"action":"done","summary":"已把视频进度调至50% (10:02 / 20:04)"}`
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockVLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockVLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 100 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	uiEls := []map[string]any{
+		{"id": 66, "source": "ax", "role": "button", "text": "播放/暂停", "x": 119, "y": 822, "w": 32, "h": 28},
+		{"id": 67, "source": "ax", "role": "button", "text": "清晰度", "x": 500, "y": 822, "w": 48, "h": 28},
+	}
+
+	var frameCounter int
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				mu.Lock()
+				frameCounter++
+				fc := frameCounter
+				observeReqs = append(observeReqs, msg)
+				mu.Unlock()
+				// Dynamic changing screenshot every step (simulates live video playback where screen_pixels_changed=true)
+				imgB64 := base64.StdEncoding.EncodeToString([]byte("video-frame-" + string(rune('0'+fc))))
+				roiB64 := ""
+				if _, hasROI := msg["roi_focus"]; hasROI {
+					roiB64 = base64.StdEncoding.EncodeToString([]byte("roi-2x-patch-" + string(rune('0'+fc))))
+				}
+				timeText := "02:10 / 20:04"
+				if fc >= 4 {
+					timeText = "10:02 / 20:04"
+				}
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": fc,
+					"frontmost_app":     "Google Chrome",
+					"frontmost_pid":     303,
+					"active_url":        "https://www.bilibili.com/video/BV1xx411c7mD",
+					"screenshot_b64":    imgB64,
+					"roi_b64":           roiB64,
+					"ui_elements":       uiEls,
+					"ocr_elements":      []map[string]any{{"id": 0, "source": "ocr", "role": "text", "text": timeText}},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				mu.Lock()
+				executedActions = append(executedActions, act)
+				mu.Unlock()
+				res := map[string]any{"ok": true}
+				if act["action"] == "set_slider" {
+					res["x"] = float64(394)
+					res["y"] = float64(800)
+					res["detail"] = "set_slider 50% -> (394, 800)"
+				}
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     res,
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	detail, _, _, loopErr := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "把视频进度调到50%", "把视频进度调到50%", false, 8)
+	if loopErr != nil || !strings.Contains(detail, "10:02") {
+		t.Fatalf("expected clean completion containing 10:02, got detail=%q err=%v", detail, loopErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Step 2 click(492,820) MUST be blocked by deadzone -> only 2 Host execute_action RPCs (step 1 click + step 3 set_slider)
+	if len(executedActions) != 2 {
+		t.Fatalf("expected exactly 2 Host execute_action RPCs (step 2 deadzone blocked), got %d: %v", len(executedActions), executedActions)
+	}
+	if executedActions[0]["action"] != "click" || executedActions[1]["action"] != "set_slider" {
+		t.Fatalf("expected [click, set_slider], got %v", executedActions)
+	}
+	if ws, _ := executedActions[1]["wait_settle"].(bool); !ws {
+		t.Fatalf("expected set_slider to inject wait_settle=true")
+	}
+
+	// Step 2 observe_request must carry last_action_xy=[500,822] and roi_focus=[500,822]
+	if len(observeReqs) < 3 {
+		t.Fatalf("expected at least 3 observe_requests, got %d", len(observeReqs))
+	}
+	lastXY, _ := observeReqs[1]["last_action_xy"].([]any)
+	roiXY, _ := observeReqs[1]["roi_focus"].([]any)
+	if len(lastXY) != 2 || lastXY[0] != float64(500) || lastXY[1] != float64(822) || len(roiXY) != 2 || roiXY[0] != float64(500) || roiXY[1] != float64(822) {
+		t.Fatalf("expected step 2 observe_request last_action_xy=[500,822] & roi_focus=[500,822], got last=%v roi=%v", lastXY, roiXY)
+	}
+
+	// Step 2 VLM request must receive 2 image_urls (main screenshot + 2x ROI) and hit_ui feedback in step_history
+	if len(vlmReqs) < 4 {
+		t.Fatalf("expected 4 VLM requests, got %d", len(vlmReqs))
+	}
+	if len(vlmReqs[1].imageURLs) != 2 {
+		t.Fatalf("expected step 2 VLM request to attach 2 image_urls (main + 2x ROI), got %d", len(vlmReqs[1].imageURLs))
+	}
+	if !strings.Contains(vlmReqs[1].textPrompt, `hit_ui=#67 button \"清晰度\" at (500,822)`) {
+		t.Fatalf("expected step 2 step_history to report hit_ui collision on #67, got:\n%s", vlmReqs[1].textPrompt)
+	}
+
+	// Step 3 VLM request must include [DEVIATION DETECTED and banned_failed_coords=[(500,822)] even though screen_pixels_changed=true
+	if !strings.Contains(vlmReqs[2].textPrompt, "screen_pixels_changed=true") {
+		t.Fatalf("expected dynamic video frame to report screen_pixels_changed=true in step 3, got:\n%s", vlmReqs[2].textPrompt)
+	}
+	if !strings.Contains(vlmReqs[2].textPrompt, "[DEVIATION DETECTED") || !strings.Contains(vlmReqs[2].textPrompt, "banned_failed_coords=[(500,822)]") {
+		t.Fatalf("expected step 3 prompt to include [DEVIATION DETECTED and banned_failed_coords=[(500,822)], got:\n%s", vlmReqs[2].textPrompt)
 	}
 }

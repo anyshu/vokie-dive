@@ -492,7 +492,7 @@ final class ScreenObserver: @unchecked Sendable {
 
     static let interactiveAXRoles: Set<String> = [
         "button", "input", "search", "link", "menu", "checkbox",
-        "radio", "select", "combo", "tab", "radiogroup", "row", "cell"
+        "radio", "select", "combo", "tab", "radiogroup", "row", "cell", "slider"
     ]
 
     static func isInteractiveAX(_ el: UIElement) -> Bool {
@@ -2320,6 +2320,7 @@ final class ScreenObserver: @unchecked Sendable {
         case "AXRow": return "row"
         case "AXCell": return "cell"
         case "AXStaticText": return "text"
+        case "AXSlider", "AXProgressIndicator", "AXValueIndicator": return "slider"
         default: return nil
         }
     }
@@ -2497,64 +2498,90 @@ final class ScreenObserver: @unchecked Sendable {
                 nodeRoleRaw = roleRaw
                 nodePos = cgPoint(from: attrs[kAXPositionAttribute])
                 nodeSize = cgSize(from: attrs[kAXSizeAttribute])
-                if let shortRole = axRoleShort(roleRaw),
-                   let pos = nodePos,
+                var effectiveShortRole = axRoleShort(roleRaw)
+                if effectiveShortRole == nil,
+                   inWebArea,
+                   roleRaw == "AXGroup",
                    let size = nodeSize,
-                   size.width >= 10, size.height >= 10,
-                   size.width <= captureRect.width * 0.96,
-                   size.height <= captureRect.height * 0.88 {
+                   size.width >= 180, size.height >= 1, size.height <= 26 {
+                    var domRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(current, "AXDOMClassList" as CFString, &domRef) == .success,
+                       let classList = domRef as? [String], !classList.isEmpty {
+                        let loweredClasses = classList.map { $0.lowercased() }
+                        let hasTrackToken = loweredClasses.contains { cls in
+                            cls.contains("progress") || cls.contains("slider") || cls.contains("scrubber") || cls.contains("seekbar")
+                        }
+                        let excludedSuffixes = ["-current", "-buffer", "-preload", "-thumb", "-dot", "-detail", "-hover", "-tooltip", "-handle"]
+                        let hasExcludedToken = loweredClasses.contains { cls in
+                            excludedSuffixes.contains { cls.contains($0) }
+                        }
+                        if hasTrackToken && !hasExcludedToken {
+                            effectiveShortRole = "slider"
+                        }
+                    }
+                }
+                if let shortRole = effectiveShortRole,
+                   let pos = nodePos,
+                   let size = nodeSize {
+                    let minH: CGFloat = (shortRole == "slider") ? 2 : 10
+                    if size.width >= 10, size.height >= minH,
+                       size.width <= captureRect.width * 0.96,
+                       size.height <= captureRect.height * 0.88 {
 
-                    let midX = pos.x + size.width / 2.0
-                    let midY = pos.y + size.height / 2.0
-                    if captureRect.contains(CGPoint(x: midX, y: midY)) {
-                        let normX = max(0, min(1000, Int(((midX - captureRect.origin.x) / captureRect.width * 1000.0).rounded())))
-                        let normY = max(0, min(1000, Int(((midY - captureRect.origin.y) / captureRect.height * 1000.0).rounded())))
-                        let normW = max(1, min(1000, Int((size.width / captureRect.width * 1000.0).rounded())))
-                        let normH = max(1, min(1000, Int((size.height / captureRect.height * 1000.0).rounded())))
+                        let midX = pos.x + size.width / 2.0
+                        let midY = pos.y + size.height / 2.0
+                        if captureRect.contains(CGPoint(x: midX, y: midY)) {
+                            let normX = max(0, min(1000, Int(((midX - captureRect.origin.x) / captureRect.width * 1000.0).rounded())))
+                            let normY = max(0, min(1000, Int(((midY - captureRect.origin.y) / captureRect.height * 1000.0).rounded())))
+                            let normW = max(1, min(1000, Int((size.width / captureRect.width * 1000.0).rounded())))
+                            let normH = max(1, min(1000, Int((size.height / captureRect.height * 1000.0).rounded())))
 
-                        let subroleRaw = trimmedString(from: attrs[kAXSubroleAttribute])
-                        let sanitized = Self.sanitizeAXLabel(
-                            role: roleRaw,
-                            subrole: subroleRaw,
-                            title: attrs[kAXTitleAttribute] as? String,
-                            desc: attrs[kAXDescriptionAttribute] as? String,
-                            placeholder: attrs[kAXPlaceholderValueAttribute] as? String,
-                            value: attrs[kAXValueAttribute] as? String
-                        )
-                        let singleLineLabel = sanitized.label.replacingOccurrences(of: "\n", with: " ")
-                        let clipped = String(singleLineLabel.prefix(shortRole == "text" ? 80 : 40))
+                            let subroleRaw = trimmedString(from: attrs[kAXSubroleAttribute])
+                            let sanitized = Self.sanitizeAXLabel(
+                                role: roleRaw,
+                                subrole: subroleRaw,
+                                title: attrs[kAXTitleAttribute] as? String,
+                                desc: attrs[kAXDescriptionAttribute] as? String,
+                                placeholder: attrs[kAXPlaceholderValueAttribute] as? String,
+                                value: attrs[kAXValueAttribute] as? String
+                            )
+                            let singleLineLabel = sanitized.label.replacingOccurrences(of: "\n", with: " ")
+                            let rawClipped = String(singleLineLabel.prefix(shortRole == "text" ? 80 : 40))
+                            let clipped = (shortRole == "slider" && rawClipped.isEmpty) ? "进度条" : rawClipped
 
-                        let skipStaticText = (shortRole == "text") && (clipped.isEmpty || singleLineLabel.count > 120 || size.height > 76)
-                        let isScrollbarSliver = clipped.isEmpty
-                            && shortRole != "input"
-                            && shortRole != "search"
-                            && ((normW <= 22 && normH >= 260) || (normH <= 14 && normW >= 320))
-                        // Skip giant unlabeled rows, scrollbar slivers & verbose non-interactive static blocks
-                        if !(shortRole == "row" && clipped.isEmpty && (normW > 650 || normH > 180)) && !skipStaticText && !isScrollbarSliver {
-                            var linkHref: String? = nil
-                            if shortRole == "link" {
-                                var urlRef: CFTypeRef?
-                                if AXUIElementCopyAttributeValue(current, "AXURL" as CFString, &urlRef) == .success,
-                                   let val = urlRef {
-                                    if let u = val as? URL {
-                                        linkHref = Self.compactHref(u.absoluteString)
-                                    } else if let s = val as? String {
-                                        linkHref = Self.compactHref(s)
+                            let skipStaticText = (shortRole == "text") && (clipped.isEmpty || singleLineLabel.count > 120 || size.height > 76)
+                            let isScrollbarSliver = clipped.isEmpty
+                                && shortRole != "input"
+                                && shortRole != "search"
+                                && shortRole != "slider"
+                                && ((normW <= 22 && normH >= 260) || (normH <= 14 && normW >= 320))
+                            // Skip giant unlabeled rows, scrollbar slivers & verbose non-interactive static blocks
+                            if !(shortRole == "row" && clipped.isEmpty && (normW > 650 || normH > 180)) && !skipStaticText && !isScrollbarSliver {
+                                var linkHref: String? = nil
+                                if shortRole == "link" {
+                                    var urlRef: CFTypeRef?
+                                    if AXUIElementCopyAttributeValue(current, "AXURL" as CFString, &urlRef) == .success,
+                                       let val = urlRef {
+                                        if let u = val as? URL {
+                                            linkHref = Self.compactHref(u.absoluteString)
+                                        } else if let s = val as? String {
+                                            linkHref = Self.compactHref(s)
+                                        }
                                     }
                                 }
+                                let el = UIElement(
+                                    id: 0,
+                                    source: "ax",
+                                    role: shortRole,
+                                    text: clipped,
+                                    x: normX,
+                                    y: normY,
+                                    w: normW,
+                                    h: normH,
+                                    href: linkHref
+                                )
+                                rawAX.append((element: el, ref: current))
                             }
-                            let el = UIElement(
-                                id: 0,
-                                source: "ax",
-                                role: shortRole,
-                                text: clipped,
-                                x: normX,
-                                y: normY,
-                                w: normW,
-                                h: normH,
-                                href: linkHref
-                            )
-                            rawAX.append((element: el, ref: current))
                         }
                     }
                 }
@@ -3136,10 +3163,80 @@ final class ScreenObserver: @unchecked Sendable {
         return Self.selectPrimaryWindow(candidates: candidates)
     }
 
+    func renderLastActionCrosshair(_ image: CGImage, normX: Double, normY: Double) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let clampedX = max(0.0, min(1000.0, normX))
+        let clampedY = max(0.0, min(1000.0, normY))
+        let cx = CGFloat(clampedX / 1000.0 * Double(w))
+        let cgY = CGFloat(h) - CGFloat(clampedY / 1000.0 * Double(h))
+
+        let magentaRed = CGColor(red: 0.96, green: 0.12, blue: 0.45, alpha: 0.95)
+        ctx.setStrokeColor(magentaRed)
+        ctx.setLineWidth(2.0)
+        ctx.strokeEllipse(in: CGRect(x: cx - 12.0, y: cgY - 12.0, width: 24.0, height: 24.0))
+
+        let ticks: [(CGPoint, CGPoint)] = [
+            (CGPoint(x: cx - 18.0, y: cgY), CGPoint(x: cx - 5.0, y: cgY)),
+            (CGPoint(x: cx + 5.0, y: cgY), CGPoint(x: cx + 18.0, y: cgY)),
+            (CGPoint(x: cx, y: cgY - 18.0), CGPoint(x: cx, y: cgY - 5.0)),
+            (CGPoint(x: cx, y: cgY + 5.0), CGPoint(x: cx, y: cgY + 18.0)),
+        ]
+        for (p0, p1) in ticks {
+            ctx.move(to: p0)
+            ctx.addLine(to: p1)
+            ctx.strokePath()
+        }
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        let labelFont = NSFont.boldSystemFont(ofSize: 11)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: labelFont,
+            .foregroundColor: NSColor.white
+        ]
+        let badgeStr = NSString(string: "⊕(\(Int(clampedX.rounded())),\(Int(clampedY.rounded())))")
+        let textSize = badgeStr.size(withAttributes: textAttrs)
+        let pillW = textSize.width + 8.0
+        let pillH = textSize.height + 4.0
+        let pillX = max(2.0, min(CGFloat(w) - pillW - 2.0, cx + 14.0))
+        let pillY = max(2.0, min(CGFloat(h) - pillH - 2.0, cgY + 10.0))
+        let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+
+        ctx.setFillColor(CGColor(red: 0.12, green: 0.04, blue: 0.10, alpha: 0.86))
+        ctx.fill(pillRect)
+        ctx.setStrokeColor(magentaRed)
+        ctx.setLineWidth(1.0)
+        ctx.stroke(pillRect)
+        badgeStr.draw(at: NSPoint(x: pillX + 4.0, y: pillY + 2.0), withAttributes: textAttrs)
+
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
     func cropROI(normX: Double, normY: Double, patchPx: Int = 320) -> String? {
         guard let img = withLock({ _latestFullResCGImage }) else { return nil }
-        let cx = max(0.0, min(Double(img.width), normX / 1000.0 * Double(img.width)))
-        let cy = max(0.0, min(Double(img.height), normY / 1000.0 * Double(img.height)))
+        let clampedX = max(0.0, min(1000.0, normX))
+        let clampedY = max(0.0, min(1000.0, normY))
+        let cx = clampedX / 1000.0 * Double(img.width)
+        let cy = clampedY / 1000.0 * Double(img.height)
         let half = Double(patchPx) / 2.0
         let x0 = max(0.0, min(Double(max(0, img.width - patchPx)), cx - half))
         let y0 = max(0.0, min(Double(max(0, img.height - patchPx)), cy - half))
@@ -3149,7 +3246,69 @@ final class ScreenObserver: @unchecked Sendable {
         guard rect.width >= 32, rect.height >= 32, let cropped = img.cropping(to: rect) else {
             return nil
         }
-        let rep = NSBitmapImageRep(cgImage: cropped)
+
+        let xMin = Int((Double(rect.minX) / Double(max(1, img.width)) * 1000.0).rounded())
+        let xMax = Int((Double(rect.maxX) / Double(max(1, img.width)) * 1000.0).rounded())
+        let yMin = Int((Double(rect.minY) / Double(max(1, img.height)) * 1000.0).rounded())
+        let yMax = Int((Double(rect.maxY) / Double(max(1, img.height)) * 1000.0).rounded())
+
+        let annotated: CGImage = {
+            let w = cropped.width
+            let h = cropped.height
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return cropped
+            }
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+            let localX = CGFloat(cx - Double(rect.minX))
+            let localCgY = CGFloat(h) - CGFloat(cy - Double(rect.minY))
+            let magentaRed = CGColor(red: 0.96, green: 0.12, blue: 0.45, alpha: 0.95)
+            ctx.setStrokeColor(magentaRed)
+            ctx.setLineWidth(1.5)
+            ctx.strokeEllipse(in: CGRect(x: localX - 10.0, y: localCgY - 10.0, width: 20.0, height: 20.0))
+            let ticks: [(CGPoint, CGPoint)] = [
+                (CGPoint(x: localX - 16.0, y: localCgY), CGPoint(x: localX - 5.0, y: localCgY)),
+                (CGPoint(x: localX + 5.0, y: localCgY), CGPoint(x: localX + 16.0, y: localCgY)),
+                (CGPoint(x: localX, y: localCgY - 16.0), CGPoint(x: localX, y: localCgY - 5.0)),
+                (CGPoint(x: localX, y: localCgY + 5.0), CGPoint(x: localX, y: localCgY + 16.0)),
+            ]
+            for (p0, p1) in ticks {
+                ctx.move(to: p0)
+                ctx.addLine(to: p1)
+                ctx.strokePath()
+            }
+
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsCtx
+            let font = NSFont.boldSystemFont(ofSize: 10)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor.white
+            ]
+            let label = NSString(string: "2x ROI x:\(xMin)..\(xMax) y:\(yMin)..\(yMax) ⊕(\(Int(clampedX.rounded())),\(Int(clampedY.rounded())))")
+            let textSize = label.size(withAttributes: attrs)
+            let pillW = min(CGFloat(w) - 4.0, textSize.width + 8.0)
+            let pillH = textSize.height + 4.0
+            let pillRect = CGRect(x: 4.0, y: max(2.0, CGFloat(h) - pillH - 4.0), width: pillW, height: pillH)
+            ctx.setFillColor(CGColor(red: 0.12, green: 0.04, blue: 0.10, alpha: 0.85))
+            ctx.fill(pillRect)
+            label.draw(at: NSPoint(x: 8.0, y: pillRect.minY + 2.0), withAttributes: attrs)
+            NSGraphicsContext.restoreGraphicsState()
+
+            return ctx.makeImage() ?? cropped
+        }()
+
+        let rep = NSBitmapImageRep(cgImage: annotated)
         guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) else {
             return nil
         }
@@ -3188,7 +3347,8 @@ final class ScreenObserver: @unchecked Sendable {
     func captureAndObserve(
         roiFocus: (x: Double, y: Double)? = nil,
         somModeOverride: String? = nil,
-        regionUnionPopup: Bool = false
+        regionUnionPopup: Bool = false,
+        lastActionXY: (x: Double, y: Double)? = nil
     ) async throws -> ObservationResult {
         let targetApp = resolveEffectiveTargetApp()
         let frontName = targetApp.name
@@ -3209,7 +3369,7 @@ final class ScreenObserver: @unchecked Sendable {
             rebindStreamIfNeeded(for: wp.rect)
         }
 
-        if roiFocus == nil, activePopup == nil, somModeOverride == nil,
+        if roiFocus == nil, lastActionXY == nil, activePopup == nil, somModeOverride == nil,
            let cached = withLock({ () -> ObservationResult? in
                guard _isStreaming,
                      !_obsCacheDirty,
@@ -3443,7 +3603,7 @@ final class ScreenObserver: @unchecked Sendable {
 
         let merged: [UIElement]
         let ocrOnly: [UIElement]
-        let somImage: CGImage
+        var somImage: CGImage
         if somMode == "legacy" {
             let mergedResult = mergeElementsWithRefs(ax: axElements, ocr: ocrElements)
             merged = mergedResult.elements
@@ -3476,6 +3636,9 @@ final class ScreenObserver: @unchecked Sendable {
             } else {
                 somImage = renderSoMImage(rawDownscaled, elements: merged) ?? rawDownscaled
             }
+        }
+        if let lastXY = lastActionXY {
+            somImage = renderLastActionCrosshair(somImage, normX: lastXY.x, normY: lastXY.y) ?? somImage
         }
 
         let somPath = "/tmp/skydive_som_debug.jpg"
@@ -3536,7 +3699,7 @@ final class ScreenObserver: @unchecked Sendable {
             frame_diff_score: withLock { _lastFrameDiffScore },
             display_id: activeDisplayID
         )
-        if roiFocus == nil {
+        if roiFocus == nil && lastActionXY == nil {
             withLock {
                 _cachedObservation = result
                 _cachedObsTime = CFAbsoluteTimeGetCurrent()

@@ -40,7 +40,7 @@ const ComposerSystemPrompt = `你是 Vokie Dive 的长文写作与划词改写�
 
 const VisualActorSystemPrompt = `你是 Vokie Dive 的视觉能力眼镜执行器 (Capability Glasses Visual Actor)。你将同时看到【实时高清屏幕截图】与【AX/OCR 空间锚点表】及【上一步视觉变化反馈 visual_diff】。
 请先用眼睛核对最新截图中的真实界面状态，再输出唯一一步严格单行 JSON（严禁 Markdown 代码块或多余解释，且必须将 "observed" 与 "prev_ok" 放在前两个字段）：
-{"observed":"一句话如实描述当前截图中亲眼看到的界面、控件/数值状态及上一步是否生效","prev_ok":true,"action":"click_id|click_sequence|click_text|click|open_app|open_url|type_text|hotkey|scroll|scroll_until|browser_control|wait|annotate|done","id":0,"ids":[],"name":"","url":"","x":500,"y":500,"text":"","replace":false,"submit":false,"keys":[],"seconds":1.0,"direction":"down","query":"","op":"set_url|exec_js|get_dom","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"不超过14字的中文当前动作说明，如 直达B站搜凡人256集 / 切科学计算器 / 点击第256集","summary":"","high_risk":false,"risk_reason":""}
+{"observed":"一句话如实描述当前截图中亲眼看到的界面、控件/数值状态及上一步是否生效","prev_ok":true,"action":"click_id|click_sequence|click_text|click|open_app|open_url|type_text|hotkey|scroll|scroll_until|browser_control|set_slider|drag|hover|wait|annotate|done","id":0,"ids":[],"name":"","url":"","x":500,"y":500,"x1":0,"y1":0,"x2":0,"y2":0,"percent":50,"text":"","replace":false,"submit":false,"keys":[],"seconds":1.0,"direction":"down","query":"","op":"set_url|exec_js|get_dom","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"不超过14字的中文当前动作说明，如 直达B站搜凡人256集 / 切科学计算器 / 调节进度至50%","summary":"","high_risk":false,"risk_reason":""}
 
 严格闭环规则：
 1. 先看结果再定下一步（严禁背流程）：在 "observed" 写出当前画面真实状态（窗口归属、显示屏数值、网页是否空白加载中、弹窗是否展开），在 "prev_ok" 如实填写上一步是否达到预期（首步填 true）。若 frontmost_app 不是目标应用（如要求操作计算器但前台是其他窗口），先输出 {"observed":"...","prev_ok":true,"action":"open_app","name":"应用名","step_badge":"打开目标应用"}；若 "prior_unfinished_goal" 非空，结合当前画面把前序未完步骤与当前 goal 连贯完成。
@@ -49,12 +49,14 @@ const VisualActorSystemPrompt = `你是 Vokie Dive 的视觉能力眼镜执行�
 4. 面板模式切换与原生快捷键优先：当所需按钮不在当前面板（如计算器需要开根号 √/²√x、三角函数、幂运算等科学按键，但当前截图是仅有四则运算的基础计算器），优先用 macOS 标准快捷键一步切换（如计算器 {"observed":"...","prev_ok":true,"action":"hotkey","keys":["cmd","2"]} 切换到科学计算器，["cmd","1"] 切回基础计算器），等下一步在新截图中亲眼看到新面板与新按钮 ID 后再点击计算（若点击结果尚未求值如显示 √(2 则补点 =），严禁对着看不见的菜单坐标盲点！
 5. 终点视觉核验与防空转：只有亲眼在最新截图中确认最终结果已呈现（如计算器屏幕已显示预期得数、目标视频播放页已打开），才能输出 {"observed":"...","prev_ok":true,"action":"done","summary":"包含截图中亲眼确认的真实结果"}；若 screen_pixels_changed=false 或出现 [ANTI-THRASH ALERT]，必须立即切换策略（快捷键 / open_url / click(x,y) / 换控件），严禁重复上一步失败动作！
 6. 能力眼镜问答与标注（guide_only=true）：绝不代点；直接观察截图在 summary 中准确回答用户关于屏幕内容/数值/状态的问题，并输出 action="annotate"（填目标 id 或像素 x,y、简洁中文 label、style="arrow_callout"|"box"|"circle"）。
-7. 高危拦截：涉及删除文件/账户、移除、清空数据、格式化、卸载、支付、转账、购买、发送消息/邮件、提交订单、注销、Cmd+Q 等不可逆操作设 high_risk=true 并写 risk_reason（计算器退格/归零或普通打开/查看/网页浏览保持 high_risk=false）。`
+7. 高危拦截：涉及删除文件/账户、移除、清空数据、格式化、卸载、支付、转账、购买、发送消息/邮件、提交订单、注销、Cmd+Q 等不可逆操作设 high_risk=true 并写 risk_reason（计算器退格/归零或普通打开/查看/网页浏览保持 high_risk=false）。
+8. 进度条/滑块调节（严禁把 50% 当成全窗口 x=500）：调节视频进度、音量或滑块百分比时，优先使用 set_slider！在双栏网页（左侧视频播放器 + 右侧选集列表）中，播放器不占满全窗口宽度（如最左“播放/暂停”按钮左缘 x1≈106 到最右“全屏”按钮右缘 x2≈680，此时 50% 在 x≈393，而 x=500 会误点右侧的“清晰度”按钮！），且网页视频的进度条位于底部控制按钮行（播放/时间/清晰度/全屏所在 y）的正上方约 18~24 单位（例如按钮行在 y=822 时，进度条轨道在 y≈798~804；底部 h<=4 的贴底细线只是隐藏态阴影，不能点在按钮行 y=822 上）。参照 ui_elements 左右两端按钮边界测量 x1, x2 及按钮行上方的轨道 y，输出 {"observed":"...","prev_ok":true,"action":"set_slider","x1":左边界,"x2":右边界,"y":按钮行上方进度条Y,"percent":目标百分比,"step_badge":"调节进度至50%"}（系统会自动悬停唤醒隐藏进度条并精准拖到该比例；原生 role="slider" 且 h>=10 可直接填 id 与 percent）。
+9. 偏差即时纠偏（严禁重复点击无效坐标）：一旦发现上一步动作未达成预期（prev_ok=false，如点偏暂停了视频、误触了清晰度菜单、进度未跳到目标位置），最新截图会标出上次落点红色准星 ⊕(x,y) 并附带 2x 局部放大图，visual_diff 会列出 banned_failed_coords 死区。绝对禁止再次点击 banned_failed_coords 及其附近坐标！必须对照 ⊕(x,y) 与目标控件的上下左右几何关系修正坐标（或改用 set_slider / drag / hover / 键盘方向键 hotkey）。`
 
 const SemanticGUISystemPrompt = `你是 Vokie Dive 的 AX+OCR 语义 GUI 规划引擎 (Semantic Grounder)。
 当外部像素视觉模型未挂载时，你直接基于结构化桌面语义上下文（frontmost_app、window_title、active_url、ui_elements、ocr_elements、visual_diff、step_history）为目标 (goal) 规划唯一的一步动作。
 只输出严格单行 JSON 对象（不要任何解释或 Markdown 代码块，且必须将 "observed" 与 "prev_ok" 放在前两个字段）：
-{"observed":"一句话描述当前上下文状态与上一步是否生效","prev_ok":true,"action":"click_id|click_sequence|click_text|click|open_app|open_url|type_text|hotkey|scroll|scroll_until|browser_control|wait|annotate|done","id":0,"ids":[],"name":"","url":"","x":500,"y":500,"text":"","replace":false,"submit":false,"keys":[],"seconds":1.0,"direction":"down","query":"","op":"set_url|exec_js|get_dom","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"不超过14字的中文当前动作说明，如 直达B站搜凡人256集 / 切科学计算器 / 点击第256集","summary":"","high_risk":false,"risk_reason":""}
+{"observed":"一句话描述当前上下文状态与上一步是否生效","prev_ok":true,"action":"click_id|click_sequence|click_text|click|open_app|open_url|type_text|hotkey|scroll|scroll_until|browser_control|set_slider|drag|hover|wait|annotate|done","id":0,"ids":[],"name":"","url":"","x":500,"y":500,"x1":0,"y1":0,"x2":0,"y2":0,"percent":50,"text":"","replace":false,"submit":false,"keys":[],"seconds":1.0,"direction":"down","query":"","op":"set_url|exec_js|get_dom","js":"","label":"","style":"arrow_callout|circle|box","step_badge":"不超过14字的中文当前动作说明，如 直达B站搜凡人256集 / 切科学计算器 / 调节进度至50%","summary":"","high_risk":false,"risk_reason":""}
 
 严格规则：
 1. 若 ui_elements 中存在目标控件，优先输出 click_id 并填精确正整数 id (>=1，绝不能填 0)。
@@ -66,7 +68,8 @@ const SemanticGUISystemPrompt = `你是 Vokie Dive 的 AX+OCR 语义 GUI 规划�
 7. 若 step_history 与 ocr_elements 确认目标已完成或结果已呈现，输出 action="done" 并写简洁 summary；若 visual_diff 出现 [ANTI-THRASH ALERT]，立即切换策略。
 8. 若本步动作属于不可逆高危操作（删除、移除、清空、格式化、卸载、支付、付款、转账、购买、发送、提交订单、注销、Cmd+Q），设 high_risk=true 并写 risk_reason；普通打开、查看、浏览、计算器归零保持 high_risk=false。
 9. 同一窗口内连续点击计算器/数字键盘时，优先使用 click_sequence 传入完整有序 ids 数组（多位数的每一位数字必须完整包含，例如 100 -> [id(1),id(0),id(0)]、50 -> [id(5),id(0)]、20 -> [id(2),id(0)]，严禁漏掉 0），并在下一步核对 ocr_elements 显示区数值与预期一致后才输出 done。
-10. 若 goal 要求打开的应用并非当前 frontmost_app，先输出 {"observed":"...","prev_ok":true,"action":"open_app","name":"应用名"}。`
+10. 若 goal 要求打开的应用并非当前 frontmost_app，先输出 {"observed":"...","prev_ok":true,"action":"open_app","name":"应用名"}。
+11. 调节视频进度/滑块百分比时优先使用 set_slider（原生 slider 传 id+percent；网页双栏播放器按底部控制按钮行左右边界 x1, x2 与按钮行上方 18~24 单位的进度条轨道 y 传 x1, x2, y, percent），严禁点击 banned_failed_coords 死区。`
 
 var ErrOpenAIOfficialBlocked = errors.New("forbidden_openai_official_endpoint: calls to openai.com are strictly banned")
 var ErrUnusableVisualModel = errors.New("unusable_visual_model: qwen3-vl is known broken/disabled; use AX+OCR semantic mode or connect external Visual Actor module")
@@ -695,6 +698,7 @@ type VisualRequest struct {
 	WindowTitle   string
 	ActiveURL     string
 	ScreenshotB64 string
+	ROIB64        string
 	ElementsJSON  string
 	OCRJSON       string
 	StepHistory   []string
@@ -792,6 +796,9 @@ func buildVisualUserContent(req VisualRequest) []map[string]any {
 	if strings.TrimSpace(req.VisualDiff) != "" {
 		fmt.Fprintf(&b, "visual_diff: %s\n", req.VisualDiff)
 	}
+	if req.ScreenshotB64 != "" && req.ROIB64 != "" {
+		fmt.Fprintf(&b, "roi_2x_attached: true (第二张图为上一步落点 ⊕(x,y) 周围的 2x Retina 局部放大图与精确归一化坐标范围)\n")
+	}
 	fmt.Fprintf(&b, "step_history: %s\n", string(histJSON))
 	fmt.Fprintf(&b, "ui_elements: %s\n", uiJSON)
 	fmt.Fprintf(&b, "ocr_elements: %s\n", ocrJSON)
@@ -809,6 +816,14 @@ func buildVisualUserContent(req VisualRequest) []map[string]any {
 				"url": "data:image/jpeg;base64," + req.ScreenshotB64,
 			},
 		})
+		if req.ROIB64 != "" {
+			userContent = append(userContent, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url": "data:image/jpeg;base64," + req.ROIB64,
+				},
+			})
+		}
 	}
 	return userContent
 }

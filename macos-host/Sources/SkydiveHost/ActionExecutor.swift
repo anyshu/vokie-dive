@@ -486,6 +486,7 @@ final class ActionExecutor {
             || action == "click"
             || action == "right_click"
             || action == "drag"
+            || action == "set_slider"
             || (action == "type_text" && hasTargetID)
         )
         if requiresFreshObservation && (actionDict["allow_stale"] as? Bool) != true {
@@ -568,6 +569,15 @@ final class ActionExecutor {
             let x2 = numberValue(actionDict["x2"]) ?? 500.0
             let y2 = numberValue(actionDict["y2"]) ?? 500.0
             result = await dragNormalized(x1: x1, y1: y1, x2: x2, y2: y2, waitSettle: waitSettle)
+
+        case "set_slider":
+            let targetID = numberValue(actionDict["id"]).map { Int($0) }
+            let x1 = actionDict["x1"] != nil ? numberValue(actionDict["x1"]) : nil
+            let x2 = actionDict["x2"] != nil ? numberValue(actionDict["x2"]) : nil
+            let y = actionDict["y"] != nil ? numberValue(actionDict["y"]) : nil
+            let percent = actionDict["percent"] != nil ? numberValue(actionDict["percent"]) : nil
+            let ratio = actionDict["ratio"] != nil ? numberValue(actionDict["ratio"]) : nil
+            result = await setSlider(targetID: targetID, x1: x1, x2: x2, y: y, percent: percent, ratio: ratio, waitSettle: waitSettle)
 
         case "annotate":
             let targetID = numberValue(actionDict["id"]).map { Int($0) }
@@ -657,7 +667,7 @@ final class ActionExecutor {
 
         let mutatingActions: Set<String> = [
             "open_app", "open_url", "click", "click_id", "click_sequence", "click_text",
-            "hover", "right_click", "drag", "type_text", "hotkey",
+            "hover", "right_click", "drag", "set_slider", "type_text", "hotkey",
             "scroll", "scroll_until", "system_volume", "window_tile", "ax_select_range"
         ]
         if mutatingActions.contains(action) {
@@ -1249,6 +1259,170 @@ final class ActionExecutor {
         var out: [String: Any] = ["ok": true, "detail": "dragged (\(Int(x1)),\(Int(y1)))->(\(Int(x2)),\(Int(y2)))"]
         if waitSettle {
             out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 150, maxWaitMs: 650)
+        }
+        return out
+    }
+
+    static func computeSliderTargetNormalized(
+        percent: Double?,
+        ratio: Double?,
+        element: UIElement?,
+        x1: Double?,
+        x2: Double?,
+        y: Double?
+    ) -> (x: Double, y: Double, xLeft: Double, xRight: Double, fraction: Double)? {
+        let fraction: Double
+        if let p = percent {
+            fraction = max(0.0, min(1.0, p / 100.0))
+        } else if let r = ratio {
+            fraction = max(0.0, min(1.0, r > 1.0 ? r / 100.0 : r))
+        } else {
+            return nil
+        }
+
+        let xLeft: Double
+        let xRight: Double
+        let targetY: Double
+        if let lx = x1, let rx = x2, let ty = y, rx > lx + 10.0 {
+            xLeft = max(0.0, min(1000.0, lx))
+            xRight = max(0.0, min(1000.0, rx))
+            targetY = max(0.0, min(1000.0, ty))
+        } else if let el = element, el.w >= 15 {
+            xLeft = max(0.0, Double(el.x) - Double(el.w) / 2.0)
+            xRight = min(1000.0, Double(el.x) + Double(el.w) / 2.0)
+            targetY = (y != nil) ? max(0.0, min(1000.0, y!)) : Double(el.y)
+        } else {
+            return nil
+        }
+
+        let targetX = xLeft + (xRight - xLeft) * fraction
+        return (targetX, targetY, xLeft, xRight, fraction)
+    }
+
+    private func setSlider(
+        targetID: Int?,
+        x1: Double?,
+        x2: Double?,
+        y: Double?,
+        percent: Double?,
+        ratio: Double?,
+        waitSettle: Bool
+    ) async -> [String: Any] {
+        let gen = currentCancelGen()
+        if isCancelled(since: gen) {
+            return abortedResult()
+        }
+        if !(await waitWhileSoftHeld(since: gen)) {
+            return abortedResult()
+        }
+        let el = targetID.flatMap { ScreenObserver.shared.latestElement(for: $0) }
+
+        // Path A: Native AXSlider direct value write
+        if let tid = targetID, let axRef = ScreenObserver.shared.latestAXRef(for: tid) {
+            AXUIElementSetMessagingTimeout(axRef, 0.25)
+            var roleRef: CFTypeRef?
+            var minRef: CFTypeRef?
+            var maxRef: CFTypeRef?
+            var isSettable = DarwinBoolean(false)
+            if AXUIElementCopyAttributeValue(axRef, kAXRoleAttribute as CFString, &roleRef) == .success,
+               (roleRef as? String) == "AXSlider",
+               AXUIElementIsAttributeSettable(axRef, kAXValueAttribute as CFString, &isSettable) == .success,
+               isSettable.boolValue,
+               AXUIElementCopyAttributeValue(axRef, kAXMinValueAttribute as CFString, &minRef) == .success,
+               AXUIElementCopyAttributeValue(axRef, kAXMaxValueAttribute as CFString, &maxRef) == .success,
+               let minVal = (minRef as? NSNumber)?.doubleValue,
+               let maxVal = (maxRef as? NSNumber)?.doubleValue,
+               maxVal > minVal {
+                let frac: Double
+                if let p = percent {
+                    frac = max(0.0, min(1.0, p / 100.0))
+                } else if let r = ratio {
+                    frac = max(0.0, min(1.0, r > 1.0 ? r / 100.0 : r))
+                } else {
+                    return ["ok": false, "error": "set_slider requires percent or ratio"]
+                }
+                let targetVal = minVal + (maxVal - minVal) * frac
+                if AXUIElementSetAttributeValue(axRef, kAXValueAttribute as CFString, NSNumber(value: targetVal)) == .success {
+                    if let el = el {
+                        let pt = normalizedToScreenPoint(x: Double(el.x), y: Double(el.y))
+                        let capRect = ScreenObserver.shared.latestCaptureRect
+                        await MainActor.run {
+                            OverlayHUD.shared.flashElementBox(el, captureRect: capRect, isWarning: false, duration: 0.25)
+                            OverlayHUD.shared.updateCursorPill(at: pt, label: "调节滑块 \(Int((frac * 100).rounded()))%")
+                        }
+                    }
+                    var out: [String: Any] = [
+                        "ok": true,
+                        "detail": "ax_set_slider \(Int((frac * 100).rounded()))% (#\(tid))",
+                        "x": el?.x ?? 500,
+                        "y": el?.y ?? 500
+                    ]
+                    if waitSettle {
+                        out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 140, maxWaitMs: 500)
+                    }
+                    return out
+                }
+            }
+        }
+
+        // Path B: Hover-wakeup + press-drag scrub
+        guard let geom = Self.computeSliderTargetNormalized(
+            percent: percent,
+            ratio: ratio,
+            element: el,
+            x1: x1,
+            x2: x2,
+            y: y
+        ) else {
+            return ["ok": false, "error": "set_slider requires valid slider id or (x1, x2, y) with percent"]
+        }
+
+        let wakePt = normalizedToScreenPoint(x: geom.x, y: max(0.0, geom.y - 18.0))
+        if !(await glideCursor(to: wakePt, durationMs: 35, pillText: "唤醒进度条", cancelGen: gen)) {
+            return abortedResult()
+        }
+        let src = makeAIEventSource()
+        let preHoverPt = normalizedToScreenPoint(x: max(geom.xLeft, geom.x - 6.0), y: geom.y)
+        postAIEvent(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: preHoverPt, mouseButton: .left))
+        try? await Task.sleep(nanoseconds: 230_000_000)
+        if isCancelled(since: gen) {
+            return abortedResult()
+        }
+        let holdOK = await waitWhileSoftHeld(since: gen)
+        if !holdOK {
+            return abortedResult()
+        }
+
+        let pt = normalizedToScreenPoint(x: geom.x, y: geom.y)
+        let pctInt = Int((geom.fraction * 100.0).rounded())
+        if !(await glideCursor(to: pt, durationMs: 30, pillText: "调节进度 \(pctInt)%", cancelGen: gen)) {
+            return abortedResult()
+        }
+        let startPt = normalizedToScreenPoint(x: max(geom.xLeft, geom.x - 3.0), y: geom.y)
+        setMouseDown(true)
+        postAIEvent(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: startPt, mouseButton: .left))
+        try? await Task.sleep(nanoseconds: 28_000_000)
+        if isCancelled(since: gen) {
+            releaseDraggedMouseIfNeeded(at: startPt, source: src)
+            return abortedResult()
+        }
+        postAIEvent(CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left))
+        try? await Task.sleep(nanoseconds: 28_000_000)
+        if isCancelled(since: gen) {
+            releaseDraggedMouseIfNeeded(at: pt, source: src)
+            return abortedResult()
+        }
+        postAIEvent(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left))
+        setMouseDown(false)
+
+        var out: [String: Any] = [
+            "ok": true,
+            "detail": "set_slider \(pctInt)% -> (\(Int(geom.x.rounded())), \(Int(geom.y.rounded()))) [track \(Int(geom.xLeft.rounded()))..\(Int(geom.xRight.rounded()))]",
+            "x": Int(geom.x.rounded()),
+            "y": Int(geom.y.rounded())
+        ]
+        if waitSettle {
+            out["settled"] = await ScreenObserver.shared.waitForScreenSettle(minWaitMs: 180, maxWaitMs: 650)
         }
         return out
     }
@@ -2068,7 +2242,7 @@ final class ActionExecutor {
             frontApp.activate(options: [])
         }
 
-        let liveFocus = ScreenObserver.shared.probeFocusedElementContext(includeHumanCursor: false)
+        var liveFocus = ScreenObserver.shared.probeFocusedElementContext(includeHumanCursor: false)
         var effectiveWriteMode = writeMode
         if effectiveWriteMode == "auto" {
             if liveFocus.is_editable && !liveFocus.is_single_line && targetID == nil && replaceExplicit != true {
@@ -2248,6 +2422,7 @@ final class ActionExecutor {
 
         // TRAP-4 fix: skip clicking geometric center of AXTextArea when appending into already focused editable area
         let skipCenterClick = (effectiveWriteMode == "append" && liveFocus.is_editable)
+        var clickedSingleLineInput = false
         if let tid = targetID, !skipCenterClick {
             var effectiveTID = tid
             if let el = ScreenObserver.shared.latestElement(for: tid),
@@ -2272,10 +2447,12 @@ final class ActionExecutor {
                     ]
                 }
             }
-            if replaceExplicit == nil && effectiveWriteMode != "append",
-               let el = ScreenObserver.shared.latestElement(for: effectiveTID),
-               (el.role == "search" || (el.role == "input" && submit)) {
-                shouldReplace = true
+            if let el = ScreenObserver.shared.latestElement(for: effectiveTID),
+               (el.role == "search" || (el.role == "input" && el.h <= 80)) {
+                clickedSingleLineInput = true
+                if replaceExplicit == nil && effectiveWriteMode != "append" && (el.role == "search" || submit) {
+                    shouldReplace = true
+                }
             }
             let clickRes = await clickByID(effectiveTID, count: 1, waitSettle: false, cancelGen: gen)
             if (clickRes["ok"] as? Bool) != true {
@@ -2285,6 +2462,7 @@ final class ActionExecutor {
                 return abortedResult()
             }
             try? await Task.sleep(nanoseconds: 45_000_000)
+            liveFocus = ScreenObserver.shared.probeFocusedElementContext(includeHumanCursor: false)
             // TRAP-2 fix: re-check focused element security AFTER clickByID shifts focus!
             ScreenObserver.shared.invalidateSecureCache()
             if ScreenObserver.shared.focusedElementIsSecure() {
@@ -2305,8 +2483,10 @@ final class ActionExecutor {
 
         // CRITICAL-2 fix: strictly ban Cmd+A on multiline documents!
         let allowCmdA = Self.shouldAllowCmdA(
-            writeMode: effectiveWriteMode,
-            isSingleLine: liveFocus.is_single_line,
+            writeMode: (effectiveWriteMode == "auto" && shouldReplace && (liveFocus.is_single_line || clickedSingleLineInput))
+                ? "replace_field"
+                : effectiveWriteMode,
+            isSingleLine: liveFocus.is_single_line || clickedSingleLineInput,
             targetIsSecure: actualSecure
         )
         if shouldReplace && allowCmdA {

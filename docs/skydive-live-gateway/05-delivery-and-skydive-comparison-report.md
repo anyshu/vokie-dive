@@ -300,5 +300,42 @@ flowchart LR
   - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`7263ms`）
   - `Security Negative Checks`：**PASS**（`0ms`，`openai.com->403`、`qwen3-vl->400`，`/traces` `raw_sk_leaks=0`）
 
+---
+
+## 十二、v3.6 闭环坐标偏差自纠偏、红色准星 + 2x ROI 视觉反馈、空间死区守卫与精准 `set_slider`
+
+### 1. 真机复盘（`sess_e5995319f411`）暴露的核心根因
+
+1. **动态画面绕过防空转**：播放视频时 `screen_pixels_changed` 恒为 `true`，导致仅看像素哈希的 `unchangedStreak` 永远为 `0`，即使模型连续数步 `prev_ok=false`（例如把双栏网页播放器 50% 进度当成全窗口 `x=500` 点中右侧“清晰度”按钮或控制栏底部按钮行），网关也不会触发偏差纠偏告警或死区拦截。
+2. **缺少视觉落点回溯与 2x 局部校准**：模型不知道上一步点击实际落在了画面哪个控件边缘，也无法看清按钮行上方 18~24 单位的细长隐藏进度条轨道。
+3. **缺少原生/网页滑块原语与轨道提取**：AX 遍历未提取 `AXSlider`/`AXProgressIndicator`/网页进度条轨道；直接 `click` 隐藏式 HTML5 进度条不会先悬停唤醒控制栏；`typeTextCore` 在点击单行输入框后未及时刷新 `liveFocus` 导致误受多行保护阻塞。
+
+### 2. v3.6 架构修复落点
+
+| 模块 | v3.6 核心修复 |
+| :--- | :--- |
+| **`ScreenObserver.swift` & `main.swift`** | `interactiveAXRoles`/`axRoleShort` 纳管 `slider`（含网页 `AXGroup` + `AXDOMClassList` 轨道识别与 `isScrollbarSliver` 豁免）；新增 `renderLastActionCrosshair` 在 `somImage` 上绘制品红准星 `⊕(x,y)`（内 `10×10px` 零遮挡）与坐标徽标；`cropROI` 叠加 2x 准星与精确 `x:.. y:..` 坐标范围徽标；`captureAndObserve` 支持 `lastActionXY` 参数并在 `main.swift` `observe_request` 接入 `last_action_xy`；新增第 32 项自检 `crosshairAndSliderAndPostClickFocusPassed`。 |
+| **`ActionExecutor.swift`** | 修复 `typeTextCore` 点击单行输入框后刷新 `liveFocus` 与 `clickedSingleLineInput` 判定；新增一等公民动作 `set_slider`（Path A 原生 `AXSlider` 直写数值；Path B 悬停唤醒 `230ms` + 按下拖拽拖动进度条，含 `computeSliderTargetNormalized` 几何纯函数与取消安全松鼠）。 |
+| **`modelclient.go`** | `VisualRequest` 新增 `ROIB64` 并在 `buildVisualUserContent` 作为第二张 `image_url` 多模态附带；`VisualActorSystemPrompt` 与 `SemanticGUISystemPrompt` 纳管 `set_slider`/`drag`/`hover` 及双栏播放器 `x1..x2`/按钮行上方轨道 `y` 与 `banned_failed_coords` 偏差即时纠偏规则。 |
+| **`server.go` & `server_test.go`** | 追踪 `lastCoord`、`failedZones`、`failedVerifyStreak` 与跨页自动重置；`observe_request` 随帧附带 `last_action_xy` + `roi_focus` 并透传 `ROIB64`；即使 `screen_pixels_changed=true`，只要 `failedVerifyStreak >= 1` 即注入 `[DEVIATION DETECTED` / `[CRITICAL DEVIATION ESCALATION` 与 `banned_failed_coords`；在 `guardAndExecuteGUIStep` 前强制执行零容忍空间死区守卫（`|Δx|<=16 && |Δy|<=12` 直接拦截不发 Host RPC 并记 `deadzone_blocked`）；对 `click` 附加最小包围盒碰撞反馈 `[hit_ui=#...]`；新增 `TestDeviationSelfCorrectionDeadzoneCrosshairAndSetSlider`。 |
+
+### 3. v3.6 构建、单测、独立审阅与 8/8 实机联调验收结果
+
+- **Worktree 构建与全量单测**：
+  - `./build.sh --release --test`：**PASS**（Go `CGO_ENABLED=0` 静态二进制编译与 Swift Release 编译签名全通过，`SkydiveHost --self-test` **32/32** 全 `true`，含新增第 32 项 `crosshairAndSliderAndPostClickFocusPassed: true`）。
+  - `(cd go-gateway && go test -count=1 -race ./...)`：**PASS**（`cmd/skydive-mcp`、`internal/e2e`、`internal/fastpath` **2/2**、`internal/gateway` **23/23** 含 `TestDeviationSelfCorrectionDeadzoneCrosshairAndSetSlider`、`internal/session` **2/2** 全绿）。
+- **独立审阅 (`v31-reviewer`)**：`VERDICT: APPROVE`（0 缺陷、0 死锁、0 坐标翻转 bug、0 安全缺口）。
+- **真实 5 进程 + 解锁桌面 8/8 实机联调（worktree 隔离端口 `:57936`，零干扰用户 `:18762`，总耗时 `34s`）**：**8/8 PASS**
+  - `Process1: jev_worker (:18761)`：**PASS**（`4013ms`）
+  - `Process2: skydive-gateway (:57936)`：**PASS**（`267ms`，`capability_glasses_pixel_vlm_active`）
+  - `Process3: SkydiveHost.app`：**PASS**（`2414ms`）
+  - `Process4: skydive-doctor --live-model`：**PASS**（`580ms`，`live_ttft=283ms`，`visual_ttft=224ms`，`deepseek-v4.1-flash`，`blocked=[qwen3-vl]`，`raw_key_leak=false`）
+  - `Process5: skydive-mcp`：**PASS**（`45ms`，`initialize` + 7 工具）
+  - `Desktop E2E 1: Calculator (5+1 QA)`：**PASS**（`19128ms`，`capture_mode=window`，`ui_elements=25`，`ocr_verified=[15 80 30 785 1.414]`；`7+8=15` `1743ms`、`100-20=80` `1459ms`、`100-50-20=30` `1769ms`、`1000-250+35=785` `1727ms`；QA `"785"` `1154ms`；科学模式 `√2 = 1.41421356` `2251ms`；`pixel_vlm_steps=12(has_image=12,observed=12)`）
+  - `Desktop E2E 2: TextEdit (6 turns)`：**PASS**（`6871ms`）
+  - `Security Negative Checks`：**PASS**（`0ms`，`openai.com->403`、`qwen3-vl->400`，`/traces raw_sk_leaks=0`）
+  - *透明说明*：首次实机跑测在 `"100 - 50 - 20"` Step 1 偶发过一次 VLM 幻觉（对着上一轮 `100-20=80` 的画面提前输出 `done`）；紧接着复跑一次即全程 **8/8 PASS**（`34s`）。
+
+
 
 

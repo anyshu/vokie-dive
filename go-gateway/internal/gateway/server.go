@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -1243,6 +1244,21 @@ func normalizePlannedGUIAction(act map[string]any, allEls []protocol.UIElement) 
 		}
 	case "wait":
 		// Keep clean
+	case "set_slider":
+		idVal, hasID := extractFloat(act["id"])
+		if !hasID || int(idVal) <= 0 {
+			x1Val, hasX1 := extractFloat(act["x1"])
+			x2Val, hasX2 := extractFloat(act["x2"])
+			yVal, hasY := extractFloat(act["y"])
+			if !hasX1 || !hasX2 || !hasY || x2Val <= x1Val+10 || yVal < 0 || yVal > 1000 {
+				return act, "", "invalid set_slider: provide positive slider id or valid x1 < x2-10 and y"
+			}
+		}
+		_, hasPct := extractFloat(act["percent"])
+		_, hasRatio := extractFloat(act["ratio"])
+		if !hasPct && !hasRatio {
+			return act, "", "invalid set_slider: missing percent or ratio"
+		}
 	}
 	return act, "", ""
 }
@@ -1311,6 +1327,17 @@ func formatHumanStepStatus(step, maxSteps int, act map[string]any) string {
 			badge = "快捷键"
 		case "scroll", "scroll_until":
 			badge = "滚动"
+		case "set_slider":
+			if pct, ok := extractFloat(act["percent"]); ok {
+				badge = fmt.Sprintf("调节进度至 %.0f%%", pct)
+			} else if r, ok := extractFloat(act["ratio"]); ok {
+				if r <= 1.0 {
+					r *= 100.0
+				}
+				badge = fmt.Sprintf("调节进度至 %.0f%%", r)
+			} else {
+				badge = "调节滑块"
+			}
 		case "wait":
 			badge = "等待"
 		case "annotate":
@@ -1334,7 +1361,7 @@ func formatHumanStepStatus(step, maxSteps int, act map[string]any) string {
 func isMutatingReActAction(act map[string]any) bool {
 	actName := strings.TrimSpace(asString(act["action"]))
 	switch actName {
-	case "click", "click_id", "click_text", "click_sequence", "open_app", "open_url", "hotkey", "scroll", "scroll_until", "window_tile", "right_click", "drag":
+	case "click", "click_id", "click_text", "click_sequence", "open_app", "open_url", "hotkey", "scroll", "scroll_until", "set_slider", "window_tile", "right_click", "drag":
 		return true
 	case "type_text":
 		sub, _ := act["submit"].(bool)
@@ -1342,6 +1369,77 @@ func isMutatingReActAction(act map[string]any) bool {
 	default:
 		return false
 	}
+}
+
+type coordActionRecord struct {
+	action string
+	x, y   float64
+	step   int
+}
+
+type failedCoordZone struct {
+	x, y   float64
+	reason string
+}
+
+func extractCandidateCoord(act map[string]any) (float64, float64, bool) {
+	actName := strings.TrimSpace(asString(act["action"]))
+	switch actName {
+	case "click":
+		xVal, hasX := extractFloat(act["x"])
+		yVal, hasY := extractFloat(act["y"])
+		if hasX && hasY {
+			return xVal, yVal, true
+		}
+	case "set_slider":
+		idVal, hasID := extractFloat(act["id"])
+		if !hasID || int(idVal) <= 0 {
+			x1Val, hasX1 := extractFloat(act["x1"])
+			x2Val, hasX2 := extractFloat(act["x2"])
+			yVal, hasY := extractFloat(act["y"])
+			if hasX1 && hasX2 && hasY && x2Val > x1Val+10 {
+				var pct float64
+				if p, ok := extractFloat(act["percent"]); ok {
+					pct = p
+				} else if r, ok := extractFloat(act["ratio"]); ok {
+					if r <= 1.0 {
+						pct = r * 100.0
+					} else {
+						pct = r
+					}
+				} else {
+					return 0, 0, false
+				}
+				if pct < 0 {
+					pct = 0
+				} else if pct > 100 {
+					pct = 100
+				}
+				return x1Val + (x2Val-x1Val)*pct/100.0, yVal, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func findSmallestElementAt(elements []protocol.UIElement, x, y float64) *protocol.UIElement {
+	var best *protocol.UIElement
+	bestArea := math.MaxFloat64
+	for i := range elements {
+		el := &elements[i]
+		halfW := math.Max(10.0, float64(el.W)/2.0)
+		halfH := math.Max(10.0, float64(el.H)/2.0)
+		if math.Abs(x-float64(el.X)) <= halfW && math.Abs(y-float64(el.Y)) <= halfH {
+			w := math.Max(1.0, float64(el.W))
+			h := math.Max(1.0, float64(el.H))
+			area := w * h
+			if area < bestArea {
+				bestArea = area
+				best = el
+			}
+		}
+	}
+	return best
 }
 
 func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epoch uint64, goal, rawUtterance string, guideOnly bool, maxSteps int) (detail string, totalMs int64, modelUsed string, err error) {
@@ -1392,8 +1490,12 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 	var lastWasHighRisk bool
 	var prevFrameHash uint64
 	var prevFrontApp string
+	var prevActiveURL string
 	unchangedStreak := 0
 	lastActName := ""
+	var lastCoord *coordActionRecord
+	var failedZones []failedCoordZone
+	var failedVerifyStreak int
 
 	for step := 1; step <= maxSteps; step++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1408,12 +1510,17 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 		// Observe latest screen state
 		var obs protocol.ObservationResponse
 		if s.hasHostConn() {
-			obsResp, obsErr := s.HostRPC(ctx, map[string]any{
+			obsReq := map[string]any{
 				"type":               "observe_request",
 				"epoch":              epoch,
 				"som_mode":           "clean",
 				"region_union_popup": true,
-			}, 4*time.Second)
+			}
+			if lastCoord != nil {
+				obsReq["last_action_xy"] = []float64{lastCoord.x, lastCoord.y}
+				obsReq["roi_focus"] = []float64{lastCoord.x, lastCoord.y}
+			}
+			obsResp, obsErr := s.HostRPC(ctx, obsReq, 4*time.Second)
 			if obsErr != nil && ctx.Err() != nil {
 				return "cancelled", totalMs, modelUsed, ctx.Err()
 			}
@@ -1443,6 +1550,12 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 			obs.FrontmostPID = osCtx.FrontmostPID
 		}
 
+		if executedSteps > 0 && (obs.FrontmostApp != prevFrontApp || (obs.ActiveURL != "" && prevActiveURL != "" && obs.ActiveURL != prevActiveURL)) {
+			lastCoord = nil
+			failedZones = nil
+			failedVerifyStreak = 0
+		}
+
 		if s.Router == nil {
 			return "", 0, "", errors.New("model_router_unconfigured")
 		}
@@ -1450,6 +1563,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 		currHash := hashFrameB64(obs.ScreenshotB64)
 		visualDiff := ""
 		if executedSteps > 0 {
+			var diffParts []string
 			if prevFrameHash != 0 && currHash != 0 {
 				changed := currHash != prevFrameHash
 				if !changed && prevFrontApp == obs.FrontmostApp && lastActName != "wait" {
@@ -1457,12 +1571,28 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 				} else {
 					unchangedStreak = 0
 				}
-				visualDiff = fmt.Sprintf("screen_pixels_changed=%v, unchanged_streak=%d, prev_app=%s, curr_app=%s", changed, unchangedStreak, prevFrontApp, obs.FrontmostApp)
-				if unchangedStreak >= 2 {
-					visualDiff += " [ANTI-THRASH ALERT: 连续多步屏幕像素无变化，上一步动作未生效！严禁继续重复点击原位置！请基于当前截图改用快捷键 hotkey、open_url、带 replace+submit 的 type_text，或若页面空白加载中用 wait]"
-				}
+				diffParts = append(diffParts, fmt.Sprintf("screen_pixels_changed=%v, unchanged_streak=%d, prev_app=%s, curr_app=%s", changed, unchangedStreak, prevFrontApp, obs.FrontmostApp))
 			} else {
-				visualDiff = fmt.Sprintf("prev_app=%s, curr_app=%s", prevFrontApp, obs.FrontmostApp)
+				diffParts = append(diffParts, fmt.Sprintf("prev_app=%s, curr_app=%s", prevFrontApp, obs.FrontmostApp))
+			}
+			if failedVerifyStreak > 0 {
+				diffParts = append(diffParts, fmt.Sprintf("failed_verify_streak=%d", failedVerifyStreak))
+			}
+			if len(failedZones) > 0 {
+				var zStrs []string
+				for _, fz := range failedZones {
+					zStrs = append(zStrs, fmt.Sprintf("(%.0f,%.0f)", fz.x, fz.y))
+				}
+				diffParts = append(diffParts, "banned_failed_coords=["+strings.Join(zStrs, ",")+"]")
+			}
+			visualDiff = strings.Join(diffParts, ", ")
+			if unchangedStreak >= 2 {
+				visualDiff += " [ANTI-THRASH ALERT: 连续多步屏幕像素无变化，上一步动作未生效！严禁继续重复点击原位置！请基于当前截图改用快捷键 hotkey、open_url、带 replace+submit 的 type_text，或若页面空白加载中用 wait]"
+			}
+			if failedVerifyStreak == 1 {
+				visualDiff += " [DEVIATION DETECTED: 上一步动作产生执行偏差(prev_ok=false)！请对照截图中红色准星⊕与2x局部放大图校准坐标偏移，严禁点击 banned_failed_coords 死区；调节视频进度条请用 set_slider(x1,x2,y,percent)，注意进度条在底部按钮行上方约18-24单位且 x1..x2 仅为播放器宽度]"
+			} else if failedVerifyStreak >= 2 {
+				visualDiff += " [CRITICAL DEVIATION ESCALATION: 连续多步 prev_ok=false！严禁继续盲点近似坐标！必须立即大幅修正轨道坐标或切换策略（set_slider / hover唤醒控制栏 / drag / hotkey方向键 / browser_control）]"
 			}
 		}
 
@@ -1493,6 +1623,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 				WindowTitle:   obs.WindowTitle,
 				ActiveURL:     obs.ActiveURL,
 				ScreenshotB64: obs.ScreenshotB64,
+				ROIB64:        obs.ROIB64,
 				ElementsJSON:  string(elJSON),
 				OCRJSON:       string(ocrJSON),
 				StepHistory:   stepHistory,
@@ -1610,10 +1741,60 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 			s.RecordTrace("action_validation_rejected", valErr, map[string]any{"step": step, "action": actName})
 			prevFrameHash = currHash
 			prevFrontApp = obs.FrontmostApp
+			prevActiveURL = obs.ActiveURL
 			lastActName = actName
 			stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=%s id=%v ids=%v x=%v y=%v text=%v op=%v ok=false detail=%s",
 				step, observedStr, actName, act["id"], act["ids"], act["x"], act["y"], act["text"], act["op"], valErr))
 			continue
+		}
+
+		if prevOK, hasPrevOK := act["prev_ok"].(bool); executedSteps > 0 && hasPrevOK {
+			if !prevOK {
+				failedVerifyStreak++
+				if lastCoord != nil {
+					alreadyDead := false
+					for _, fz := range failedZones {
+						if math.Abs(lastCoord.x-fz.x) <= 6 && math.Abs(lastCoord.y-fz.y) <= 6 {
+							alreadyDead = true
+							break
+						}
+					}
+					if !alreadyDead {
+						failedZones = append(failedZones, failedCoordZone{x: lastCoord.x, y: lastCoord.y, reason: "prev_ok=false"})
+					}
+				}
+			} else {
+				failedVerifyStreak = 0
+			}
+		}
+
+		candX, candY, isPureCoord := extractCandidateCoord(act)
+		if isPureCoord {
+			var blockedZone *failedCoordZone
+			for i := range failedZones {
+				if math.Abs(candX-failedZones[i].x) <= 16 && math.Abs(candY-failedZones[i].y) <= 12 {
+					blockedZone = &failedZones[i]
+					break
+				}
+			}
+			if blockedZone != nil {
+				s.RecordTrace("deadzone_blocked", fmt.Sprintf("blocked (%.0f,%.0f) near failed zone (%.0f,%.0f)", candX, candY, blockedZone.x, blockedZone.y), map[string]any{
+					"step":   step,
+					"cand_x": candX,
+					"cand_y": candY,
+					"fz_x":   blockedZone.x,
+					"fz_y":   blockedZone.y,
+				})
+				lastCoord = &coordActionRecord{action: actName, x: blockedZone.x, y: blockedZone.y, step: step}
+				prevFrameHash = currHash
+				prevFrontApp = obs.FrontmostApp
+				prevActiveURL = obs.ActiveURL
+				lastActName = actName
+				executedSteps++
+				stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=%s x=%.0f y=%.0f ok=false detail=BLOCKED_FAILED_COORD: 坐标(%.0f,%.0f)落入已失败死区(%.0f,%.0f)附近，已拦截未发送给宿主！请对照红色准星⊕与2x局部放大图更换坐标或改用 set_slider/hover/hotkey",
+					step, observedStr, actName, candX, candY, candX, candY, blockedZone.x, blockedZone.y))
+				continue
+			}
 		}
 
 		outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, act, step, maxSteps)
@@ -1729,9 +1910,26 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 
 		prevFrameHash = currHash
 		prevFrontApp = obs.FrontmostApp
+		prevActiveURL = obs.ActiveURL
 		lastActName = actName
 		executedSteps++
 		lastSingleAction = act
+		if actName == "click" && stepOK {
+			if matchedEl := findSmallestElementAt(obs.UIElements, candX, candY); matchedEl != nil {
+				stepDetail += fmt.Sprintf(" [hit_ui=#%d %s %q at (%d,%d)]", matchedEl.ID, matchedEl.Role, matchedEl.Text, matchedEl.X, matchedEl.Y)
+			}
+		}
+		if actName == "click" || actName == "set_slider" {
+			lx, ly := candX, candY
+			if outcome.hasExecXY {
+				lx, ly = outcome.execX, outcome.execY
+			}
+			if isPureCoord || outcome.hasExecXY {
+				lastCoord = &coordActionRecord{action: actName, x: lx, y: ly, step: step}
+			}
+		} else if actName == "open_url" || actName == "open_app" || actName == "hotkey" || actName == "type_text" || actName == "wait" || actName == "scroll" {
+			lastCoord = nil
+		}
 		stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=%s id=%v ids=%v x=%v y=%v text=%v op=%v ok=%v detail=%s",
 			step, observedStr, actName, act["id"], act["ids"], act["x"], act["y"], act["text"], act["op"], stepOK, stepDetail))
 	}
@@ -1753,6 +1951,8 @@ type guardedStepOutcome struct {
 	dryRunPreviewed   bool
 	highRiskArmed     bool
 	highRiskCancelled bool
+	execX, execY      float64
+	hasExecXY         bool
 }
 
 func (s *Server) saveSingleStepSkill(app, goal string, act map[string]any, osSecure, dryRun bool) {
@@ -1866,6 +2066,13 @@ func (s *Server) guardAndExecuteGUIStep(
 				out.stepDetail = d
 			} else if eStr, _ := res["error"].(string); eStr != "" {
 				out.stepDetail = eStr
+			}
+			if rx, okX := extractFloat(res["x"]); okX {
+				if ry, okY := extractFloat(res["y"]); okY {
+					out.execX = rx
+					out.execY = ry
+					out.hasExecXY = true
+				}
 			}
 		}
 	}
@@ -2023,8 +2230,8 @@ func extractFloat(v any) (float64, bool) {
 }
 
 func buildActionSignature(act map[string]any) string {
-	return fmt.Sprintf("%v|id=%v|ids=%v|x=%v|y=%v|text=%v|keys=%v|op=%v|url=%v|q=%v",
-		act["action"], act["id"], act["ids"], act["x"], act["y"], act["text"], act["keys"], act["op"], act["url"], act["query"])
+	return fmt.Sprintf("%v|id=%v|ids=%v|x=%v|y=%v|x1=%v|x2=%v|pct=%v|text=%v|keys=%v|op=%v|url=%v|q=%v",
+		act["action"], act["id"], act["ids"], act["x"], act["y"], act["x1"], act["x2"], act["percent"], act["text"], act["keys"], act["op"], act["url"], act["query"])
 }
 
 func isSingleDigitClickID(act map[string]any, elements []protocol.UIElement) bool {

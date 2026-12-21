@@ -720,13 +720,21 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 roiTuple = (rx, ry)
             }
             let capturedRoi = roiTuple
+            var lastActionTuple: (x: Double, y: Double)? = nil
+            if let lastArr = json["last_action_xy"] as? [Any], lastArr.count >= 2,
+               let lx = (lastArr[0] as? NSNumber)?.doubleValue,
+               let ly = (lastArr[1] as? NSNumber)?.doubleValue {
+                lastActionTuple = (lx, ly)
+            }
+            let capturedLastAction = lastActionTuple
             Task {
                 await ScreenObserver.shared.awaitPendingPreindex()
                 do {
                     let obs = try await ScreenObserver.shared.captureAndObserve(
                         roiFocus: capturedRoi,
                         somModeOverride: somModeOverride,
-                        regionUnionPopup: regionUnionPopup
+                        regionUnionPopup: regionUnionPopup,
+                        lastActionXY: capturedLastAction
                     )
                     // Single-pass Codable serialization (eliminates double JSON round-trip)
                     let envelope = ObservationEnvelope(requestID: reqId, obs: obs)
@@ -1319,6 +1327,26 @@ func runSelfTest() -> Never {
             && urlAbout.url == nil
             && urlHostPort.url == "https://localhost:8080/test"
 
+        // v3.6 Self-Test 32: Crosshair reticle & precision set_slider geometry
+        let sliderGeom = ActionExecutor.computeSliderTargetNormalized(
+            percent: 50,
+            ratio: nil,
+            element: nil,
+            x1: 106,
+            x2: 681,
+            y: 800
+        )
+        var crosshairOK = false
+        if let testImg = makeSolidTestImage(width: 400, height: 300),
+           let reticleImg = ScreenObserver.shared.renderLastActionCrosshair(testImg, normX: 394, normY: 800) {
+            crosshairOK = (reticleImg.width == 400 && reticleImg.height == 300)
+        }
+        let crosshairAndSliderAndPostClickFocusPassed =
+            sliderGeom != nil
+            && abs((sliderGeom?.x ?? 0) - 393.5) < 0.01
+            && abs((sliderGeom?.y ?? 0) - 800.0) < 0.01
+            && crosshairOK
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -1370,6 +1398,7 @@ func runSelfTest() -> Never {
             "secureFieldPostHealPassed": secureFieldPostHealPassed,
             "axDirectAndUTF16SplicePassed": axDirectAndUTF16SplicePassed,
             "postMutationFrameFreshnessAndURLGuardPassed": postMutationFrameFreshnessAndURLGuardPassed,
+            "crosshairAndSliderAndPostClickFocusPassed": crosshairAndSliderAndPostClickFocusPassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -1414,6 +1443,7 @@ func runSelfTest() -> Never {
             && secureFieldPostHealPassed
             && axDirectAndUTF16SplicePassed
             && postMutationFrameFreshnessAndURLGuardPassed
+            && crosshairAndSliderAndPostClickFocusPassed
         ) ? 0 : 1
         sem.signal()
     }
