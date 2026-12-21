@@ -36,7 +36,79 @@ import (
 
 const MaxTraces = 200
 
-var reMidClauseRollback = regexp.MustCompile(`^(.*?)(?:…+|\.{2,}|,|，|\s)+(?:算了|别开|不要开|不对|换成)[^，,。!！]*?(打开.+)$`)
+var (
+	reMidClauseRollback = regexp.MustCompile(`^(.*?)(?:…+|\.{2,}|,|，|\s)+(?:算了|别开|不要开|不对|换成)[^，,。!！]*?(打开.+)$`)
+	reGoalNumbers       = regexp.MustCompile(`\d{2,}`)
+	reGoalQuoted        = regexp.MustCompile(`《([^》]+)》`)
+)
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func shouldRejectZeroStepPrematureDone(rawUtterance, goal string, obs protocol.ObservationResponse) (bool, string) {
+	src := firstNonEmptyStr(rawUtterance, goal)
+	if src == "" {
+		return false, ""
+	}
+	nums := reGoalNumbers.FindAllString(src, -1)
+	quotedMatches := reGoalQuoted.FindAllStringSubmatch(src, -1)
+	if len(nums) == 0 && len(quotedMatches) == 0 {
+		return false, ""
+	}
+
+	var screenParts []string
+	if t := strings.TrimSpace(obs.WindowTitle); t != "" {
+		screenParts = append(screenParts, t)
+	}
+	if u := strings.TrimSpace(obs.ActiveURL); u != "" {
+		screenParts = append(screenParts, u)
+	}
+	for _, el := range obs.OCRElements {
+		if txt := strings.TrimSpace(el.Text); txt != "" {
+			screenParts = append(screenParts, txt)
+		}
+	}
+	for _, el := range obs.UIElements {
+		if el.Role == "text" || el.Role == "input" || el.Role == "search" {
+			if txt := strings.TrimSpace(el.Text); txt != "" {
+				screenParts = append(screenParts, txt)
+			}
+		}
+	}
+
+	screenCorpus := strings.ToLower(strings.Join(screenParts, " "))
+	screenCorpusNoComma := strings.ReplaceAll(screenCorpus, ",", "")
+
+	for _, num := range nums {
+		n := strings.ToLower(strings.TrimSpace(num))
+		if n == "" {
+			continue
+		}
+		if !strings.Contains(screenCorpusNoComma, n) {
+			return true, num
+		}
+	}
+	for _, qm := range quotedMatches {
+		if len(qm) < 2 {
+			continue
+		}
+		title := strings.TrimSpace(qm[1])
+		titleLower := strings.ToLower(title)
+		if titleLower == "" {
+			continue
+		}
+		if !strings.Contains(screenCorpus, titleLower) {
+			return true, title
+		}
+	}
+	return false, ""
+}
 
 type TraceEvent struct {
 	Timestamp int64          `json:"timestamp"`
@@ -1496,6 +1568,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 	var lastCoord *coordActionRecord
 	var failedZones []failedCoordZone
 	var failedVerifyStreak int
+	zeroStepDoneRejected := false
 
 	for step := 1; step <= maxSteps; step++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1698,6 +1771,22 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 		actName, _ := act["action"].(string)
 		observedStr, _ := act["observed"].(string)
 		if actName == "done" {
+			if executedSteps == 0 && !guideOnly && !zeroStepDoneRejected {
+				if reject, missing := shouldRejectZeroStepPrematureDone(rawUtterance, goal, obs); reject {
+					zeroStepDoneRejected = true
+					s.RecordTrace("premature_done_rejected", fmt.Sprintf("missing_on_screen=%q", missing), map[string]any{
+						"step":              step,
+						"missing_on_screen": missing,
+					})
+					prevFrameHash = currHash
+					prevFrontApp = obs.FrontmostApp
+					prevActiveURL = obs.ActiveURL
+					lastActName = actName
+					stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=done ok=false detail=PREMATURE_DONE_REJECTED: 本轮尚未执行任何动作(step_history为空)，且屏幕实际文本中未见本轮目标关键内容%q（当前画面为上一轮残留状态），请先实际执行操作！",
+						step, observedStr, missing))
+					continue
+				}
+			}
 			summary, _ := act["summary"].(string)
 			if strings.TrimSpace(summary) == "" {
 				summary = "done"

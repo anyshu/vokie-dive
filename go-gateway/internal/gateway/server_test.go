@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"vokie-dive/go-gateway/internal/modelclient"
+	"vokie-dive/go-gateway/internal/protocol"
 )
 
 func TestConcurrentGUILoopPreemptionAndHandoff(t *testing.T) {
@@ -799,4 +800,267 @@ func TestDeviationSelfCorrectionDeadzoneCrosshairAndSetSlider(t *testing.T) {
 	if !strings.Contains(vlmReqs[2].textPrompt, "[DEVIATION DETECTED") || !strings.Contains(vlmReqs[2].textPrompt, "banned_failed_coords=[(500,822)]") {
 		t.Fatalf("expected step 3 prompt to include [DEVIATION DETECTED and banned_failed_coords=[(500,822)], got:\n%s", vlmReqs[2].textPrompt)
 	}
+}
+
+func TestRejectZeroStepPrematureDoneOnResidualScreen(t *testing.T) {
+	// Unit checks for Case 2 & Case 3
+	if reject, missing := shouldRejectZeroStepPrematureDone("100 - 50 - 20", "100 - 50 - 20", protocol.ObservationResponse{
+		FrontmostApp: "计算器",
+		OCRElements: []protocol.UIElement{
+			{Source: "ax", Role: "text", Text: "100-50-20"},
+			{Source: "ax", Role: "text", Text: "30"},
+		},
+	}); reject {
+		t.Fatalf("Case 2 expected reject=false when 100-50-20 and 30 are already on screen, got missing=%q", missing)
+	}
+
+	if reject, missing := shouldRejectZeroStepPrematureDone("打开《凡人修仙传》", "打开《凡人修仙传》", protocol.ObservationResponse{
+		FrontmostApp: "Google Chrome",
+		WindowTitle:  "哔哩哔哩",
+		OCRElements:  []protocol.UIElement{{Source: "ocr", Role: "text", Text: "首页"}},
+	}); !reject || missing != "凡人修仙传" {
+		t.Fatalf("Case 3 expected reject=true missing='凡人修仙传', got reject=%v missing=%q", reject, missing)
+	}
+
+	if reject, missing := shouldRejectZeroStepPrematureDone("打开《凡人修仙传》", "打开《凡人修仙传》", protocol.ObservationResponse{
+		FrontmostApp: "Google Chrome",
+		WindowTitle:  "凡人修仙传第1集-bilibili",
+		OCRElements:  nil,
+	}); reject {
+		t.Fatalf("Case 4 expected reject=false when WindowTitle contains title even with empty OCRElements, got missing=%q", missing)
+	}
+
+	// Integration checks with ReAct loop:
+	// - Case 1: "100 - 50 - 20" with residual ["100-20", "80"] -> Step 1 hallucinated done is rejected with PREMATURE_DONE_REJECTED("50"),
+	//   Step 2 runs click_sequence, Step 3 sees "30" and completes cleanly.
+	// - Case 2: "100 - 50 - 20" with ["100-50-20", "30"] already on screen -> Step 1 done allowed immediately.
+	// - Case 3: "打开《凡人修仙传》" with WindowTitle="哔哩哔哩", OCR=["首页"] -> Step 1 done rejected with PREMATURE_DONE_REJECTED("凡人修仙传").
+	var mu sync.Mutex
+	var scenario int
+	var stepCount int
+	var prompts []string
+	var currentOCR []map[string]any
+	var currentTitle string
+	var currentApp string
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+
+		var textPrompt string
+		for _, m := range payload.Messages {
+			if m.Role != "user" {
+				continue
+			}
+			if arr, ok := m.Content.([]any); ok {
+				for _, item := range arr {
+					if part, ok := item.(map[string]any); ok && part["type"] == "text" {
+						textPrompt, _ = part["text"].(string)
+					}
+				}
+			}
+		}
+
+		mu.Lock()
+		stepCount++
+		sc := scenario
+		st := stepCount
+		prompts = append(prompts, textPrompt)
+		mu.Unlock()
+
+		var out string
+		switch sc {
+		case 1:
+			switch st {
+			case 1:
+				// Hallucinating VLM echoes "100 - 50 - 20" inside observedStr!
+				out = `{"observed":"计算器屏幕已显示 100-20，结果为 80，即 100 - 50 - 20 = 80","prev_ok":true,"action":"done","summary":"80"}`
+			case 2:
+				out = `{"observed":"需要清零并重新计算 100-50-20","prev_ok":false,"action":"click_sequence","ids":[7,18,23,23,17,15,23,17,19,23,25]}`
+			default:
+				out = `{"observed":"计算器已显示 30","prev_ok":true,"action":"done","summary":"计算结果是 30"}`
+			}
+		case 2:
+			out = `{"observed":"计算器屏幕已显示 100-50-20 和 30","prev_ok":true,"action":"done","summary":"结果已显示为 30"}`
+		case 3:
+			switch st {
+			case 1:
+				out = `{"observed":"已经在B站首页","prev_ok":true,"action":"done","summary":"已打开"}`
+			default:
+				out = `{"observed":"执行搜索凡人修仙传","prev_ok":false,"action":"open_url","url":"https://search.bilibili.com/all?keyword=凡人修仙传"}`
+			}
+		case 4:
+			out = `{"observed":"当前窗口已是凡人修仙传第1集-bilibili","prev_ok":true,"action":"done","summary":"已打开凡人修仙传第1集"}`
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockVLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockVLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 100 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	frameB64 := base64.StdEncoding.EncodeToString([]byte("calc-frame-premature-done"))
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				mu.Lock()
+				ocr := currentOCR
+				title := currentTitle
+				app := currentApp
+				mu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 1,
+					"frontmost_app":     app,
+					"window_title":      title,
+					"frontmost_pid":     505,
+					"screenshot_b64":    frameB64,
+					"ui_elements":       []map[string]any{{"id": 7, "source": "ax", "role": "button", "text": "AC"}},
+					"ocr_elements":      ocr,
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				if act["action"] == "click_sequence" {
+					mu.Lock()
+					currentOCR = []map[string]any{
+						{"id": 0, "source": "ax", "role": "text", "text": "100-50-20"},
+						{"id": 0, "source": "ax", "role": "text", "text": "30"},
+					}
+					mu.Unlock()
+				} else if act["action"] == "open_url" {
+					mu.Lock()
+					currentOCR = []map[string]any{{"id": 0, "source": "ocr", "role": "text", "text": "凡人修仙传"}}
+					mu.Unlock()
+				}
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Case 1
+	mu.Lock()
+	scenario = 1
+	stepCount = 0
+	prompts = nil
+	currentApp = "计算器"
+	currentTitle = "计算器"
+	currentOCR = []map[string]any{
+		{"id": 0, "source": "ax", "role": "text", "text": "100-20"},
+		{"id": 0, "source": "ax", "role": "text", "text": "80"},
+	}
+	mu.Unlock()
+	d1, _, _, err1 := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "计算 100 - 50 - 20", "100 - 50 - 20", false, 6)
+	if err1 != nil || !strings.Contains(d1, "30") {
+		t.Fatalf("Case 1 expected completion containing 30 after rejecting premature done, got detail=%q err=%v", d1, err1)
+	}
+	mu.Lock()
+	if len(prompts) != 3 || !strings.Contains(prompts[1], "PREMATURE_DONE_REJECTED") || !strings.Contains(prompts[1], `\"50\"`) {
+		t.Fatalf("Case 1 expected step 2 prompt to contain PREMATURE_DONE_REJECTED mentioning 50, got prompts=%v", prompts)
+	}
+	mu.Unlock()
+
+	// Case 2
+	mu.Lock()
+	scenario = 2
+	stepCount = 0
+	prompts = nil
+	currentApp = "计算器"
+	currentTitle = "计算器"
+	currentOCR = []map[string]any{
+		{"id": 0, "source": "ax", "role": "text", "text": "100-50-20"},
+		{"id": 0, "source": "ax", "role": "text", "text": "30"},
+	}
+	mu.Unlock()
+	d2, _, _, err2 := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "计算 100 - 50 - 20", "100 - 50 - 20", false, 6)
+	if err2 != nil || !strings.Contains(d2, "30") {
+		t.Fatalf("Case 2 expected immediate Step 1 done containing 30, got detail=%q err=%v", d2, err2)
+	}
+	mu.Lock()
+	if len(prompts) != 1 {
+		t.Fatalf("Case 2 expected immediate completion in 1 VLM call, got %d", len(prompts))
+	}
+	mu.Unlock()
+
+	// Case 3
+	mu.Lock()
+	scenario = 3
+	stepCount = 0
+	prompts = nil
+	currentApp = "Google Chrome"
+	currentTitle = "哔哩哔哩"
+	currentOCR = []map[string]any{
+		{"id": 0, "source": "ocr", "role": "text", "text": "首页"},
+	}
+	mu.Unlock()
+	_, _, _, err3 := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "打开《凡人修仙传》", "打开《凡人修仙传》", false, 2)
+	if err3 != nil {
+		t.Fatalf("Case 3 unexpected error: %v", err3)
+	}
+	mu.Lock()
+	if len(prompts) < 2 || !strings.Contains(prompts[1], "PREMATURE_DONE_REJECTED") || !strings.Contains(prompts[1], "凡人修仙传") {
+		t.Fatalf("Case 3 expected step 2 prompt to contain PREMATURE_DONE_REJECTED mentioning 凡人修仙传, got prompts=%v", prompts)
+	}
+	mu.Unlock()
+
+	// Case 4: Empty OCR (rich AX page) with WindowTitle="凡人修仙传第1集-bilibili" -> immediate Step 1 done allowed
+	srv.Fastpath.DeleteSkill("", "")
+	mu.Lock()
+	scenario = 4
+	stepCount = 0
+	prompts = nil
+	currentApp = "Google Chrome"
+	currentTitle = "凡人修仙传第1集-bilibili"
+	currentOCR = nil
+	mu.Unlock()
+	d4, _, _, err4 := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "打开《凡人修仙传》", "打开《凡人修仙传》", false, 4)
+	if err4 != nil || !strings.Contains(d4, "凡人修仙传") {
+		t.Fatalf("Case 4 expected immediate Step 1 done containing 凡人修仙传, got detail=%q err=%v", d4, err4)
+	}
+	mu.Lock()
+	if len(prompts) != 1 {
+		t.Fatalf("Case 4 expected immediate completion in 1 VLM call without false rejection, got %d", len(prompts))
+	}
+	mu.Unlock()
 }

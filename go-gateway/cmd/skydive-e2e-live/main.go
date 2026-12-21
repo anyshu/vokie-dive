@@ -446,7 +446,7 @@ func run() int {
 	r.record("Security Negative Checks", secOK, s8Start, secDetail)
 
 	// 9. Summary table
-	fmt.Println("\n==================== VOKIE DIVE v3.5.1 LIVE E2E SUMMARY ====================")
+	fmt.Println("\n==================== VOKIE DIVE v3.6 LIVE E2E SUMMARY ====================")
 	allPass := true
 	for _, res := range r.results {
 		if res.Status != "PASS" {
