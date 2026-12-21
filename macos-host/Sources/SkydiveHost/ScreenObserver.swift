@@ -2285,7 +2285,7 @@ final class ScreenObserver: @unchecked Sendable {
     }
 
     private static func viewportPriority(_ el: UIElement) -> Int {
-        if el.role == "input" || el.role == "search" {
+        if el.role == "input" || el.role == "search" || el.role == "menu" {
             return 0
         }
         let hasHref = !(el.href?.isEmpty ?? true)
@@ -2680,22 +2680,83 @@ final class ScreenObserver: @unchecked Sendable {
 
         let maxVisited = 1600
         let budgetSeconds = 0.50
+        let extractStartTs = CFAbsoluteTimeGetCurrent()
+        var effectiveStartEl = startEl
         var pass = runAXBFS(startEl: startEl, captureRect: captureRect, maxVisited: maxVisited, budgetSeconds: budgetSeconds)
         let interactiveCount = pass.elements.filter { Self.isInteractiveAX($0.element) }.count
         if shouldActivateAX && interactiveCount < 8 && pass.elapsedSeconds < 0.25 {
             usleep(60_000)
             let retryStartEl = resolveAXRootWindow(appEl: appEl) ?? startEl
+            effectiveStartEl = retryStartEl
             pass = runAXBFS(startEl: retryStartEl, captureRect: captureRect, maxVisited: maxVisited, budgetSeconds: budgetSeconds)
         }
 
-        let elapsedMs = max(0, Int((pass.elapsedSeconds * 1000.0).rounded()))
+        // Supplement with popup windows / secondary windows / direct AXMenu & AXPopover children
+        var extraRoots: [AXUIElement] = []
+        var winsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+           let wins = winsRef as? [AXUIElement] {
+            let primaryIdx = wins.firstIndex(where: { CFEqual($0, effectiveStartEl) })
+            for (idx, win) in wins.enumerated() where !CFEqual(win, effectiveStartEl) {
+                // Skip occluded background standard document windows behind the primary window
+                if let pIdx = primaryIdx, idx > pIdx {
+                    let role = axStringAttribute(win, kAXRoleAttribute) ?? ""
+                    let subrole = axStringAttribute(win, kAXSubroleAttribute) ?? ""
+                    if role == "AXWindow" && subrole == "AXStandardWindow" {
+                        continue
+                    }
+                }
+                extraRoots.append(win)
+            }
+        }
+        var appChildrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXChildrenAttribute as CFString, &appChildrenRef) == .success,
+           let appChildren = appChildrenRef as? [AXUIElement] {
+            for child in appChildren {
+                guard !CFEqual(child, effectiveStartEl),
+                      !extraRoots.contains(where: { CFEqual($0, child) }) else {
+                    continue
+                }
+                if let role = axStringAttribute(child, kAXRoleAttribute),
+                   role == "AXMenu" || role == "AXPopover" {
+                    extraRoots.append(child)
+                }
+            }
+        }
+
+        var extraElements: [(element: UIElement, ref: AXUIElement)] = []
+        var totalVisited = pass.visited
+        var anyTimedOut = pass.timedOut
+        for root in extraRoots {
+            let remainingBudget = budgetSeconds - (CFAbsoluteTimeGetCurrent() - extractStartTs)
+            if remainingBudget <= 0.05 { break }
+            guard let pos = axPointAttr(root, kAXPositionAttribute),
+                  let sz = axSizeAttr(root, kAXSizeAttribute),
+                  sz.width >= 20, sz.height >= 20 else {
+                continue
+            }
+            let rootBounds = CGRect(origin: pos, size: sz)
+            guard rootBounds.intersects(captureRect) else { continue }
+            let extraPass = runAXBFS(
+                startEl: root,
+                captureRect: captureRect,
+                maxVisited: 400,
+                budgetSeconds: min(0.20, remainingBudget)
+            )
+            extraElements.append(contentsOf: extraPass.elements)
+            totalVisited += extraPass.visited
+            anyTimedOut = anyTimedOut || extraPass.timedOut
+        }
+
+        let totalElapsedSeconds = CFAbsoluteTimeGetCurrent() - extractStartTs
+        let elapsedMs = max(0, Int((totalElapsedSeconds * 1000.0).rounded()))
         withLock {
-            _lastAXVisited = pass.visited
-            _lastAXTimedOut = pass.timedOut
+            _lastAXVisited = totalVisited
+            _lastAXTimedOut = anyTimedOut
             _lastAXElapsedMs = elapsedMs
         }
 
-        return pass.elements
+        return extraElements + pass.elements
     }
 
     private func sortByVisualReadingOrder(_ items: inout [(element: UIElement, ref: AXUIElement?)]) {
@@ -2735,7 +2796,7 @@ final class ScreenObserver: @unchecked Sendable {
             var topChrome: [(element: UIElement, ref: AXUIElement?)] = []
             for item in merged {
                 let el = item.element
-                if el.y >= 125 || el.role == "input" || el.role == "search" {
+                if el.y >= 125 || el.role == "input" || el.role == "search" || el.role == "menu" {
                     viewportOrInput.append(item)
                 } else {
                     topChrome.append(item)
@@ -3163,6 +3224,36 @@ final class ScreenObserver: @unchecked Sendable {
         return Self.selectPrimaryWindow(candidates: candidates)
     }
 
+    func findActivePopupRectViaCG(pid: pid_t, displayBounds: CGRect) -> CGRect? {
+        guard pid > 0 else { return nil }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let hasDisplayBounds = displayBounds.width > 0 && displayBounds.height > 0
+        var unionRect: CGRect?
+        for info in list {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
+            let layer = info[kCGWindowLayer as String] as? Int ?? -1
+            if layer < 3 { continue }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.width >= 40, rect.height >= 24 else {
+                continue
+            }
+            if hasDisplayBounds {
+                if rect.width >= displayBounds.width * 0.92 && rect.height >= displayBounds.height * 0.92 {
+                    continue
+                }
+                if !rect.intersects(displayBounds) {
+                    continue
+                }
+            }
+            unionRect = unionRect.map { $0.union(rect) } ?? rect
+        }
+        return unionRect
+    }
+
     func renderLastActionCrosshair(_ image: CGImage, normX: Double, normY: Double) -> CGImage? {
         let w = image.width
         let h = image.height
@@ -3355,7 +3446,6 @@ final class ScreenObserver: @unchecked Sendable {
         let frontPID = targetApp.pid
         let forceFullscreen = ProcessInfo.processInfo.environment["SKYDIVE_CAPTURE_FULLSCREEN"] == "1"
         let checkTs = CFAbsoluteTimeGetCurrent()
-        let activePopup = regionUnionPopup ? latestPopupRect() : nil
 
         // Determine active window display dynamically
         let axWinFallback = forceFullscreen ? nil : axPrimaryWindowInfo(pid: frontPID).map { (rect: $0.rect, title: $0.title) }
@@ -3368,6 +3458,8 @@ final class ScreenObserver: @unchecked Sendable {
         if let wp = winPreview {
             rebindStreamIfNeeded(for: wp.rect)
         }
+        let cgPopup = regionUnionPopup ? findActivePopupRectViaCG(pid: frontPID, displayBounds: activeDisplayBounds) : nil
+        let activePopup = regionUnionPopup ? (cgPopup ?? latestPopupRect()) : nil
 
         if roiFocus == nil, lastActionXY == nil, activePopup == nil, somModeOverride == nil,
            let cached = withLock({ () -> ObservationResult? in
