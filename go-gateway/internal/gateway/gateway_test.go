@@ -2153,3 +2153,91 @@ func TestHighRiskGuardGoalScoping(t *testing.T) {
 		t.Fatalf("browser_control under high-risk goal must be flagged high-risk, got hr=false reason=%q", reason)
 	}
 }
+
+func TestHighRiskGuardCalculatorGoalExemption(t *testing.T) {
+	calcGoal := "在计算器切换到科学型计算器，清空后计算 729 的平方根"
+
+	// Calculator mode switch hotkeys (Cmd+1/2/3) and display-clear goals must not trigger high-risk interception.
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "hotkey", "keys": []string{"cmd", "2"}},
+		nil,
+		calcGoal,
+		"计算器",
+	); hr {
+		t.Fatalf("Calculator hotkey cmd+2 under %q must not be flagged high-risk, got reason=%q", calcGoal, reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click", "x": 157, "y": 650},
+		nil,
+		calcGoal,
+		"计算器",
+	); hr {
+		t.Fatalf("Calculator click(x,y) under %q must not be flagged high-risk, got reason=%q", calcGoal, reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "hotkey", "keys": []string{"cmd", "1"}},
+		nil,
+		"清空后切换基本计算器",
+		"Calculator",
+	); hr {
+		t.Fatalf("Calculator hotkey cmd+1 must not be flagged high-risk, got reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "hotkey", "keys": []string{"cmd", "3"}},
+		nil,
+		"清空后切换程序员计算器",
+		"Calculator",
+	); hr {
+		t.Fatalf("Calculator hotkey cmd+3 must not be flagged high-risk, got reason=%q", reason)
+	}
+
+	// Destructive goals, unsafe clear targets, non-Calculator apps, explicit high_risk=true, and Cmd+Q must still trigger.
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click", "x": 157, "y": 650},
+		nil,
+		"删除文件",
+		"计算器",
+	); !hr {
+		t.Fatalf("Calculator click under goal '删除文件' must still trigger high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click", "x": 157, "y": 650},
+		nil,
+		"清空回收站",
+		"计算器",
+	); !hr {
+		t.Fatalf("Calculator click under goal '清空回收站' must still trigger high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click", "x": 157, "y": 650},
+		nil,
+		"清空全部数据",
+		"Calculator",
+	); !hr {
+		t.Fatalf("Calculator click under goal '清空全部数据' must still trigger high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click", "x": 157, "y": 650},
+		nil,
+		calcGoal,
+		"Finder",
+	); !hr {
+		t.Fatalf("non-Calculator app under goal containing '清空' must still trigger high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "hotkey", "keys": []string{"cmd", "2"}, "high_risk": true},
+		nil,
+		calcGoal,
+		"计算器",
+	); !hr {
+		t.Fatalf("explicit high_risk=true on cmd+2 must still trigger high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "hotkey", "keys": []string{"cmd", "q"}},
+		nil,
+		calcGoal,
+		"计算器",
+	); !hr {
+		t.Fatalf("cmd+q in Calculator must still trigger high-risk, got hr=false reason=%q", reason)
+	}
+}

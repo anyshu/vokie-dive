@@ -17,6 +17,9 @@ var (
 		"删除", "移除", "清空", "格式化", "卸载",
 		"支付", "付款", "转账", "购买", "发送", "提交订单", "注销",
 	}
+	calcUnsafeClearTargets = []string{
+		"文件", "磁盘", "回收站", "数据", "历史", "全部", "账户", "账号", "目录",
+	}
 	reHighRiskEN = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(delete|remove|pay|transfer|send|submit[\s_]+order)(?:[^a-z0-9]|$)`)
 )
 
@@ -246,6 +249,15 @@ func isCalculatorAppName(app string) bool {
 	return l == "计算器" || l == "calculator" || strings.Contains(l, "calculator") || strings.Contains(l, "计算器")
 }
 
+func hasCalcUnsafeClearTarget(text string) bool {
+	for _, target := range calcUnsafeClearTargets {
+		if strings.Contains(text, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // ClassifyHighRiskActionForApp detects irreversible or destructive GUI actions requiring explicit user confirmation,
 // applying app-scoped safe exemptions (e.g., Calculator "删除"/"清空" keypad buttons).
 func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIElement, goal, frontmostApp string) (bool, string) {
@@ -266,9 +278,11 @@ func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIE
 		return true, reason
 	}
 
+	isCalc := isCalculatorAppName(frontmostApp)
+
 	if actName == "hotkey" {
 		keys := extractStringSlice(action["keys"])
-		var hasCmd, hasShift, hasQ, hasDel bool
+		var hasCmd, hasShift, hasQ, hasDel, hasCalcModeKey bool
 		for _, k := range keys {
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "cmd", "command", "meta":
@@ -279,6 +293,8 @@ func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIE
 				hasQ = true
 			case "delete", "backspace", "del":
 				hasDel = true
+			case "1", "2", "3":
+				hasCalcModeKey = true
 			}
 		}
 		if hasCmd && hasQ {
@@ -287,9 +303,12 @@ func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIE
 		if hasCmd && hasShift && hasDel {
 			return true, "high_risk_hotkey: cmd+shift+delete"
 		}
+		// Calculator view-mode switching hotkeys (Cmd+1/2/3) are non-destructive unless high_risk=true.
+		if isCalc && len(keys) == 2 && hasCmd && hasCalcModeKey {
+			return false, ""
+		}
 	}
 
-	isCalc := isCalculatorAppName(frontmostApp)
 	var targetIDs []int
 	if targetID, ok := extractInt(action["id"]); ok && targetID > 0 {
 		targetIDs = append(targetIDs, targetID)
@@ -368,6 +387,11 @@ func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIE
 
 	for _, text := range actionAndGoalCandidates {
 		for _, kw := range highRiskZHKeywords {
+			// In Calculator, "清空" (e.g. "清空后计算") refers to clearing the display rather than wiping data,
+			// unless paired with filesystem/account/history targets.
+			if isCalc && kw == "清空" && !hasCalcUnsafeClearTarget(text) {
+				continue
+			}
 			if strings.Contains(text, kw) {
 				return true, "high_risk_keyword: " + kw
 			}
