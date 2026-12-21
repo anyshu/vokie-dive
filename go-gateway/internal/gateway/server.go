@@ -854,6 +854,40 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 	}
 	s.totalTurns.Add(1)
 	s.RecordTrace("asr_final", scrubbedInput, map[string]any{"source": source})
+
+	snap := s.Kernel.Snapshot()
+	osCtx := snap.LastOSContext
+
+	// Handle mid-clause self-correction rewriting before endpointing check
+	// (e.g. "打开访达……算了别开访达打开备忘录")
+	effectiveUtterance := cleanInput
+	midClauseMatched := false
+	if m := reMidClauseRollback.FindStringSubmatch(cleanInput); len(m) == 3 {
+		midClauseMatched = true
+		effectiveUtterance = strings.TrimSpace(m[2])
+	}
+
+	// Mode-aware endpointing: never drop natural prose inside co_writing/dictation/editable focus.
+	// Must run BEFORE BeginEpochContext/setRunning so ambient noise does not cancel or clobber active tasks.
+	if !duplex.ShouldProcessUtterance(effectiveUtterance, snap.Working.Mode, osCtx.IsEditable) {
+		if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
+			s.emitRollbackSpeculative(entry, "ambient_filtered")
+		}
+		s.RecordTrace("ambient_filtered", scrubbedInput, map[string]any{"source": source, "mode": snap.Working.Mode})
+		task.Status = "completed"
+		task.Intent = protocol.IntentAmbientIgnore
+		task.Detail = "ambient_filtered"
+		task.LatencyMs = time.Since(start).Milliseconds()
+		task.FinishedAt = time.Now().Unix()
+		s.saveTask(task)
+		return task, nil
+	}
+
+	if midClauseMatched {
+		s.triggerS1Rollback("mid_clause_correction")
+		s.RecordTrace("mid_clause_rewrite", fmt.Sprintf("rolled back -> %s", redact.Text(effectiveUtterance)), nil)
+	}
+
 	s.setRunning(&scrubbedInput, strPtr("正在理解意图..."))
 	s.PushSessionAndHUD()
 	defer func() {
@@ -876,15 +910,6 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 		s.PushSessionAndHUD()
 	}()
 
-	// Handle mid-clause self-correction + S1 rollback BEFORE binding epochCtx
-	// (e.g. "打开访达……算了别开访达打开备忘录")
-	effectiveUtterance := cleanInput
-	if m := reMidClauseRollback.FindStringSubmatch(cleanInput); len(m) == 3 {
-		s.triggerS1Rollback("mid_clause_correction")
-		effectiveUtterance = strings.TrimSpace(m[2])
-		s.RecordTrace("mid_clause_rewrite", fmt.Sprintf("rolled back -> %s", redact.Text(effectiveUtterance)), nil)
-	}
-
 	epochCtx, epoch := s.Kernel.BeginEpochContext()
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
@@ -895,23 +920,6 @@ func (s *Server) ProcessUtterance(parentCtx context.Context, rawText, source str
 		case <-ctx.Done():
 		}
 	}(epochCtx)
-
-	snap := s.Kernel.Snapshot()
-	osCtx := snap.LastOSContext
-
-	// Mode-aware endpointing: never drop natural prose inside co_writing/dictation/editable focus
-	if !duplex.ShouldProcessUtterance(effectiveUtterance, snap.Working.Mode, osCtx.IsEditable) {
-		if entry, ok := s.Duplex.ClearActivePartialS1(); ok {
-			s.emitRollbackSpeculative(entry, "ambient_filtered")
-		}
-		task.Status = "completed"
-		task.Intent = protocol.IntentAmbientIgnore
-		task.Detail = "ambient_filtered"
-		task.LatencyMs = time.Since(start).Milliseconds()
-		task.FinishedAt = time.Now().Unix()
-		s.saveTask(task)
-		return task, nil
-	}
 
 	// 1. L0 Fastpath (<15ms deterministic execution)
 	if fp := s.Fastpath.Match(effectiveUtterance, osCtx.FrontmostApp, snap.Working.Mode); fp.Matched {
@@ -1599,6 +1607,8 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 	var failedZones []failedCoordZone
 	var failedVerifyStreak int
 	zeroStepDoneRejected := false
+	openedURLs := make(map[string]int)
+	repeatOpenURLNotice := ""
 
 	for step := 1; step <= maxSteps; step++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1697,6 +1707,13 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 			} else if failedVerifyStreak >= 2 {
 				visualDiff += " [CRITICAL DEVIATION ESCALATION: 连续多步 prev_ok=false！严禁继续盲点近似坐标！必须立即大幅修正轨道坐标或切换策略（set_slider / hover唤醒控制栏 / drag / hotkey方向键 / browser_control）]"
 			}
+		}
+		if repeatOpenURLNotice != "" {
+			if visualDiff != "" {
+				visualDiff += " "
+			}
+			visualDiff += repeatOpenURLNotice
+			repeatOpenURLNotice = ""
 		}
 
 		// Plan next step (Capability Glasses vision-first routing with AX+OCR semantic fallback)
@@ -1919,6 +1936,28 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 			}
 		}
 
+		if actName == "open_url" {
+			normURL := normalizeOpenedURL(asString(act["url"]))
+			if normURL != "" && openedURLs[normURL] >= 1 {
+				const repeatURLWarn = "[URL_ALREADY_OPENED_OR_REDIRECTED: 该网址已打开过且页面可能已自动跳转/重定向，严禁再次 open_url 同一地址！请直接基于当前已加载页面点击目标元素、侧边栏入口或直接使用搜索框]"
+				s.RecordTrace("repeat_open_url_blocked", normURL, map[string]any{
+					"step":  step,
+					"url":   normURL,
+					"count": openedURLs[normURL],
+				})
+				repeatOpenURLNotice = repeatURLWarn
+				lastCoord = nil
+				prevFrameHash = currHash
+				prevFrontApp = obs.FrontmostApp
+				prevActiveURL = obs.ActiveURL
+				lastActName = actName
+				executedSteps++
+				stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=open_url url=%q ok=false detail=%s",
+					step, observedStr, normURL, repeatURLWarn))
+				continue
+			}
+		}
+
 		outcome := s.guardAndExecuteGUIStep(ctx, epoch, goal, obs, act, step, maxSteps)
 		if outcome.highRiskArmed {
 			lastWasHighRisk = true
@@ -2043,6 +2082,11 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 		lastActName = actName
 		executedSteps++
 		lastSingleAction = act
+		if actName == "open_url" && stepOK {
+			if normURL := normalizeOpenedURL(asString(act["url"])); normURL != "" {
+				openedURLs[normURL]++
+			}
+		}
 		if actName == "click" && stepOK {
 			if matchedEl := findSmallestElementAt(obs.UIElements, candX, candY); matchedEl != nil {
 				stepDetail += fmt.Sprintf(" [hit_ui=#%d %s %q at (%d,%d)]", matchedEl.ID, matchedEl.Role, matchedEl.Text, matchedEl.X, matchedEl.Y)
@@ -2070,6 +2114,10 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 		return stepHistory[len(stepHistory)-1], totalMs, modelUsed, nil
 	}
 	return "max_steps_reached", totalMs, modelUsed, nil
+}
+
+func normalizeOpenedURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 type guardedStepOutcome struct {
@@ -2500,6 +2548,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		visualEnabled = cfg.VisualEnabled
 		blockedModels = s.Router.BlockedModels()
 	}
+	var pendingConfirmation any
+	if s.Guard.HasPendingConfirm() {
+		_, desc, _, _ := s.Guard.PendingConfirm()
+		pendingConfirmation = desc
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
 		"host_connected":       s.hasHostConn(),
@@ -2511,6 +2564,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"timeline_count":       len(snap.Timeline),
 		"running_task":         rt,
 		"completed_history":    hist,
+		"pending_confirmation": pendingConfirmation,
 		"cursorless":           snap.Working.Cursorless,
 		"dry_run":              snap.Working.DryRun,
 		"continuous_execution": snap.Working.ContinuousExecution,

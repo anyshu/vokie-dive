@@ -254,7 +254,7 @@ func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIE
 	}
 	actName, _ := action["action"].(string)
 	switch actName {
-	case "annotate", "done", "hover", "scroll", "scroll_until":
+	case "annotate", "done", "hover", "scroll", "scroll_until", "open_app", "open_url", "wait":
 		return false, ""
 	}
 

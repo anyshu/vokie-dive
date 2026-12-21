@@ -1933,3 +1933,106 @@ func TestPartialASRSpeculationDisabledByDefaultAndOptIn(t *testing.T) {
 		t.Fatalf("expected opt-in SKYDIVE_SPECULATIVE_PARTIAL=1 to trigger both S0 hover and S1 open_app, got hover=%v openWeChat=%v", sawHover, sawOpenWeChat)
 	}
 }
+
+func TestHighRiskGuardExemptionsAndStatusPendingConfirm(t *testing.T) {
+	// 1. Harmless navigation/wait actions must stay exempt even if model sets high_risk=true or goal contains "发送"
+	exemptActions := []map[string]any{
+		{"action": "open_app", "name": "Mail", "high_risk": true, "risk_reason": "goal contains 发送"},
+		{"action": "open_url", "url": "https://mail.example.com", "high_risk": true},
+		{"action": "wait", "seconds": 1.2, "high_risk": true},
+	}
+	for _, act := range exemptActions {
+		if hr, reason := guard.ClassifyHighRiskActionForApp(act, nil, "打开DimAgent发送消息", "DimAgent"); hr {
+			t.Fatalf("expected action %v to be exempt from high_risk, got hr=true reason=%q", act["action"], reason)
+		}
+	}
+
+	// 2. Real "发送" button click must STILL be flagged high-risk
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click_id", "id": 5},
+		[]protocol.UIElement{{ID: 5, Role: "AXButton", Text: "发送"}},
+		"发送消息",
+		"DimAgent",
+	); !hr {
+		t.Fatalf("expected clicking 发送 button to be flagged high-risk, got hr=false reason=%q", reason)
+	}
+
+	// 3. /status exposes pending_confirmation when armed, nil otherwise
+	srv := NewServer(Options{DataDir: t.TempDir()})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	readStatus := func() map[string]any {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/status")
+		if err != nil {
+			t.Fatalf("GET /status failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode /status failed: %v", err)
+		}
+		return out
+	}
+
+	st0 := readStatus()
+	if val, exists := st0["pending_confirmation"]; !exists || val != nil {
+		t.Fatalf("expected pending_confirmation=nil when idle, got exists=%v val=%v", exists, val)
+	}
+
+	srv.Guard.ArmConfirmation("confirm-1", "高危操作确认: 发送邮件", 123, 2, 1)
+	st1 := readStatus()
+	if got, _ := st1["pending_confirmation"].(string); got != "高危操作确认: 发送邮件" {
+		t.Fatalf("expected pending_confirmation=%q when armed, got %v", "高危操作确认: 发送邮件", st1["pending_confirmation"])
+	}
+
+	srv.Guard.ClearPendingConfirm()
+	st2 := readStatus()
+	if val, exists := st2["pending_confirmation"]; !exists || val != nil {
+		t.Fatalf("expected pending_confirmation=nil after ClearPendingConfirm, got exists=%v val=%v", exists, val)
+	}
+}
+
+func TestAmbientFilteredDoesNotBumpOrCancelEpoch(t *testing.T) {
+	srv := NewServer(Options{DataDir: t.TempDir()})
+	activeCtx, activeEpoch := srv.Kernel.BeginEpochContext()
+	runningGoal := "正在执行打开备忘录"
+	runningStep := "第1/6步 · 执行中"
+	srv.setRunning(&runningGoal, &runningStep)
+
+	// Long verb-less chatter in command mode with non-editable focus is filtered as ambient_ignore
+	ambient := "今年我是第一次尝试自己独立负责一个完整的跨端产品项目感觉收获特别大"
+	task, err := srv.ProcessUtterance(context.Background(), ambient, "asr", true)
+	if err != nil {
+		t.Fatalf("ProcessUtterance ambient error: %v", err)
+	}
+	if task.Intent != protocol.IntentAmbientIgnore || task.Detail != "ambient_filtered" {
+		t.Fatalf("expected ambient_ignore / ambient_filtered, got intent=%q detail=%q", task.Intent, task.Detail)
+	}
+	if srv.Kernel.Epoch() != activeEpoch {
+		t.Fatalf("ambient_filtered must NOT bump Kernel.Epoch: want %d, got %d", activeEpoch, srv.Kernel.Epoch())
+	}
+	if activeCtx.Err() != nil {
+		t.Fatalf("ambient_filtered must NOT cancel active epoch context, got err=%v", activeCtx.Err())
+	}
+
+	srv.stateMu.RLock()
+	rt := srv.runningTask
+	st := srv.stepText
+	var sawAmbientTrace bool
+	for _, tr := range srv.traces {
+		if tr.Kind == "ambient_filtered" {
+			sawAmbientTrace = true
+			break
+		}
+	}
+	srv.stateMu.RUnlock()
+
+	if rt == nil || *rt != runningGoal || st == nil || *st != runningStep {
+		t.Fatalf("ambient_filtered must NOT clobber runningTask/stepText HUD state, got rt=%v st=%v", rt, st)
+	}
+	if !sawAmbientTrace {
+		t.Fatalf("expected ambient_filtered trace to be recorded")
+	}
+}

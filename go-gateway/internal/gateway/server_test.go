@@ -1376,3 +1376,164 @@ func TestFormatComposedTaskModelAndSingleVLMAIComposeRewrite(t *testing.T) {
 		t.Fatalf("expected rewrite_selection task.Model=holo4-27b without +Qwen3.8-27B, got %q", taskRewrite.Model)
 	}
 }
+
+func TestRepeatOpenURLBlockedAcrossWaitLoop(t *testing.T) {
+	var mu sync.Mutex
+	var llmStep int
+	var step4UserMsg string
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		userMsg := ""
+		if len(payload.Messages) > 0 {
+			userMsg, _ = payload.Messages[len(payload.Messages)-1].Content.(string)
+		}
+
+		mu.Lock()
+		llmStep++
+		cur := llmStep
+		if cur == 4 {
+			step4UserMsg = userMsg
+		}
+		mu.Unlock()
+
+		var out string
+		switch cur {
+		case 1:
+			out = `{"observed":"桌面","prev_ok":true,"action":"open_url","url":"https://example.com/feed/"}`
+		case 2:
+			out = `{"observed":"页面加载中","prev_ok":true,"action":"wait","seconds":0.01}`
+		case 3:
+			// Redirected back to homepage; model tries to re-open the same normalized URL after wait
+			out = `{"observed":"被重定向回首页","prev_ok":true,"action":"open_url","url":"https://example.com/feed"}`
+		default:
+			out = `{"observed":"改用页面入口","prev_ok":true,"action":"done","summary":"switched_from_repeat_open_url"}`
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockLLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	var execMu sync.Mutex
+	var executedActions []map[string]any
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":          "observe_response",
+					"request_id":    reqID,
+					"frontmost_app": "Google Chrome",
+					"active_url":    "https://example.com/",
+					"ui_elements": []map[string]any{
+						{"id": 1, "role": "AXButton", "text": "Feed", "x": 100, "y": 100, "w": 60, "h": 30},
+					},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				execMu.Lock()
+				executedActions = append(executedActions, act)
+				execMu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	detail, _, _, loopErr := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "打开动态页面", "打开动态页面", false, 6)
+	if loopErr != nil {
+		t.Fatalf("runMultiStepGUILoopWithUtterance error: %v", loopErr)
+	}
+	if detail != "switched_from_repeat_open_url" {
+		t.Fatalf("expected switched_from_repeat_open_url, got %q", detail)
+	}
+
+	execMu.Lock()
+	var openURLCount, waitCount int
+	for _, ea := range executedActions {
+		switch ea["action"] {
+		case "open_url":
+			openURLCount++
+		case "wait":
+			waitCount++
+		}
+	}
+	execMu.Unlock()
+
+	if openURLCount != 1 {
+		t.Fatalf("expected exactly 1 open_url dispatched to host (repeat blocked), got %d (%v)", openURLCount, executedActions)
+	}
+	if waitCount != 1 {
+		t.Fatalf("expected 1 wait dispatched to host, got %d", waitCount)
+	}
+
+	mu.Lock()
+	msg4 := step4UserMsg
+	mu.Unlock()
+	var sawVisualDiffWarn, sawStepHistoryWarn bool
+	for _, line := range strings.Split(msg4, "\n") {
+		if strings.HasPrefix(line, "visual_diff:") && strings.Contains(line, "[URL_ALREADY_OPENED_OR_REDIRECTED:") {
+			sawVisualDiffWarn = true
+		}
+		if strings.HasPrefix(line, "step_history:") && strings.Contains(line, "[URL_ALREADY_OPENED_OR_REDIRECTED:") {
+			sawStepHistoryWarn = true
+		}
+	}
+	if !sawVisualDiffWarn || !sawStepHistoryWarn {
+		t.Fatalf("expected step 4 prompt to include URL_ALREADY_OPENED_OR_REDIRECTED in both visual_diff (%v) and step_history (%v), got:\n%s",
+			sawVisualDiffWarn, sawStepHistoryWarn, msg4)
+	}
+
+	srv.stateMu.RLock()
+	var sawBlockedTrace bool
+	for _, tr := range srv.traces {
+		if tr.Kind == "repeat_open_url_blocked" {
+			sawBlockedTrace = true
+			break
+		}
+	}
+	srv.stateMu.RUnlock()
+	if !sawBlockedTrace {
+		t.Fatalf("expected repeat_open_url_blocked trace to be recorded")
+	}
+}
