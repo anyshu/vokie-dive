@@ -2036,3 +2036,120 @@ func TestAmbientFilteredDoesNotBumpOrCancelEpoch(t *testing.T) {
 		t.Fatalf("expected ambient_filtered trace to be recorded")
 	}
 }
+
+func TestHighRiskGuardGoalScoping(t *testing.T) {
+	mailGoal := "打开 Mail 新建邮件发送给 anyshu@163.com"
+	mailUI := []protocol.UIElement{
+		{ID: 3, Source: "ax", Role: "AXButton", Text: "新建邮件"},
+		{ID: 4, Source: "ax", Role: "AXTextField", Text: "收件人"},
+		{ID: 5, Source: "ax", Role: "AXButton", Text: "发送"},
+	}
+
+	// Harmless prerequisite steps under a goal that mentions "发送" at the end must NOT be flagged high-risk.
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click_id", "id": 3},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); hr {
+		t.Fatalf("click_id('新建邮件') must not be flagged high-risk, got reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click_sequence", "ids": []int{3, 4}},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); hr {
+		t.Fatalf("click_sequence(['新建邮件','收件人']) must not be flagged high-risk, got reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "type_text", "text": "anyshu@163.com", "submit": false},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); hr {
+		t.Fatalf("type_text(submit=false) must not be flagged high-risk, got reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "type_text", "text": "请帮我发送邮件", "submit": false},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); hr {
+		t.Fatalf("type_text(submit=false) with keyword in draft text must not be flagged high-risk, got reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click_text", "text": "新建会话"},
+		nil,
+		"打开微信新建会话发送你好",
+		"WeChat",
+	); hr {
+		t.Fatalf("click_text('新建会话') must not be flagged high-risk, got reason=%q", reason)
+	}
+
+	// Real high-risk actions and ungrounded/submit actions MUST still be flagged high-risk.
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click_id", "id": 5},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); !hr {
+		t.Fatalf("click_id('发送') must be flagged high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click_text", "text": "发送"},
+		nil,
+		"打开微信",
+		"WeChat",
+	); !hr {
+		t.Fatalf("click_text('发送') must be flagged high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "type_text", "text": "你好", "submit": true},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); !hr {
+		t.Fatalf("type_text(submit=true) under high-risk goal must be flagged high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "type_text", "text": "anyshu@163.com", "submit": false, "high_risk": true},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); !hr {
+		t.Fatalf("type_text(submit=false, high_risk=true) must still be flagged high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click", "x": 500, "y": 500},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); !hr {
+		t.Fatalf("bare click(x,y) under high-risk goal must be flagged high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "click_id", "id": 999},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); !hr {
+		t.Fatalf("unresolved click_id under high-risk goal must be flagged high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "hotkey", "keys": []string{"cmd", "enter"}},
+		mailUI,
+		mailGoal,
+		"Mail",
+	); !hr {
+		t.Fatalf("hotkey under high-risk goal must be flagged high-risk, got hr=false reason=%q", reason)
+	}
+	if hr, reason := guard.ClassifyHighRiskActionForApp(
+		map[string]any{"action": "browser_control", "op": "exec_js", "js": "document.body.click()"},
+		mailUI,
+		mailGoal,
+		"Safari",
+	); !hr {
+		t.Fatalf("browser_control under high-risk goal must be flagged high-risk, got hr=false reason=%q", reason)
+	}
+}

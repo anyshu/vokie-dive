@@ -311,9 +311,13 @@ func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIE
 		}
 	}
 
+	calcExemptedElement := false
 	for _, text := range elementTexts {
 		for _, kw := range highRiskZHKeywords {
 			if isCalc && (kw == "删除" || kw == "清空") {
+				if strings.Contains(text, kw) {
+					calcExemptedElement = true
+				}
 				continue
 			}
 			if strings.Contains(text, kw) {
@@ -323,9 +327,32 @@ func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIE
 		if m := reHighRiskEN.FindStringSubmatch(text); len(m) >= 2 {
 			matched := strings.ToLower(m[1])
 			if isCalc && matched == "delete" && strings.EqualFold(strings.TrimSpace(text), "delete") {
+				calcExemptedElement = true
 				continue
 			}
 			return true, "high_risk_keyword: " + matched
+		}
+	}
+
+	if actName == "type_text" {
+		submit, _ := action["submit"].(bool)
+		if !submit {
+			return false, ""
+		}
+	}
+
+	// Only fall back to scanning goal when the action lacks a clean resolved target text
+	// (e.g., bare click(x,y), unresolved click_id, hotkey, browser_control, type_text(submit=true),
+	// or app-exempted Calculator keypad buttons).
+	includeGoal := true
+	switch actName {
+	case "click_id", "click_sequence":
+		if len(elementTexts) > 0 && !calcExemptedElement {
+			includeGoal = false
+		}
+	case "click_text":
+		if txt, _ := action["text"].(string); strings.TrimSpace(txt) != "" {
+			includeGoal = false
 		}
 	}
 
@@ -335,7 +362,7 @@ func ClassifyHighRiskActionForApp(action map[string]any, elements []protocol.UIE
 			actionAndGoalCandidates = append(actionAndGoalCandidates, s)
 		}
 	}
-	if strings.TrimSpace(goal) != "" {
+	if includeGoal && strings.TrimSpace(goal) != "" {
 		actionAndGoalCandidates = append(actionAndGoalCandidates, goal)
 	}
 
