@@ -1585,7 +1585,7 @@ final class ActionExecutor {
         let effectivePreferAX = preferAX || displayAsleep
         let axPressRoles: Set<String> = ["button", "link", "menu", "tab", "checkbox", "radio", "cell", "input", "text", "search", "select", "combo", "row"]
         let roleAllowedForAX = cursorless || displayAsleep || (currentSpeedProfile == "fastest") || axPressRoles.contains(el.role)
-        if (cursorless || effectivePreferAX || currentSpeedProfile == "fastest"),
+        if (cursorless || effectivePreferAX || currentSpeedProfile == "fastest" || el.role == "menu"),
            count == 1,
            roleAllowedForAX,
            let axRef = ScreenObserver.shared.latestAXRef(for: effectiveID) {

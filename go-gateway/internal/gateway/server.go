@@ -110,6 +110,23 @@ func shouldRejectZeroStepPrematureDone(rawUtterance, goal string, obs protocol.O
 	return false, ""
 }
 
+// requiresFreshBusinessAction reports whether the utterance or goal explicitly
+// demands a mutating user action (create/send/type/clear/recalculate/adjust/play)
+// rather than merely opening or viewing an app.
+func requiresFreshBusinessAction(rawUtterance, goal string) bool {
+	freshKeywords := []string{
+		"新建", "创建", "新会话", "新对话",
+		"发送", "输入", "清空", "清零",
+		"重新", "拖动", "调节", "播放",
+	}
+	for _, kw := range freshKeywords {
+		if strings.Contains(rawUtterance, kw) || strings.Contains(goal, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 type TraceEvent struct {
 	Timestamp int64          `json:"timestamp"`
 	Kind      string         `json:"kind"`
@@ -1607,6 +1624,7 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 	var failedZones []failedCoordZone
 	var failedVerifyStreak int
 	zeroStepDoneRejected := false
+	businessActionExecuted := false
 	openedURLs := make(map[string]int)
 	repeatOpenURLNotice := ""
 
@@ -1821,19 +1839,31 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 		actName, _ := act["action"].(string)
 		observedStr, _ := act["observed"].(string)
 		if actName == "done" {
-			if executedSteps == 0 && !guideOnly && !zeroStepDoneRejected {
-				if reject, missing := shouldRejectZeroStepPrematureDone(rawUtterance, goal, obs); reject {
+			if !businessActionExecuted && !guideOnly && !zeroStepDoneRejected {
+				rejectScreen, missing := shouldRejectZeroStepPrematureDone(rawUtterance, goal, obs)
+				rejectFresh := requiresFreshBusinessAction(rawUtterance, goal)
+				if rejectScreen || rejectFresh {
 					zeroStepDoneRejected = true
-					s.RecordTrace("premature_done_rejected", fmt.Sprintf("missing_on_screen=%q", missing), map[string]any{
-						"step":              step,
-						"missing_on_screen": missing,
+					traceReason := "requires_fresh_business_action"
+					if rejectScreen {
+						traceReason = fmt.Sprintf("missing_on_screen=%q", missing)
+					}
+					s.RecordTrace("premature_done_rejected", traceReason, map[string]any{
+						"step":                     step,
+						"missing_on_screen":        missing,
+						"requires_fresh_action":    rejectFresh,
+						"business_action_executed": businessActionExecuted,
 					})
 					prevFrameHash = currHash
 					prevFrontApp = obs.FrontmostApp
 					prevActiveURL = obs.ActiveURL
 					lastActName = actName
-					stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=done ok=false detail=PREMATURE_DONE_REJECTED: 本轮尚未执行任何动作(step_history为空)，且屏幕实际文本中未见本轮目标关键内容%q（当前画面为上一轮残留状态），请先实际执行操作！",
-						step, observedStr, missing))
+					detailMsg := "PREMATURE_DONE_REJECTED: 本轮仅切换窗口或等待，尚未执行任何实际操作（点击/新建/输入/计算），严禁把旧界面残留状态当成本轮已完成！请立即执行实际操作！"
+					if rejectScreen {
+						detailMsg = fmt.Sprintf("PREMATURE_DONE_REJECTED: 本轮仅切换窗口或等待，尚未执行任何实际操作（点击/新建/输入/计算），且屏幕实际文本中未见本轮目标关键内容%q，严禁把旧界面残留状态当成本轮已完成！请立即执行实际操作！", missing)
+					}
+					stepHistory = append(stepHistory, fmt.Sprintf("step %d: observed=%q action=done ok=false detail=%s",
+						step, observedStr, detailMsg))
 					continue
 				}
 			}
@@ -2079,6 +2109,9 @@ func (s *Server) runMultiStepGUILoopWithUtterance(parentCtx context.Context, epo
 		prevActiveURL = obs.ActiveURL
 		lastActName = actName
 		executedSteps++
+		if stepOK && actName != "" && actName != "open_app" && actName != "wait" && actName != "hover" {
+			businessActionExecuted = true
+		}
 		lastSingleAction = act
 		if stepOK {
 			if openedURL := extractActionOpenedURL(actName, act); openedURL != "" {
@@ -2167,6 +2200,8 @@ func (s *Server) guardAndExecuteGUIStep(
 	repeatLimit := 3
 	if isSingleDigitClickID(act, allEls) {
 		repeatLimit = 6
+	} else if actName == "scroll" || actName == "scroll_until" {
+		repeatLimit = 8
 	}
 	if tripped, cnt := s.Guard.CheckRepeatBreakerWithLimit(sig, repeatLimit); tripped {
 		s.RecordTrace("repeat_breaker", fmt.Sprintf("tripped after %d repeats: %s", cnt, sig), nil)

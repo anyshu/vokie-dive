@@ -1739,3 +1739,327 @@ func TestRepeatTypedURLBlockedAfterOpenURL(t *testing.T) {
 		})
 	}
 }
+
+func TestPrematureDoneRejectedAfterOpenAppWithoutBusinessAction(t *testing.T) {
+	if !requiresFreshBusinessAction("打开 DimAgent 新建对话并输入你好并发送", "打开 DimAgent 新建对话并输入你好并发送") {
+		t.Fatalf("expected requiresFreshBusinessAction=true for 新建/输入/发送")
+	}
+	if requiresFreshBusinessAction("打开 DimAgent", "打开 DimAgent") {
+		t.Fatalf("expected requiresFreshBusinessAction=false for pure open_app goal")
+	}
+
+	var mu sync.Mutex
+	var scenario int
+	var stepCount int
+	var prompts []string
+	var executedActions []string
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+
+		var textPrompt string
+		for _, m := range payload.Messages {
+			if m.Role != "user" {
+				continue
+			}
+			if arr, ok := m.Content.([]any); ok {
+				for _, item := range arr {
+					if part, ok := item.(map[string]any); ok && part["type"] == "text" {
+						textPrompt, _ = part["text"].(string)
+					}
+				}
+			}
+		}
+
+		mu.Lock()
+		stepCount++
+		sc := scenario
+		st := stepCount
+		prompts = append(prompts, textPrompt)
+		mu.Unlock()
+
+		var out string
+		switch sc {
+		case 1:
+			switch st {
+			case 1:
+				out = `{"observed":"桌面","prev_ok":true,"action":"open_app","name":"DimAgent"}`
+			case 2:
+				// Model gets fooled by residual old conversation text after open_app and outputs done immediately
+				out = `{"observed":"看到DimAgent里已有今天天气怎么样","prev_ok":true,"action":"done","summary":"已完成发送"}`
+			case 3:
+				out = `{"observed":"被拦截，点击新建对话","prev_ok":false,"action":"click_id","id":1}`
+			default:
+				out = `{"observed":"已完成新建对话并发送","prev_ok":true,"action":"done","summary":"已新建会话并完成"}`
+			}
+		case 2:
+			switch st {
+			case 1:
+				out = `{"observed":"桌面","prev_ok":true,"action":"open_app","name":"DimAgent"}`
+			default:
+				out = `{"observed":"DimAgent已打开","prev_ok":true,"action":"done","summary":"已打开 DimAgent"}`
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockVLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockVLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 100 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	frameB64 := base64.StdEncoding.EncodeToString([]byte("dimagent-residual-frame"))
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 1,
+					"frontmost_app":     "DimAgent",
+					"window_title":      "DimAgent",
+					"frontmost_pid":     606,
+					"screenshot_b64":    frameB64,
+					"ui_elements": []map[string]any{
+						{"id": 1, "source": "ax", "role": "button", "text": "新建对话", "x": 120, "y": 80, "w": 80, "h": 30},
+					},
+					"ocr_elements": []map[string]any{
+						{"id": 0, "source": "ocr", "role": "text", "text": "今天天气怎么样"},
+					},
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				mu.Lock()
+				executedActions = append(executedActions, asString(act["action"]))
+				mu.Unlock()
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Scenario 1: open_app followed by premature done must be rejected when fresh business action is required
+	mu.Lock()
+	scenario = 1
+	stepCount = 0
+	prompts = nil
+	executedActions = nil
+	mu.Unlock()
+
+	goal := "打开 DimAgent 新建对话并输入今天天气怎么样然后发送"
+	detail, _, _, loopErr := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, goal, goal, false, 6)
+	if loopErr != nil || detail != "已新建会话并完成" {
+		t.Fatalf("expected clean completion after premature_done_rejected, got detail=%q err=%v", detail, loopErr)
+	}
+
+	mu.Lock()
+	if len(prompts) != 4 {
+		t.Fatalf("expected 4 VLM calls (open_app, rejected done, click_id, final done), got %d", len(prompts))
+	}
+	if !strings.Contains(prompts[2], "PREMATURE_DONE_REJECTED:") || !strings.Contains(prompts[2], "仅切换窗口或等待") {
+		t.Fatalf("expected step 3 prompt to include PREMATURE_DONE_REJECTED warning, got:\n%s", prompts[2])
+	}
+	if len(executedActions) != 2 || executedActions[0] != "open_app" || executedActions[1] != "click_id" {
+		t.Fatalf("expected [open_app click_id] executed, got %v", executedActions)
+	}
+	mu.Unlock()
+
+	srv.stateMu.RLock()
+	var sawPrematureTrace bool
+	for _, tr := range srv.traces {
+		if tr.Kind == "premature_done_rejected" {
+			sawPrematureTrace = true
+			break
+		}
+	}
+	srv.stateMu.RUnlock()
+	if !sawPrematureTrace {
+		t.Fatalf("expected premature_done_rejected trace to be recorded")
+	}
+
+	// Scenario 2: pure open_app goal allows done right after open_app
+	srv.Fastpath.DeleteSkill("", "")
+	mu.Lock()
+	scenario = 2
+	stepCount = 0
+	prompts = nil
+	executedActions = nil
+	mu.Unlock()
+	srv.stateMu.Lock()
+	srv.traces = nil
+	srv.stateMu.Unlock()
+
+	detail2, _, _, loopErr2 := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "打开 DimAgent", "打开 DimAgent", false, 4)
+	if loopErr2 != nil || detail2 != "已打开 DimAgent" {
+		t.Fatalf("expected pure open_app goal to finish cleanly, got detail=%q err=%v", detail2, loopErr2)
+	}
+	srv.stateMu.RLock()
+	for _, tr := range srv.traces {
+		if tr.Kind == "premature_done_rejected" {
+			srv.stateMu.RUnlock()
+			t.Fatalf("did not expect premature_done_rejected for pure open_app goal")
+		}
+	}
+	srv.stateMu.RUnlock()
+}
+
+func TestScrollRepeatBreakerRelaxedToEight(t *testing.T) {
+	var mu sync.Mutex
+	var stepCount int
+	var scrollLimit int
+	var executedScrolls int
+
+	mockVLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stepCount++
+		st := stepCount
+		lim := scrollLimit
+		mu.Unlock()
+
+		var out string
+		if st <= lim {
+			out = `{"observed":"长列表滚动查找中","prev_ok":true,"action":"scroll","x":500,"y":600,"dy":-400}`
+		} else {
+			out = `{"observed":"找到目标","prev_ok":true,"action":"done","summary":"滚动后已找到目标"}`
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": out}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockVLM.Close()
+
+	router, err := modelclient.NewRouter(modelclient.Config{
+		Backend:       "openai",
+		DirectorURL:   mockVLM.URL,
+		DirectorModel: "qwen4-35b-a3b",
+		ComposerURL:   mockVLM.URL,
+		ComposerModel: "Qwen3.8-27B",
+		APIKey:        "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{DataDir: t.TempDir(), Router: router, ConfirmTimeout: 100 * time.Millisecond})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := dialTestWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/live/v1")
+	defer client.Close()
+
+	frameB64 := base64.StdEncoding.EncodeToString([]byte("scroll-frame"))
+	go func() {
+		for {
+			msg, err := client.ReadJSON(2 * time.Second)
+			if err != nil {
+				return
+			}
+			typ, _ := msg["type"].(string)
+			reqID, _ := msg["request_id"].(string)
+			switch typ {
+			case "observe_request":
+				_ = client.WriteJSON(map[string]any{
+					"type":              "observe_response",
+					"request_id":        reqID,
+					"observation_epoch": 1,
+					"frontmost_app":     "Google Chrome",
+					"frontmost_pid":     707,
+					"screenshot_b64":    frameB64,
+				})
+			case "execute_action":
+				act, _ := msg["action"].(map[string]any)
+				if act["action"] == "scroll" {
+					mu.Lock()
+					executedScrolls++
+					mu.Unlock()
+				}
+				_ = client.WriteJSON(map[string]any{
+					"type":       "execute_result",
+					"request_id": reqID,
+					"result":     map[string]any{"ok": true},
+				})
+			}
+		}
+	}()
+	for !srv.hasHostConn() {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Subcase 1: 4 identical scrolls must NOT trip repeat_breaker_tripped
+	mu.Lock()
+	stepCount = 0
+	scrollLimit = 4
+	executedScrolls = 0
+	mu.Unlock()
+
+	detail1, _, _, err1 := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "向下滚动选集列表", "向下滚动选集列表", false, 8)
+	if err1 != nil || detail1 != "滚动后已找到目标" {
+		t.Fatalf("expected 4 identical scrolls to complete without repeat_breaker, got detail=%q err=%v", detail1, err1)
+	}
+	mu.Lock()
+	if executedScrolls != 4 {
+		t.Fatalf("expected 4 scrolls executed, got %d", executedScrolls)
+	}
+	mu.Unlock()
+
+	// Subcase 2: 8+ identical scrolls trips repeat_breaker_tripped on the 8th repeat
+	mu.Lock()
+	stepCount = 0
+	scrollLimit = 10
+	executedScrolls = 0
+	mu.Unlock()
+
+	detail2, _, _, err2 := srv.runMultiStepGUILoopWithUtterance(context.Background(), 1, "向下滚动选集列表", "向下滚动选集列表", false, 12)
+	if err2 != nil || !strings.HasPrefix(detail2, "repeat_breaker_tripped:") {
+		t.Fatalf("expected repeat_breaker_tripped on 8th identical scroll, got detail=%q err=%v", detail2, err2)
+	}
+	mu.Lock()
+	if executedScrolls != 7 {
+		t.Fatalf("expected 7 scrolls executed before tripping on 8th, got %d", executedScrolls)
+	}
+	mu.Unlock()
+}
