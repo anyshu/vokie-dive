@@ -41,6 +41,8 @@ final class BrowserBridge: @unchecked Sendable {
     (() => { try {
      const vs = Array.from(document.querySelectorAll('video')).slice(0, 2).map(v => ({
       paused: Boolean(v.paused),
+      readyState: Number.isFinite(v.readyState) ? v.readyState : 0,
+      currentSrc: String(v.currentSrc || v.src || '').slice(0, 180),
       currentTime: Number.isFinite(v.currentTime) ? Math.round(v.currentTime) : 0,
       duration: Number.isFinite(v.duration) ? Math.round(v.duration) : 0
      }));

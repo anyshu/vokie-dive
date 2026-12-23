@@ -468,11 +468,33 @@ def verify_case(
             return "failed", "high_risk_cancelled during Mail send", extra
         if not clean_ok:
             return "failed", f"task_not_clean ({clean_reason})", extra
+        detail_low = detail.lower()
+        mail_fail_markers = ("失败", "未能", "无法发送", "拒绝", "failed", "error", "unable")
+        if any(m in detail_low for m in mail_fail_markers):
+            return "failed", f"VLM reported Mail send failure: {detail!r}", extra
+        mail_dialog_markers = (
+            "不能使用服务器",
+            "拒绝了地址",
+            "没有主题",
+            "试用所选服务器",
+            "编辑邮件",
+            "发送失败",
+            "send anyway",
+            "cannot send message",
+        )
+        visual_low = combined_visual_text.lower()
+        hit_dialog = next((m for m in mail_dialog_markers if m in visual_low), None)
+        if hit_dialog:
+            return "failed", f"Mail error dialog visible on final screen ({hit_dialog!r})", extra
         if mail_info.get("ok") and int(mail_info.get("sent_hits", 0)) >= 1:
             return "passed", f"Verified Sent mailbox hit for tag={tag} (confirm_approved={approved_cnt})", extra
         # Mail Sent mailbox indexing can lag slightly; also check compose window closed + confirm approved
         windows_str = str(mail_info.get("windows", ""))
-        if approved_cnt >= 1 and tag not in windows_str and "撰写" not in windows_str:
+        compose_still_open = (
+            tag in windows_str
+            or any(w in windows_str for w in ("撰写", "新邮件", "无主题", "New Message"))
+        )
+        if approved_cnt >= 1 and not compose_still_open:
             return "passed", f"High-risk send confirmed ({approved_cnt}x) and compose window closed", extra
         return "failed", f"Mail send not verified in Sent mailbox/windows: {mail_info}", extra
 

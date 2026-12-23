@@ -282,6 +282,76 @@ def test_doctor_offline_redacted() -> None:
     print("PASS: test_doctor_offline_redacted")
 
 
+def test_post_submit_visual_verification_fallback() -> None:
+    import vlm_brain
+
+    # 1. System prompt enforces post-submit visual confirmation and forbids bypassing warnings
+    assert "Post-Submit Visual Verification" in vlm_brain.SYSTEM_PROMPT
+    assert "仍然发送" in vlm_brain.SYSTEM_PROMPT
+
+    # 2. _is_form_submit_action distinguishes 1-shot single-field input from form/button submit
+    ui_mail = [{"id": 10, "text": "发送", "x": 960, "y": 40}]
+    assert orchestrator._is_form_submit_action(
+        {"action": "type_text", "id": 12, "text": "你好", "submit": True},
+        ui_mail,
+        is_high_risk=False,
+        prior_type_count=0,
+    ) is False
+    assert orchestrator._is_form_submit_action(
+        {"action": "click_id", "id": 10},
+        ui_mail,
+        is_high_risk=False,
+        prior_type_count=0,
+    ) is True
+    assert orchestrator._is_form_submit_action(
+        {"action": "type_text", "id": 14, "text": "正文", "submit": True},
+        ui_mail,
+        is_high_risk=False,
+        prior_type_count=2,
+    ) is True
+    assert orchestrator._is_form_submit_action(
+        {"action": "click", "x": 500, "y": 500},
+        ui_mail,
+        is_high_risk=True,
+        prior_type_count=0,
+    ) is True
+
+    # 3. _detect_submit_error_or_warning catches SMTP rejection, empty-subject warning, generic form errors & summary bypass
+    smtp_err = orchestrator._detect_submit_error_or_warning(
+        [{"id": 1, "text": "编辑邮件"}, {"id": 2, "text": "试用所选服务器"}],
+        [{"text": "不能使用服务器 Fazhitech 发送邮件"}, {"text": "服务器响应: Was expecting RCPT arg syntax of TO:<address>"}],
+    )
+    assert smtp_err is not None and "不能使用服务器" in smtp_err
+
+    bypass_err = orchestrator._detect_submit_error_or_warning(
+        [],
+        [],
+        done_summary="邮件已发送完成（点击了仍然发送）",
+    )
+    assert bypass_err is not None and "仍然发送" in bypass_err
+
+    form_err = orchestrator._detect_submit_error_or_warning(
+        [{"id": 5, "text": "提交失败：邮箱格式不正确"}],
+        [],
+    )
+    assert form_err is not None and "提交失败" in form_err
+
+    clean_ok = orchestrator._detect_submit_error_or_warning(
+        [{"id": 1, "text": "收件箱"}, {"id": 2, "text": "已发送"}],
+        [{"text": "邮件已发送"}],
+        done_summary="已成功发送邮件并在已发送列表确认",
+    )
+    assert clean_ok is None
+
+    # 4. _has_visual_evidence rejects empty/blind observations
+    assert orchestrator._has_visual_evidence(None) is False
+    assert orchestrator._has_visual_evidence({}) is False
+    assert orchestrator._has_visual_evidence({"frontmost_app": "Mail"}) is False
+    assert orchestrator._has_visual_evidence({"screenshot_b64": "abc"}) is True
+    assert orchestrator._has_visual_evidence({"ui_elements": [{"id": 1, "text": "收件箱"}]}) is True
+    print("PASS: test_post_submit_visual_verification_fallback")
+
+
 if __name__ == "__main__":
     test_redact()
     test_app_notes_and_prompt()
@@ -289,4 +359,5 @@ if __name__ == "__main__":
     test_login_intent_and_confirm_recheck()
     test_mcp_server_round7()
     test_doctor_offline_redacted()
+    test_post_submit_visual_verification_fallback()
     print("ALL ROUND 7 TESTS PASSED")

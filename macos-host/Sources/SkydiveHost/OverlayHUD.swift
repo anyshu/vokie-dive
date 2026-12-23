@@ -1131,6 +1131,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
                 defer: false
             )
             win.level = .screenSaver
+            win.sharingType = .none
             win.isOpaque = false
             win.backgroundColor = .clear
             win.ignoresMouseEvents = true

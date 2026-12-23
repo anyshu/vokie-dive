@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from app_notes import app_notes_store
 from browser_bridge import (
+    annotate_media_transition,
     canonical_browser_app,
     detect_site_from_url,
     execute_browser_js,
@@ -1283,16 +1284,154 @@ def format_step_label(step_idx: int, action_obj: dict[str, Any]) -> str:
     return f"Step {step_idx}: {act}"
 
 
+# Localized system authorization / privilege / security dialogs that must always stay under
+# explicit human control (adapted from EschatiaLabs/localdive #238).
+SYSTEM_AUTH_PROCESS_NAMES = {
+    "securityagent",
+    "coreservicesuiagent",
+    "usernotificationcenter",
+    "keychain access",
+    "钥匙串访问",
+    "installer",
+    "安装器",
+}
+SYSTEM_AUTH_TITLE_PATTERNS = (
+    "keychain",
+    "钥匙串",
+    "touch id",
+    "触控 id",
+    "触摸 id",
+    "需要密码",
+    "输入密码",
+    "系统授权",
+    "隐私与安全性",
+    "privacy & security",
+    "authentication required",
+    "administrator password",
+    "管理员密码",
+    "wants to make changes",
+    "想要进行更改",
+    "allow access",
+    "允许访问",
+    "user account control",
+    "用户帐户控制",
+)
+
+
+_ERROR_DIALOG_MARKERS = (
+    "不能使用服务器",
+    "拒绝了地址",
+    "没有主题",
+    "发送失败",
+    "提交失败",
+    "保存失败",
+    "格式无效",
+    "格式不正确",
+    "不能为空",
+    "必填项",
+    "请填写",
+    "无效的地址",
+    "无法发送",
+    "cannot send",
+    "send anyway",
+    "rejected",
+    "invalid format",
+    "is required",
+    "failed to send",
+    "failed to submit",
+    "submission failed",
+)
+
+
+def extract_error_dialog_snippet(
+    ui_elements: list[dict[str, Any]],
+    ocr_elements: list[dict[str, Any]],
+    window_title: str = "",
+) -> str:
+    """Extract a compact generic error/validation dialog summary from current AX/OCR observations.
+
+    Used to preserve error-recovery context across stateless VLM turns even after the dialog
+    is dismissed, preventing the model from forgetting why the previous submit failed.
+    """
+    hits: list[str] = []
+    seen: set[str] = set()
+    candidates: list[str] = []
+    if window_title:
+        candidates.append(window_title)
+    for item in (ui_elements or [])[:80]:
+        txt = str(item.get("text") or "").strip()
+        if txt:
+            candidates.append(txt)
+    for item in (ocr_elements or [])[:60]:
+        txt = str(item.get("text") or "").strip()
+        if txt:
+            candidates.append(txt)
+
+    for raw in candidates:
+        low = raw.lower()
+        if any(m in low for m in _ERROR_DIALOG_MARKERS):
+            norm = " ".join(raw.split())[:100]
+            if norm and norm not in seen:
+                seen.add(norm)
+                hits.append(norm)
+                if len(hits) >= 3:
+                    break
+    return " | ".join(hits)[:220]
+
+
+def is_turn_fully_refused(step_entries: list[dict[str, Any]]) -> bool:
+    """Return True when a turn produced at least one action and every action was refused/blocked.
+
+    Adapted from walidboulanouar/freefall (2a563a4): prevents a run from burning max_steps
+    when every emitted action is blocked by safety/repeat/stale guards.
+    """
+    if not step_entries:
+        return False
+    refused = 0
+    for item in step_entries:
+        res = item.get("result")
+        if not isinstance(res, dict):
+            return False
+        if (
+            res.get("blocked") is True
+            or res.get("blocked_repeat") is True
+            or res.get("stale_target") is True
+            or res.get("secure_field") is True and res.get("ok") is False
+        ):
+            refused += 1
+        else:
+            return False
+    return refused > 0
+
+
+def is_system_auth_dialog(frontmost_app: str, window_title: str = "") -> bool:
+    """Return True when the foreground window is a system privilege/auth/keychain dialog."""
+    app_low = (frontmost_app or "").strip().lower()
+    if app_low in SYSTEM_AUTH_PROCESS_NAMES:
+        return True
+    title_low = (window_title or "").strip().lower()
+    if title_low and any(pat in title_low for pat in SYSTEM_AUTH_TITLE_PATTERNS):
+        return True
+    return False
+
+
 def requires_safety_confirmation(
     action_obj: dict[str, Any],
     ui_elements: list[dict[str, Any]],
     instruction: str,
     frontmost_app: str = "",
+    window_title: str = "",
 ) -> tuple[bool, str, dict[str, Any] | None]:
     if os.environ.get("SKYDIVE_SAFETY_GATE", "1") == "0":
         return False, "", None
 
     act = action_obj.get("action")
+    if act in ("click", "click_id", "click_text", "type_text", "hotkey") and is_system_auth_dialog(
+        frontmost_app, window_title
+    ):
+        label = (window_title or frontmost_app or "系统授权弹窗").strip()[:28]
+        return True, f"操作系统授权弹窗「{label}」", None
+
     if act == "type_text" and action_obj.get("submit"):
         txt = str(action_obj.get("text", "")).lower()
         for kw in ("rm -rf", "sudo rm"):
@@ -1677,9 +1816,115 @@ def _build_deixis_followup_actions(
 
 
 _COMMIT_ACTION_KEYWORDS = (
-    "发送", "提交", "发布", "付款", "支付", "转账", "确认",
-    "send", "submit", "post",
+    "发送", "提交", "发布", "保存", "付款", "支付", "转账", "确认",
+    "send", "submit", "post", "save",
 )
+
+_SUBMIT_ERROR_UI_MARKERS = (
+    "不能使用服务器",
+    "拒绝了地址",
+    "发送失败",
+    "提交失败",
+    "无法发送",
+    "无法提交",
+    "仍然发送",
+    "没有主题",
+    "此邮件没有主题",
+    "收件人无效",
+    "邮箱格式",
+    "地址无效",
+    "格式不正确",
+    "不能为空",
+    "请填写",
+    "验证失败",
+    "提交出错",
+    "操作失败",
+    "was expecting rcpt",
+    "failed to send",
+    "cannot send",
+    "send anyway",
+    "no subject",
+    "invalid address",
+    "invalid email",
+    "submission failed",
+    "submit failed",
+    "cannot be empty",
+    "is required",
+)
+
+_SUBMIT_BYPASS_SUMMARY_MARKERS = (
+    "仍然发送",
+    "send anyway",
+    "强行发送",
+    "忽略警告",
+)
+
+
+def _is_form_submit_action(
+    action_obj: dict[str, Any],
+    ui_elements: list[dict[str, Any]],
+    *,
+    is_high_risk: bool = False,
+    prior_type_count: int = 0,
+) -> bool:
+    """Return True when an action is a form/button submission requiring post-submit visual verification."""
+    if is_high_risk:
+        return True
+    act = str(action_obj.get("action") or "")
+    if act in ("click_id", "click_text", "click") and _is_commit_or_send_action(action_obj, ui_elements):
+        return True
+    if prior_type_count >= 1 and _is_commit_or_send_action(action_obj, ui_elements):
+        return True
+    return False
+
+
+def _has_visual_evidence(obs: dict[str, Any] | None) -> bool:
+    """Return True if an observation contains usable visual/UI evidence to verify submission outcome."""
+    if not isinstance(obs, dict):
+        return False
+    if obs.get("screenshot_b64") or obs.get("screenshot_path") or obs.get("raw_screenshot_path"):
+        return True
+    if obs.get("ui_elements") or obs.get("ocr_elements"):
+        return True
+    return False
+
+
+def _detect_submit_error_or_warning(
+    ui_elements: list[dict[str, Any]],
+    ocr_elements: list[dict[str, Any]],
+    *,
+    done_summary: str = "",
+    window_title: str = "",
+) -> str | None:
+    """Inspect visual UI/OCR elements and done summary for post-submit error or validation warning dialogs."""
+    summary_low = (done_summary or "").lower()
+    for kw in _SUBMIT_BYPASS_SUMMARY_MARKERS:
+        if kw in summary_low:
+            return f"done_summary indicates bypassed warning ({kw})"
+
+    candidates: list[str] = []
+    if window_title:
+        candidates.append(str(window_title))
+    for el in ui_elements or []:
+        if isinstance(el, dict):
+            txt = str(el.get("text") or "").strip()
+            if txt:
+                candidates.append(txt)
+    for el in ocr_elements or []:
+        if isinstance(el, dict):
+            txt = str(el.get("text") or "").strip()
+            if txt:
+                candidates.append(txt)
+        elif isinstance(el, str) and el.strip():
+            candidates.append(el.strip())
+
+    for text in candidates:
+        low = text.lower()
+        for marker in _SUBMIT_ERROR_UI_MARKERS:
+            if marker in low:
+                snippet = text.replace("\n", " ").strip()[:80]
+                return f"visible submit error/warning on screen: {snippet}"
+    return None
 
 
 def _is_commit_or_send_action(
@@ -1754,8 +1999,15 @@ def _recent_identical_actions(
         prev_act = h.get("action") or {}
         if _action_key(prev_act) != target_key:
             continue
-        total_identical += 1
         res = h.get("result") or {}
+        # Actions aborted due to stale_observation / stale_target were NEVER executed,
+        # so retrying the same action after re-observation must NOT be blocked as a duplicate.
+        if isinstance(res, dict) and (
+            res.get("stale_observation") is True
+            or res.get("stale_target") is True
+        ):
+            continue
+        total_identical += 1
         if isinstance(res, dict) and (
             res.get("screen_changed") is False
             or res.get("ok") is False
@@ -1763,6 +2015,37 @@ def _recent_identical_actions(
         ):
             ineffective_identical += 1
     return total_identical, ineffective_identical
+
+
+def is_premature_search_page_done(
+    instruction: str,
+    current_url: str,
+    step_entries: list[dict[str, Any]],
+    done_summary: str,
+) -> tuple[bool, str]:
+    """Reject returning done on a search results page when the user asked to play a video/episode."""
+    inst = (instruction or "").lower()
+    wants_play = any(k in inst for k in ("播放", "最新一集", "正片", "选集", "play", "watch"))
+    if not wants_play:
+        return False, ""
+    summary_low = (done_summary or "").lower()
+    if any(m in summary_low for m in ("未安装", "找不到", "不存在", "无法", "失败", "not found", "not installed")):
+        return False, ""
+
+    candidate_url = (current_url or "").strip()
+    for entry in reversed(step_entries):
+        act = entry.get("action") or {}
+        if act.get("action") == "open_url" and act.get("url"):
+            candidate_url = str(act.get("url")).strip()
+            break
+    url_low = candidate_url.lower()
+    if not url_low:
+        return False, ""
+    is_playback = any(p in url_low for p in ("/watch", "youtu.be/", "/video/", "/bangumi/play/"))
+    is_search = any(p in url_low for p in ("/search", "search_query=", "keyword=", "/results"))
+    if is_search and not is_playback:
+        return True, candidate_url
+    return False, ""
 
 
 def _is_same_ineffective_target(
@@ -1929,6 +2212,10 @@ async def task_runner_loop() -> None:
             planner_attempted = False
             completed_text_slots: set[str] = set()
             premature_done_rejects = 0
+            submit_verify_rejects = 0
+            last_commit_step = 0
+            last_commit_is_form_submit = False
+            type_text_count = 0
             consecutive_waits = 0
             total_wait_sec = 0.0
             prev_raw_frame: np.ndarray | None = None
@@ -1942,6 +2229,10 @@ async def task_runner_loop() -> None:
             uncertain_reobserve_used = False
             consecutive_blocked_repeats = 0
             consecutive_no_change_clicks = 0
+            consecutive_refused_turns = 0
+            prev_browser_dom: dict[str, Any] | None = None
+            pending_error_repair_context = ""
+            pending_submit_requires_edit = False
             max_steps = continuous_max_steps if task.is_continuous_session else base_max_steps
             step_idx = 1
 
@@ -2670,11 +2961,21 @@ async def task_runner_loop() -> None:
                 current_active_url = str(obs.get("active_url") or "").strip()
                 browser_dom: dict[str, Any] | None = None
                 if is_supported_browser(last_frontmost_app) and not state.dry_run:
+                    # P2 concurrent read-only browser observation (adapted from best-agent #1031):
+                    # fetch active URL and DOM snapshot in parallel when URL was not embedded in obs.
                     if not current_active_url:
-                        current_active_url = await _bridge_get_url(last_frontmost_app, last_frontmost_pid)
+                        fetched_url, raw_dom = await asyncio.gather(
+                            _bridge_get_url(last_frontmost_app, last_frontmost_pid),
+                            _bridge_get_dom(last_frontmost_app, last_frontmost_pid),
+                        )
+                        current_active_url = fetched_url
+                    else:
+                        raw_dom = await _bridge_get_dom(last_frontmost_app, last_frontmost_pid)
                     if current_active_url:
                         _update_browser_context(last_frontmost_app, current_active_url, last_frontmost_pid)
-                    browser_dom = await _bridge_get_dom(last_frontmost_app, last_frontmost_pid)
+                    browser_dom = annotate_media_transition(raw_dom, prev_browser_dom)
+                    if isinstance(raw_dom, dict):
+                        prev_browser_dom = raw_dom
                 screen_info = {
                     "frontmost_app": last_frontmost_app,
                     "window_title": obs.get("window_title", ""),
@@ -2689,6 +2990,18 @@ async def task_runner_loop() -> None:
                     screen_info["active_url"] = current_active_url
                 if browser_dom is not None:
                     screen_info["browser_dom"] = browser_dom
+                if last_commit_step > 0 and step_idx > last_commit_step:
+                    err_snippet = extract_error_dialog_snippet(
+                        ui_elements,
+                        ocr_elements,
+                        window_title=str(obs.get("window_title", "")),
+                    )
+                    if err_snippet:
+                        pending_error_repair_context = err_snippet
+                        pending_submit_requires_edit = True
+                        if "error_dialog_captured" not in task.accel_tags:
+                            task.accel_tags.append("error_dialog_captured")
+
                 session_context = {
                     "recent_tasks": (state.session_memory + session_subgoals)[-3:],
                     "scratchpad": state.scratchpad,
@@ -2696,6 +3009,8 @@ async def task_runner_loop() -> None:
                     "memos": task_memos[-3:],
                     "app_notes": app_notes_store.get_notes_for_app(last_frontmost_app),
                 }
+                if pending_error_repair_context:
+                    session_context["repair_context"] = pending_error_repair_context
                 if task_plan is not None:
                     session_context["task_plan_block"] = task_planner.format_plan_for_prompt(
                         task_plan,
@@ -2901,6 +3216,129 @@ async def task_runner_loop() -> None:
                                         flush=True,
                                     )
                                     break
+                                step_entries_now = [h for h in history if h.get("step") == step_idx]
+                                is_search_done, search_url_hit = is_premature_search_page_done(
+                                    working_instruction,
+                                    current_active_url,
+                                    step_entries_now,
+                                    done_summary,
+                                )
+                                if is_search_done and premature_done_rejects < 2 and step_idx < max_steps:
+                                    premature_done_rejects += 1
+                                    if "premature_done_rejected" not in task.accel_tags:
+                                        task.accel_tags.append("premature_done_rejected")
+                                    history.append(
+                                        {
+                                            "step": step_idx,
+                                            "action": action_obj,
+                                            "result": {
+                                                "ok": False,
+                                                "note": (
+                                                    f"CRITICAL: You are only on a search results page ({search_url_hit}), "
+                                                    "NOT a video playback page! Do NOT return done yet — wait for search results to load, "
+                                                    "click the target video/episode, and confirm playback starts."
+                                                ),
+                                            },
+                                            "ui_elements": ui_elements,
+                                        }
+                                    )
+                                    print(
+                                        f"[task {task.id}] Rejected premature done on search page at step {step_idx}: {search_url_hit}",
+                                        flush=True,
+                                    )
+                                    break
+                                if (
+                                    last_commit_step > 0
+                                    and submit_verify_rejects < 2
+                                    and step_idx < max_steps
+                                    and not any(m in done_summary.lower() for m in _failure_markers)
+                                ):
+                                    if last_commit_is_form_submit and last_commit_step == step_idx:
+                                        submit_verify_rejects += 1
+                                        if "submit_visual_verify_pending" not in task.accel_tags:
+                                            task.accel_tags.append("submit_visual_verify_pending")
+                                        history.append(
+                                            {
+                                                "step": step_idx,
+                                                "action": action_obj,
+                                                "result": {
+                                                    "ok": False,
+                                                    "note": (
+                                                        "CRITICAL: You performed a form/button submit action in this same step "
+                                                        "without visually inspecting the post-submit result. Wait for the fresh "
+                                                        "screenshot to visually verify the submission succeeded and no error or "
+                                                        "warning dialog appeared before returning done."
+                                                    ),
+                                                },
+                                                "ui_elements": ui_elements,
+                                            }
+                                        )
+                                        print(
+                                            f"[task {task.id}] Rejected unverified same-batch submit+done at step {step_idx}; forcing visual verify",
+                                            flush=True,
+                                        )
+                                        break
+
+                                    check_ui = ui_elements
+                                    check_ocr = ocr_elements
+                                    check_win = str(obs.get("window_title", ""))
+                                    visual_ok = _has_visual_evidence(obs)
+                                    if (
+                                        last_commit_is_form_submit
+                                        and not state.dry_run
+                                        and step_idx - last_commit_step <= 1
+                                    ):
+                                        verify_delay_ms = int(os.environ.get("SKYDIVE_POST_SUBMIT_VERIFY_DELAY_MS", "600") or "600")
+                                        if verify_delay_ms > 0:
+                                            await asyncio.sleep(min(verify_delay_ms, 2000) / 1000.0)
+                                        try:
+                                            fresh_obs = await host_rpc("observe_request", timeout=10.0)
+                                            if _has_visual_evidence(fresh_obs):
+                                                check_ui = fresh_obs.get("ui_elements") or []
+                                                check_ocr = fresh_obs.get("ocr_elements") or []
+                                                check_win = str(fresh_obs.get("window_title", ""))
+                                                visual_ok = True
+                                            else:
+                                                visual_ok = False
+                                        except Exception as exc:
+                                            visual_ok = False
+                                            print(
+                                                f"[task {task.id}] Post-submit visual re-observe failed at step {step_idx}: {exc}",
+                                                flush=True,
+                                            )
+
+                                    submit_err = _detect_submit_error_or_warning(
+                                        check_ui,
+                                        check_ocr,
+                                        done_summary=done_summary,
+                                        window_title=check_win,
+                                    )
+                                    if submit_err or (last_commit_is_form_submit and not visual_ok):
+                                        submit_verify_rejects += 1
+                                        tag = "submit_visual_verify_rejected" if submit_err else "submit_visual_unverified"
+                                        if tag not in task.accel_tags:
+                                            task.accel_tags.append(tag)
+                                        err_reason = submit_err or "unable to capture visual confirmation after submit"
+                                        history.append(
+                                            {
+                                                "step": step_idx,
+                                                "action": action_obj,
+                                                "result": {
+                                                    "ok": False,
+                                                    "note": (
+                                                        f"CRITICAL: Post-submit visual verification failed ({err_reason}). "
+                                                        "Do NOT bypass validation warnings or claim done without visual confirmation; "
+                                                        "inspect the current screenshot, cancel/edit any error dialog, fix the misfiled/missing fields, and resubmit."
+                                                    ),
+                                                },
+                                                "ui_elements": check_ui,
+                                            }
+                                        )
+                                        print(
+                                            f"[task {task.id}] Rejected done at step {step_idx} ({tag}: {err_reason})",
+                                            flush=True,
+                                        )
+                                        break
                                 if action_obj.get("note"):
                                     state.scratchpad = str(action_obj["note"]).strip()
 
@@ -3112,8 +3550,43 @@ async def task_runner_loop() -> None:
                                     )
                                     break
 
+                            if (
+                                pending_submit_requires_edit
+                                and _is_commit_or_send_action(action_obj, ui_elements)
+                            ):
+                                if "unmodified_resubmit_guard" not in task.accel_tags:
+                                    task.accel_tags.append("unmodified_resubmit_guard")
+                                history.append(
+                                    {
+                                        "step": step_idx,
+                                        "action": action_obj,
+                                        "result": {
+                                            "ok": False,
+                                            "blocked_repeat": True,
+                                            "unmodified_resubmit": True,
+                                            "note": (
+                                                "CRITICAL: Blocked unmodified re-submit! The previous submit failed "
+                                                f"with error: [{pending_error_repair_context}]. You have NOT edited "
+                                                "any form field since the error appeared. Fix the invalid/misplaced "
+                                                "field first (e.g. clear/move misfiled text or fill missing required "
+                                                "fields) BEFORE clicking submit/send again."
+                                            ),
+                                        },
+                                        "ui_elements": ui_elements,
+                                    }
+                                )
+                                print(
+                                    f"[task {task.id}] Blocked unmodified re-submit at step {step_idx} (repair={pending_error_repair_context[:80]})",
+                                    flush=True,
+                                )
+                                break
+
                             need_confirm, confirm_desc, target_el = requires_safety_confirmation(
-                                action_obj, ui_elements, task.instruction, frontmost_app=last_frontmost_app
+                                action_obj,
+                                ui_elements,
+                                task.instruction,
+                                frontmost_app=last_frontmost_app,
+                                window_title=str(obs.get("window_title", "")),
                             )
                             if task.is_continuous_session and (state.in_speech or not state.live_speech_settled):
                                 safety_grade = classify_action_stream_safety(
@@ -3240,6 +3713,8 @@ async def task_runner_loop() -> None:
                                         exec_payload["wait_settle"] = False if act_name in ("hover", "annotate") else True
                                         if act_name == "type_text":
                                             exec_payload["allow_secure"] = allow_secure_type
+                                            if last_frontmost_pid > 0:
+                                                exec_payload["expected_pid"] = last_frontmost_pid
                                         if state.cursorless and act_name in ("click_id", "type_text"):
                                             exec_payload["cursorless"] = True
                                         if act_name == "type_text" and "live_steer" in task.accel_tags and "replace" not in exec_payload:
@@ -3250,6 +3725,32 @@ async def task_runner_loop() -> None:
                                         finally:
                                             task.exec_ms += max(0, int((time.monotonic() - t_exec0) * 1000))
                                         result_obj = exec_resp.get("result", exec_resp)
+                                        if (
+                                            act_name == "type_text"
+                                            and not (isinstance(result_obj, dict) and result_obj.get("ok") is False)
+                                        ):
+                                            type_text_count += 1
+                                            if not (isinstance(result_obj, dict) and result_obj.get("type_unverified") is True):
+                                                pending_submit_requires_edit = False
+                                        elif (
+                                            act_name == "hotkey"
+                                            and not (isinstance(result_obj, dict) and result_obj.get("ok") is False)
+                                        ):
+                                            hkeys = {str(k).lower() for k in (action_obj.get("keys") or [])}
+                                            if hkeys & {"backspace", "delete", "v", "x", "z"}:
+                                                pending_submit_requires_edit = False
+                                        if (
+                                            not (isinstance(result_obj, dict) and result_obj.get("ok") is False)
+                                            and (_is_commit_or_send_action(action_obj, ui_elements) or need_confirm)
+                                        ):
+                                            last_commit_step = step_idx
+                                            if _is_form_submit_action(
+                                                action_obj,
+                                                ui_elements,
+                                                is_high_risk=need_confirm,
+                                                prior_type_count=max(0, type_text_count - (1 if act_name == "type_text" else 0)),
+                                            ):
+                                                last_commit_is_form_submit = True
                                         if (
                                             act_name == "type_text"
                                             and task_plan is not None
@@ -3395,6 +3896,38 @@ async def task_runner_loop() -> None:
                                 )
                                 break
 
+                            if isinstance(result_obj, dict) and result_obj.get("user_takeover") is True:
+                                record_trace_event(
+                                    "user_pointer_takeover",
+                                    run_id=task.id,
+                                    detail=str(result_obj.get("detail", "user took over pointer")),
+                                )
+                                task.status = "cancelled"
+                                task.summary = "检测到用户接管鼠标，已暂停当前操作"
+                                await send_host_json({"type": "feedback_sound", "kind": "stopped"})
+                                finished = True
+                                break
+
+                            if isinstance(result_obj, dict) and result_obj.get("stale_target") is True:
+                                result_obj = dict(result_obj)
+                                result_obj.setdefault(
+                                    "note",
+                                    "CRITICAL: Foreground window changed before typing (stale_target); "
+                                    "keystrokes were NOT sent. Re-observe live UI before continuing.",
+                                )
+                                need_skill_fallback = False
+                                break
+
+                            if isinstance(result_obj, dict) and result_obj.get("type_unverified") is True:
+                                if "type_unverified" not in task.accel_tags:
+                                    task.accel_tags.append("type_unverified")
+                                need_skill_fallback = False
+                                print(
+                                    f"[task {task.id}] Post-type AX readback did not confirm text at step {step_idx}; breaking micro-batch to re-observe",
+                                    flush=True,
+                                )
+                                break
+
                             if isinstance(result_obj, dict) and result_obj.get("ok") is False:
                                 if source_tag == "skill_cache" and attempt == 0 and not task_write_uncertain:
                                     skill_cache.invalidate(working_instruction, state.installed_apps, last_frontmost_app)
@@ -3437,6 +3970,25 @@ async def task_runner_loop() -> None:
                     f"prompt_tokens={prompt_tok if prompt_tok is not None else '-'}",
                     flush=True,
                 )
+
+                if not finished:
+                    step_entries = [h for h in history if h.get("step") == step_idx]
+                    if is_turn_fully_refused(step_entries):
+                        consecutive_refused_turns += 1
+                        if consecutive_refused_turns >= 3:
+                            record_trace_event(
+                                "consecutive_refused_fuse",
+                                run_id=task.id,
+                                detail=f"stopped after {consecutive_refused_turns} consecutive all-refused turns",
+                            )
+                            task.status = "failed"
+                            task.summary = "连续 3 轮操作被安全或重复护栏拦截，已安全中止"
+                            if "refusal_fuse" not in task.accel_tags:
+                                task.accel_tags.append("refusal_fuse")
+                            await send_host_json({"type": "feedback_sound", "kind": "stopped"})
+                            finished = True
+                    elif step_entries:
+                        consecutive_refused_turns = 0
 
                 if finished:
                     break

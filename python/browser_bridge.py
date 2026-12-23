@@ -247,6 +247,8 @@ _DOM_SNAPSHOT_JS = (
     "(() => { try {"
     " const vs = Array.from(document.querySelectorAll('video')).slice(0, 2).map(v => ({"
     " paused: Boolean(v.paused),"
+    " readyState: Number.isFinite(v.readyState) ? v.readyState : 0,"
+    " currentSrc: String(v.currentSrc || v.src || '').slice(0, 180),"
     " currentTime: Number.isFinite(v.currentTime) ? Math.round(v.currentTime) : 0,"
     " duration: Number.isFinite(v.duration) ? Math.round(v.duration) : 0"
     " }));"
@@ -281,6 +283,61 @@ def get_browser_dom_snapshot(app_name: str) -> dict[str, Any] | None:
         return None
 
 
+def annotate_media_transition(
+    dom_snap: dict[str, Any] | None,
+    prev_dom: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Detect episode/source transition where page title/URL changed before <video> swapped source.
+
+    Adapted from best-agent (#1025): sites like Bilibili frequently update document.title
+    before swapping video.currentSrc, so stale playback state from the previous episode must
+    not be misattributed to the newly selected episode.
+    """
+    if not isinstance(dom_snap, dict):
+        return dom_snap
+    out = dict(dom_snap)
+    videos = dom_snap.get("videos")
+    if not isinstance(videos, list) or not videos:
+        return out
+    prev_title = str((prev_dom or {}).get("title") or "").strip()
+    curr_title = str(dom_snap.get("title") or "").strip()
+    prev_url = str((prev_dom or {}).get("url") or "").strip()
+    curr_url = str(dom_snap.get("url") or "").strip()
+    title_or_url_changed = bool(
+        prev_dom
+        and (
+            (prev_title and curr_title and prev_title != curr_title)
+            or (prev_url and curr_url and prev_url != curr_url)
+        )
+    )
+    prev_srcs: set[str] = set()
+    if isinstance((prev_dom or {}).get("videos"), list):
+        for pv in prev_dom["videos"][:2]:
+            if isinstance(pv, dict):
+                psrc = str(pv.get("currentSrc") or "").strip()
+                if psrc:
+                    prev_srcs.add(psrc)
+    enriched_videos: list[dict[str, Any]] = []
+    any_transitioning = False
+    for v in videos[:2]:
+        if not isinstance(v, dict):
+            continue
+        nv = dict(v)
+        csrc = str(nv.get("currentSrc") or "").strip()
+        ready_raw = nv.get("readyState")
+        ready_state = int(ready_raw) if isinstance(ready_raw, (int, float)) else None
+        if title_or_url_changed and csrc and csrc in prev_srcs:
+            nv["transitioning"] = True
+            any_transitioning = True
+        elif ready_state is not None and ready_state < 2:
+            nv["loading"] = True
+        enriched_videos.append(nv)
+    out["videos"] = enriched_videos
+    if any_transitioning:
+        out["media_transitioning"] = True
+    return out
+
+
 def format_dom_snapshot_line(dom_snap: dict[str, Any] | None) -> str:
     """Format a compact one-line video DOM summary for VLM prompts, or empty string."""
     if not isinstance(dom_snap, dict):
@@ -292,9 +349,20 @@ def format_dom_snapshot_line(dom_snap: dict[str, Any] | None) -> str:
     for idx, v in enumerate(videos[:2]):
         if not isinstance(v, dict):
             continue
-        paused_str = "true" if v.get("paused") else "false"
         cur_t = int(v.get("currentTime", 0) or 0)
         dur_t = int(v.get("duration", 0) or 0)
+        if v.get("transitioning"):
+            parts.append(
+                f"video[{idx}]: transitioning=true (title/URL changed before media source swapped; "
+                f"do NOT treat prior playback as new episode playing)"
+            )
+            continue
+        if v.get("loading"):
+            parts.append(
+                f"video[{idx}]: loading=true readyState={int(v.get('readyState', 0) or 0)} time={cur_t}s/{dur_t}s"
+            )
+            continue
+        paused_str = "true" if v.get("paused") else "false"
         parts.append(f"video[{idx}]: paused={paused_str} time={cur_t}s/{dur_t}s")
     return ", ".join(parts)
 

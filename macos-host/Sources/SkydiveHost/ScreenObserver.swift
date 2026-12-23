@@ -1722,7 +1722,34 @@ final class ScreenObserver: @unchecked Sendable {
                             placeholder: attrs[kAXPlaceholderValueAttribute] as? String,
                             value: attrs[kAXValueAttribute] as? String
                         )
-                        let clipped = String(sanitized.label.replacingOccurrences(of: "\n", with: " ").prefix(40))
+                        var clipped = String(sanitized.label.replacingOccurrences(of: "\n", with: " ").prefix(40))
+                        // For macOS native form inputs (e.g. Apple Mail To/Cc/Subject, System Settings),
+                        // resolve kAXTitleUIElementAttribute so unlabeled fields carry their semantic label.
+                        if (shortRole == "input" || shortRole == "search"), !sanitized.isSecure {
+                            var titleElRef: CFTypeRef?
+                            if AXUIElementCopyAttributeValue(current, kAXTitleUIElementAttribute as CFString, &titleElRef) == .success,
+                               let rawTitleEl = titleElRef,
+                               CFGetTypeID(rawTitleEl) == AXUIElementGetTypeID() {
+                                let titleEl = unsafeBitCast(rawTitleEl, to: AXUIElement.self)
+                                var lblRef: CFTypeRef?
+                                var resolvedLabel = ""
+                                if AXUIElementCopyAttributeValue(titleEl, kAXValueAttribute as CFString, &lblRef) == .success,
+                                   let s = trimmedString(from: lblRef) {
+                                    resolvedLabel = s
+                                } else if AXUIElementCopyAttributeValue(titleEl, kAXTitleAttribute as CFString, &lblRef) == .success,
+                                          let s = trimmedString(from: lblRef) {
+                                    resolvedLabel = s
+                                }
+                                if !resolvedLabel.isEmpty {
+                                    let cleanLbl = String(resolvedLabel.replacingOccurrences(of: "\n", with: " ").prefix(20))
+                                    if clipped.isEmpty {
+                                        clipped = cleanLbl
+                                    } else if !clipped.hasPrefix(cleanLbl) {
+                                        clipped = String("\(cleanLbl) \(clipped)".prefix(40))
+                                    }
+                                }
+                            }
+                        }
 
                         let skipStaticText = (shortRole == "text") && (clipped.isEmpty || clipped.count > 32 || size.height > 48)
                         let isScrollbarSliver = clipped.isEmpty
@@ -1812,8 +1839,61 @@ final class ScreenObserver: @unchecked Sendable {
             }
         }
 
+        let labeledAX = Self.attachAdjacentFormLabels(to: rawAX)
         let elapsedSeconds = CFAbsoluteTimeGetCurrent() - startTs
-        return (rawAX, visited, timedOut, elapsedSeconds)
+        return (labeledAX, visited, timedOut, elapsedSeconds)
+    }
+
+    /// Pair unlabeled `input` / `search` AX elements with the closest `text` label on the same
+    /// horizontal row to their left (e.g. Apple Mail's "收件人：", "抄送：", "主题：").
+    static func attachAdjacentFormLabels(
+        to items: [(element: UIElement, ref: AXUIElement)]
+    ) -> [(element: UIElement, ref: AXUIElement)] {
+        let labelCandidates = items.compactMap { item -> UIElement? in
+            let el = item.element
+            guard el.role == "text", !el.text.isEmpty, el.text.count <= 20, el.h <= 45 else {
+                return nil
+            }
+            return el
+        }
+        guard !labelCandidates.isEmpty else { return items }
+
+        return items.map { item in
+            let el = item.element
+            guard (el.role == "input" || el.role == "search"), el.text.isEmpty else {
+                return item
+            }
+            let inputLeft = el.x - el.w / 2
+            var bestLabel: UIElement? = nil
+            var bestGap = Int.max
+            for lbl in labelCandidates {
+                let dy = abs(lbl.y - el.y)
+                if dy > 22 { continue }
+                let lblRight = lbl.x + lbl.w / 2
+                // Label must sit to the left of (or slightly overlapping) the input's left edge
+                if lblRight > inputLeft + 40 { continue }
+                let gap = max(0, inputLeft - lblRight)
+                if gap > 160 { continue }
+                let score = gap + dy * 3
+                if score < bestGap {
+                    bestGap = score
+                    bestLabel = lbl
+                }
+            }
+            guard let matched = bestLabel else { return item }
+            let updated = UIElement(
+                id: el.id,
+                source: el.source,
+                role: el.role,
+                text: matched.text,
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h,
+                href: el.href
+            )
+            return (element: updated, ref: item.ref)
+        }
     }
 
     func extractAXElements(pid: pid_t, captureRect: CGRect) -> [(element: UIElement, ref: AXUIElement)] {
@@ -2291,15 +2371,154 @@ final class ScreenObserver: @unchecked Sendable {
         return mainLike.first
     }
 
+    /// Exclude localized macOS Dock backdrop (`com.apple.dock`, e.g. "程序坞" on zh-CN)
+    /// and Window Server hardware cursor sprite (`kCGCursorWindowLevelKey`) from window/occlusion checks.
+    /// Adapted from Valen-Team/open-skydive (#198).
+    static func isSystemOverlayOrCursorWindow(bundleID: String?, ownerName: String?, layer: Int) -> Bool {
+        let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
+        if layer == cursorLevel {
+            return true
+        }
+        let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+        let normBundle = (bundleID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normOwner = (ownerName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if layer == dockLevel && (normBundle == "com.apple.dock" || normOwner == "Dock" || normOwner == "程序坞") {
+            return true
+        }
+        return false
+    }
+
+    /// Snapshot of the latest full-resolution CGImage (used for local scroll-motion verification).
+    func latestCGImageSnapshot() -> CGImage? {
+        return withLock { _latestFullResCGImage }
+    }
+
+    /// Compare vertical pixel motion near `(normX, normY)` in 0..1000 space to verify
+    /// that a scroll event actually moved content in the expected direction (`dy`).
+    /// Adapted from saadkamal/opensky (`app/controls/outcome.js`, MIT License).
+    static func scrollMoved(
+        before: CGImage,
+        after: CGImage,
+        normX: Double,
+        normY: Double,
+        dy: Int32
+    ) -> Bool {
+        guard dy != 0, normX >= 0, normX <= 1000, normY >= 0, normY <= 1000 else {
+            return false
+        }
+        let targetW = min(320, before.width)
+        let targetH = min(200, before.height)
+        guard targetW >= 32, targetH >= 32 else { return false }
+
+        func rasterizeRGBA(_ img: CGImage) -> [UInt8]? {
+            var buf = [UInt8](repeating: 0, count: targetW * targetH * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &buf,
+                width: targetW,
+                height: targetH,
+                bitsPerComponent: 8,
+                bytesPerRow: targetW * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return nil
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            return buf
+        }
+
+        guard let a = rasterizeRGBA(before), let b = rasterizeRGBA(after) else {
+            return false
+        }
+
+        let cx = Int((normX * Double(targetW - 1) / 1000.0).rounded())
+        let cy = Int((normY * Double(targetH - 1) / 1000.0).rounded())
+        let gap = max(2, targetW / 55)
+        let stride = targetW * 4
+
+        @inline(__always)
+        func dist(_ ia: Int, _ ib: Int) -> Int {
+            return abs(Int(a[ia]) - Int(b[ib]))
+                + abs(Int(a[ia + 1]) - Int(b[ib + 1]))
+                + abs(Int(a[ia + 2]) - Int(b[ib + 2]))
+        }
+
+        struct Sample { let idx: Int; let row: Int; let line: Int }
+        var samples: [Sample] = []
+        let radius = Int(ceil(Double(targetH) * 0.38))
+        let rowStart = max(0, cy - radius)
+        let rowEnd = min(targetH, cy + radius)
+        let rowStep = max(1, Int(ceil(Double(targetH) / 100.0)))
+        var row = rowStart
+        while row < rowEnd {
+            for line in -4...4 {
+                let col = cx + line * gap
+                if col < 0 || col >= targetW { continue }
+                let idx = row * stride + col * 4
+                if dist(idx, idx) > 105 {
+                    samples.append(Sample(idx: idx, row: row, line: line))
+                }
+            }
+            row += rowStep
+        }
+        guard samples.count >= 12 else { return false }
+
+        func bestScore(direction: Int) -> Int {
+            var best = 0
+            let maxShift = Int(Double(targetH) * 0.88)
+            guard maxShift >= 2 else { return 0 }
+            for shift in 2..<maxShift {
+                let delta = shift * direction
+                var total = 0
+                var hits = 0
+                var linesMask = 0
+                var firstRow = targetH
+                var lastRow = 0
+                for s in samples {
+                    let fromRow = s.row + delta
+                    if fromRow < 0 || fromRow >= targetH { continue }
+                    total += 1
+                    if dist(s.idx + delta * stride, s.idx) < 56 {
+                        hits += 1
+                        linesMask |= (1 << (s.line + 4))
+                        if s.row < firstRow { firstRow = s.row }
+                        if s.row > lastRow { lastRow = s.row }
+                    }
+                }
+                if hits >= 12,
+                   (linesMask & (linesMask - 1)) != 0,
+                   Double(lastRow - firstRow) >= Double(targetH) * 0.08,
+                   Double(hits) >= Double(total) * 0.65 {
+                    if hits > best { best = hits }
+                }
+            }
+            return best
+        }
+
+        // On macOS CGEvent scroll wheel: dy < 0 scrolls content UP (viewport down),
+        // dy > 0 scrolls content DOWN (viewport up). Check both expected & opposite signs.
+        let dir = dy > 0 ? 1 : -1
+        let forward = bestScore(direction: dir)
+        let backward = bestScore(direction: -dir)
+        return Double(forward) >= Double(samples.count) * 0.25 && Double(forward) > Double(backward) * 1.12
+    }
+
     private func findFrontmostWindowViaCG(pid: pid_t, frontName: String) -> (rect: CGRect, title: String)? {
         guard pid > 0, frontName != "Finder" else { return nil }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
         var candidates: [(rect: CGRect, title: String)] = []
+        let ownerBundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
         for info in list {
             guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
             let layer = info[kCGWindowLayer as String] as? Int ?? -1
+            let ownerName = info[kCGWindowOwnerName as String] as? String
+            if Self.isSystemOverlayOrCursorWindow(bundleID: ownerBundleID, ownerName: ownerName, layer: layer) {
+                continue
+            }
             if layer != 0 { continue }
             if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],

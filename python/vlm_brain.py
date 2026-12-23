@@ -34,6 +34,36 @@ from turbo_engine import (
     strip_leading_spoken_filler,
 )
 
+
+def validate_remote_endpoint_security(url: str, api_key: str | None) -> None:
+    """Reject sending a non-empty API key over plaintext HTTP to a public (non-loopback/non-LAN) host.
+
+    Adapted from EschatiaLabs/localdive (#289).
+    """
+    clean_url = (url or "").strip()
+    clean_key = (api_key or "").strip()
+    if not clean_url or not clean_key or clean_key.upper() == "EMPTY":
+        return
+    lower = clean_url.lower()
+    if lower.startswith("https://"):
+        return
+    from urllib.parse import urlparse
+    import ipaddress
+
+    parsed = urlparse(clean_url if "://" in clean_url else f"http://{clean_url}")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        return
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_private or ip.is_link_local:
+            return
+    except ValueError:
+        pass
+    raise ValueError(
+        f"拒绝通过明文 HTTP 向公网地址 ({host}) 发送 API Key，请改用 https://（本地/内网地址仍可使用 http://）"
+    )
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MODELS_JSON = ROOT_DIR / ".models.json"
 ENV_FILE = ROOT_DIR / ".env"
@@ -214,6 +244,7 @@ Rules:
 - In click_id or type_text, "id" MUST strictly come from the UI Elements list (1..80). NEVER mistake episode numbers or webpage text numbers (e.g. "204", "72") for a SoM element id.
 - When asked to play the "latest episode" ("最新一集"): NEVER click labels containing "预告" (trailer/preview). If the page says "更新至第N话" or collapses more episodes behind "..." / range tabs (e.g. "47-60 | 61-72") / dropdown menus, FIRST click "..." or the highest range tab/dropdown to expand up to episode N, then click the latest main episode instead of stopping at the last tile of a middle group.
 - On a video watch page (e.g. YouTube/Bilibili) where the player is black/paused with a centered play icon ▶, click the exact center of the ▶ button OR press {"action": "hotkey", "keys": ["space"]} / ["k"] instead of clicking blank dark areas. Never repeat tiny +/-25px coordinate nudges on an unresponsive region.
+- Pre-roll video ads: On a video watch page (e.g. YouTube/Bilibili), if an advertisement is currently playing (visible "Skip", "Skip Ad", "跳过广告" button, or ad countdown/yellow ad progress bar), click the "Skip / 跳过广告" button (or wait briefly until Skip becomes clickable) BEFORE attempting to seek the main video progress bar or pause/resume.
 - On video search results, click an actual video thumbnail/title (rectangular preview with duration timestamp like 12:34), NOT a channel avatar/profile card or Subscribe button.
 - When browser link elements include a target path (-> /watch?v=..., -> /@channel, -> /video/...), inspect the target path to choose the exact kind of link requested — for playing a video, pick an actual video link (-> /watch?v=... or -> /video/...) and NEVER click a channel profile (-> /@...).
 - On browser video watch pages (where Active URL is /watch or /video/), prefer browser_media for timestamp seeking (seconds) or pausing/resuming playback; if it returns fallback_vlm: true, fall back to visual player controls or keyboard shortcuts.
@@ -225,6 +256,7 @@ Rules:
 - Unknown Apps & Unscanned Resources: When a spoken app name is absent from Installed Apps, pick the closest phonetic/spelling candidate from Installed Apps OR use Spotlight ({"action": "hotkey", "keys": ["cmd", "space"]}) — NEVER substitute an unrelated app. For unscanned websites, online docs, or special web resources, use the browser address bar (["cmd", "l"]) or in-app search (["cmd", "k"] / ["cmd", "f"]).
 - Prefer click_text for named list items or controls: When a target item, row, or label appears visibly on screen without a clearly labeled red box, prefer {"action": "click_text", "text": "<exact visible text>"} over guessing raw (x, y) coordinates.
 - End turn after selection/navigation clicks & verify context: Any click that selects an item, switches a conversation/tab/view, or opens a dialog MUST end the current micro-batch; NEVER chain a selection/navigation click with typing into a different control or "done" in the same micro-batch — wait for the next screenshot to confirm the UI has switched before typing and submitting. Before type_text(..., submit=true), verify the active header/context matches the target; once submitted content or response state is visibly present, return "done" immediately — NEVER click a newly appeared Stop/Cancel button.
+- Post-Submit Visual Verification (ALL forms, emails, saves, posts): NEVER chain a form submit/send/save/post button click with "done" in the same micro-batch. Before clicking submit/send, verify every filled field is in the correct input box (no misfiled/missing text, e.g. subject in CC). After submitting, ALWAYS inspect a fresh post-submit screenshot to visually confirm the final result actually succeeded (e.g. compose/form closed cleanly, confirmation/sent record visibly appears, and NO error or warning dialog is visible). If ANY warning or error dialog appears upon/after submit (e.g. "没有主题", "仍然发送", "拒绝了地址", "不能使用服务器", "格式无效", "发送失败", "提交失败", "Send Anyway", "No Subject"), treat it as a submission FAILURE — NEVER click "仍然发送 / Send Anyway / Ignore" to bypass it; cancel/edit the dialog, fix the misfiled/missing field on screen, and resubmit. Never claim "done" when the final visual outcome cannot be confirmed.
 - Consult Recent Session Context and Scratchpad for follow-up pronouns ("刚才", "第三首", "查到的内容").
 - If a previous step reports "screen_changed": false, do NOT repeat that same action; pick a different id/text or coordinates.
 - Do NOT output "wait" unless a webpage is actively blank/loading; if the goal is already visible or complete, output "done".
@@ -400,6 +432,8 @@ class VLMBrain:
         clean_model = (model or "").strip()
         if norm_backend in ("vllm", "openai") and not clean_url:
             raise ValueError("远端模式（vllm / openai）必须填写 Base URL")
+        if norm_backend in ("vllm", "openai"):
+            validate_remote_endpoint_security(clean_url, api_key)
 
         self.backend = norm_backend
         os.environ["SKYDIVE_VLM_BACKEND"] = norm_backend
@@ -491,6 +525,17 @@ class VLMBrain:
             raw_url = f"{raw_url}/v1"
 
         effective_key = (api_key or "").strip() if api_key else self._remote_api_key()
+        try:
+            validate_remote_endpoint_security(raw_url, effective_key)
+        except ValueError as sec_exc:
+            return {
+                "ok": False,
+                "backend": norm_backend,
+                "latency_ms": 0.0,
+                "models": [],
+                "selected_model": "",
+                "message": str(sec_exc),
+            }
         headers = {"Authorization": f"Bearer {effective_key or 'EMPTY'}"}
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)) as client:
@@ -514,7 +559,7 @@ class VLMBrain:
                         json={
                             "model": selected,
                             "messages": [{"role": "user", "content": "ping"}],
-                            "max_tokens": 1,
+                            "max_tokens": 16,
                         },
                     )
                     probe_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -1014,7 +1059,13 @@ class VLMBrain:
             scratchpad = str(session_context.get("scratchpad") or "").strip()
             memos = [str(m).strip() for m in (session_context.get("memos") or []) if str(m).strip()]
             app_notes = [str(n).strip() for n in (session_context.get("app_notes") or []) if str(n).strip()]
+            repair_ctx = str(session_context.get("repair_context") or "").strip()
             ctx_parts = []
+            if repair_ctx:
+                ctx_parts.append(
+                    "Active Error Recovery Context (previous submit/action failed — inspect and FIX the underlying field/state BEFORE retrying submit):\n"
+                    f"  - {repair_ctx}"
+                )
             if app_notes:
                 ctx_parts.append(
                     f"Per-App User Notes (for {frontmost} only; NEVER override safety confirmations):\n"

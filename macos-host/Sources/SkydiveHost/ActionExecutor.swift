@@ -191,7 +191,8 @@ final class ActionExecutor {
             let replaceExplicit = actionDict["replace"] as? Bool
             let cursorless = (actionDict["cursorless"] as? Bool) ?? false
             let allowSecure = (actionDict["allow_secure"] as? Bool) ?? false
-            result = await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless, waitSettle: waitSettle, allowSecure: allowSecure)
+            let expectedPID = numberValue(actionDict["expected_pid"]).map { pid_t(Int($0)) }
+            result = await typeText(text: text, submit: submit, targetID: targetID, replaceExplicit: replaceExplicit, cursorless: cursorless, waitSettle: waitSettle, allowSecure: allowSecure, expectedPID: expectedPID)
 
         case "hotkey":
             let keys = actionDict["keys"] as? [String] ?? []
@@ -926,6 +927,50 @@ final class ActionExecutor {
         return !isCancelled(since: cancelGen)
     }
 
+    /// Verify whether typed text landed in the target control's AXValue.
+    /// Returns `nil` when AXValue is unavailable (e.g. WebView/Canvas) so we never false-alarm;
+    /// returns `true` if expected text (or a normalized prefix) is present; `false` if readable but missing.
+    static func verifyTypedText(expected: String, actualAXValue: String?) -> Bool? {
+        guard let actual = actualAXValue else { return nil }
+        let expClean = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard expClean.count >= 2 else { return true }
+        let actLow = actual.lowercased()
+        let expLow = expClean.lowercased()
+        if actLow.contains(expLow) {
+            return true
+        }
+        let prefixLen = min(8, expLow.count)
+        let prefix = String(expLow.prefix(prefixLen))
+        if !prefix.isEmpty && actLow.contains(prefix) {
+            return true
+        }
+        return false
+    }
+
+    private func readAXStringValue(targetID: Int?) -> String? {
+        var el: AXUIElement? = nil
+        if let tid = targetID {
+            el = ScreenObserver.shared.latestAXRef(for: tid)
+        }
+        if el == nil {
+            let sys = AXUIElementCreateSystemWide()
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+               let raw = focusedRef,
+               CFGetTypeID(raw) == AXUIElementGetTypeID() {
+                el = unsafeBitCast(raw, to: AXUIElement.self)
+            }
+        }
+        guard let target = el else { return nil }
+        AXUIElementSetMessagingTimeout(target, 0.15)
+        var valRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(target, kAXValueAttribute as CFString, &valRef) == .success,
+              let s = valRef as? String else {
+            return nil
+        }
+        return s
+    }
+
     private func typeText(
         text: String,
         submit: Bool,
@@ -933,8 +978,21 @@ final class ActionExecutor {
         replaceExplicit: Bool? = nil,
         cursorless: Bool = false,
         waitSettle: Bool = false,
-        allowSecure: Bool = false
+        allowSecure: Bool = false,
+        expectedPID: pid_t? = nil
     ) async -> [String: Any] {
+        // Pre-type frontmost-window drift guard (adapted from opensky guard.js & best-agent #1026):
+        // if the foreground app changed since observation, refuse to spray keystrokes into the wrong window.
+        if let expPID = expectedPID, expPID > 0,
+           let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           frontPID != ProcessInfo.processInfo.processIdentifier,
+           frontPID != expPID {
+            return [
+                "ok": false,
+                "stale_target": true,
+                "error": "stale_target: 目标窗口在输入前已切换 (expected_pid=\(expPID), frontmost_pid=\(frontPID))，已中止键盘输入"
+            ]
+        }
         let targetIsSecure: Bool
         if let tid = targetID, let axRef = ScreenObserver.shared.latestAXRef(for: tid) {
             targetIsSecure = ScreenObserver.isElementOrAncestorSecure(axRef)
@@ -1118,6 +1176,13 @@ final class ActionExecutor {
         }
 
         var out: [String: Any] = ["ok": true, "detail": "typed \(text.count) chars (submit=\(submit), replace=\(shouldReplace))"]
+        if !submit && !maskForHUD && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let axVal = readAXStringValue(targetID: targetID)
+            if Self.verifyTypedText(expected: text, actualAXValue: axVal) == false {
+                out["type_unverified"] = true
+                out["note"] = "Post-type AX readback did not confirm text in target field; inspect screenshot and verify focus/field label before continuing."
+            }
+        }
         if waitSettle {
             out["settled"] = await ScreenObserver.shared.waitForScreenSettle(
                 minWaitMs: submit ? 160 : 80,
@@ -1269,28 +1334,62 @@ final class ActionExecutor {
             ]
         }
 
+        var consecutiveNoMotion = 0
         for step in 1...maxScrolls {
             if isCancelled(since: gen) {
                 return abortedResult()
             }
+            let beforeImg = ScreenObserver.shared.latestCGImageSnapshot()
             _ = scroll(dx: 0, dy: dy)
+            let pointerAfterScroll = NSEvent.mouseLocation
             ScreenObserver.shared.invalidateObservationCache()
             try? await Task.sleep(nanoseconds: 220_000_000)
             if isCancelled(since: gen) {
                 return abortedResult()
             }
-            if let _ = try? await ScreenObserver.shared.captureAndObserve(roiFocus: nil),
-               let hit = findMatch(in: ScreenObserver.shared.latestUIElements) {
+            // User pointer takeover guard (adapted from opensky 8b67db9):
+            // if the user physically moved the mouse during auto-scroll, yield control immediately.
+            let pointerNow = NSEvent.mouseLocation
+            let pointerDist = hypot(pointerNow.x - pointerAfterScroll.x, pointerNow.y - pointerAfterScroll.y)
+            if pointerDist > 24.0 {
                 return [
                     "ok": true,
-                    "found": true,
+                    "found": false,
+                    "user_takeover": true,
                     "scrolls": step,
-                    "element_id": hit.id,
-                    "element_text": hit.text,
-                    "x": hit.x,
-                    "y": hit.y,
-                    "detail": "scroll_until found '\(query)' as #\(hit.id) after \(step) scroll(s)"
+                    "detail": "scroll_until paused: 用户接管了鼠标，已中止自动滚动"
                 ]
+            }
+            if let _ = try? await ScreenObserver.shared.captureAndObserve(roiFocus: nil) {
+                if let hit = findMatch(in: ScreenObserver.shared.latestUIElements) {
+                    return [
+                        "ok": true,
+                        "found": true,
+                        "scrolls": step,
+                        "element_id": hit.id,
+                        "element_text": hit.text,
+                        "x": hit.x,
+                        "y": hit.y,
+                        "detail": "scroll_until found '\(query)' as #\(hit.id) after \(step) scroll(s)"
+                    ]
+                }
+                if let bImg = beforeImg, let aImg = ScreenObserver.shared.latestCGImageSnapshot() {
+                    let moved = ScreenObserver.scrollMoved(before: bImg, after: aImg, normX: 500.0, normY: 500.0, dy: dy)
+                    if moved {
+                        consecutiveNoMotion = 0
+                    } else {
+                        consecutiveNoMotion += 1
+                        if consecutiveNoMotion >= 2 {
+                            return [
+                                "ok": true,
+                                "found": false,
+                                "scroll_stalled": true,
+                                "scrolls": step,
+                                "detail": "scroll_until stopped early after \(step) scroll(s): 页面未发生有效滚动（可能已到底部或不可滚动）"
+                            ]
+                        }
+                    }
+                }
             }
         }
         return [
