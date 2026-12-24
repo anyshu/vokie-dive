@@ -217,6 +217,8 @@ class OrchestratorState:
         self.live_update_event = asyncio.Event()
         self.owner_verified_until: float = 0.0
         self.last_browser_context: dict[str, Any] = {}
+        self.coreai_ane_hits: int = 0
+        self.coreai_second_opinion_escalations: int = 0
 
 
 def normalize_voice_engine(raw: str | None) -> str:
@@ -485,6 +487,9 @@ def metrics_dict() -> dict[str, Any]:
         "dry_run": state.dry_run,
         "continuous_execution": state.continuous_execution,
         "listening_paused": state.listening_paused,
+        "coreai_ane_hits": state.coreai_ane_hits,
+        "coreai_second_opinion_escalations": state.coreai_second_opinion_escalations,
+        "coreai_status": brain.get_config_snapshot().get("coreai", {}),
     }
 
 
@@ -1471,6 +1476,74 @@ def requires_safety_confirmation(
             if "确认发送" not in instruction:
                 return True, f"邮件发送「{target_text[:24]}」", target_el
     return False, "", None
+
+
+async def evaluate_safety_confirmation(
+    action_obj: dict[str, Any],
+    ui_elements: list[dict[str, Any]],
+    instruction: str,
+    *,
+    frontmost_app: str = "",
+    window_title: str = "",
+    history: list[dict[str, Any]] | None = None,
+    task_source: str = "",
+) -> tuple[bool, str, dict[str, Any] | None, bool]:
+    """Run rule-based safety confirmation with monotonic ANE Second Opinion escalation."""
+    need_confirm, confirm_desc, target_el = requires_safety_confirmation(
+        action_obj,
+        ui_elements,
+        instruction,
+        frontmost_app=frontmost_app,
+        window_title=window_title,
+    )
+    if need_confirm:
+        return True, confirm_desc, target_el, False
+
+    so_mode = os.environ.get("SKYDIVE_COREAI_SECOND_OPINION", "mcp").strip().lower()
+    if so_mode in ("0", "false", "no", "off", "disabled"):
+        so_enabled_for_source = False
+    elif so_mode in ("1", "true", "yes", "on", "all"):
+        so_enabled_for_source = True
+    else:
+        so_enabled_for_source = str(task_source or "").strip().lower() == "mcp"
+
+    act_name = str(action_obj.get("action", "") or "")
+    eligible_action = act_name in ("click_id", "click_text", "open_url") or (
+        act_name == "type_text" and bool(action_obj.get("submit"))
+    )
+    if (
+        eligible_action
+        and so_enabled_for_source
+        and brain.coreai_ready()
+    ):
+        so_res = await asyncio.to_thread(
+            brain.check_coreai_second_opinion,
+            action_obj,
+            ui_elements,
+            frontmost_app=frontmost_app,
+            window_title=window_title,
+            history=history,
+        )
+        if isinstance(so_res, dict) and so_res.get("risky") is True:
+            act_label = str(
+                action_obj.get("text")
+                or action_obj.get("url")
+                or action_obj.get("id")
+                or act_name
+            )[:32]
+            if act_name == "click_id":
+                tid = action_obj.get("id")
+                target_el = next((el for el in ui_elements if el.get("id") == tid), None)
+            elif act_name == "click_text":
+                q = str(action_obj.get("text", "") or "").lower()
+                if q:
+                    target_el = next(
+                        (el for el in ui_elements if q in str(el.get("text", "")).lower()),
+                        None,
+                    )
+            return True, f"ANE 风险复核提示确认「{act_label}」", target_el, True
+
+    return False, "", None, False
 
 
 def compute_frame_diff(prev_arr: np.ndarray | None, img_path: str | None) -> tuple[float | None, np.ndarray | None]:
@@ -3148,6 +3221,8 @@ async def task_runner_loop() -> None:
                                     task.accel_tags.append(source_tag)
                             else:
                                 task.fast_hits += 1
+                                if source_tag in ("coreai_ane", "coreai_fallback"):
+                                    state.coreai_ane_hits += 1
                                 if source_tag not in task.accel_tags:
                                     task.accel_tags.append(source_tag)
 
@@ -3581,13 +3656,19 @@ async def task_runner_loop() -> None:
                                 )
                                 break
 
-                            need_confirm, confirm_desc, target_el = requires_safety_confirmation(
+                            need_confirm, confirm_desc, target_el, escalated_by_ane = await evaluate_safety_confirmation(
                                 action_obj,
                                 ui_elements,
                                 task.instruction,
                                 frontmost_app=last_frontmost_app,
                                 window_title=str(obs.get("window_title", "")),
+                                history=history,
+                                task_source=task.source,
                             )
+                            if escalated_by_ane:
+                                state.coreai_second_opinion_escalations += 1
+                                if "coreai_second_opinion" not in task.accel_tags:
+                                    task.accel_tags.append("coreai_second_opinion")
                             if task.is_continuous_session and (state.in_speech or not state.live_speech_settled):
                                 safety_grade = classify_action_stream_safety(
                                     action_obj,
@@ -3851,6 +3932,9 @@ async def task_runner_loop() -> None:
                                     "action": action_obj,
                                     "result": result_obj,
                                     "ui_elements": ui_elements,
+                                    "source_tag": source_tag,
+                                    "frontmost_app": last_frontmost_app,
+                                    "window_title": str(obs.get("window_title", "")),
                                 }
                             )
                             last_result_settled = bool(isinstance(result_obj, dict) and result_obj.get("settled"))
@@ -4232,6 +4316,7 @@ async def on_shutdown() -> None:
         t.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await t
+    brain.close_coreai()
 
 
 @app.get("/status")

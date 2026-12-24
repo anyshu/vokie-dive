@@ -276,9 +276,15 @@ SETTINGS_HTML = r"""<!doctype html>
     <div>
       <h1>Vokie Dive · VLM 大脑与语音设置</h1>
     </div>
-    <div class="badge" id="activeBadge">
-      <span class="dot" id="activeDot"></span>
-      <span id="activeText">加载中...</span>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <div class="badge" id="coreaiBadge" title="Tier-1.5 端侧 Apple Neural Engine (Gemma 4 E2B Skyfall CoreAI)">
+        <span class="dot warn" id="coreaiDot"></span>
+        <span id="coreaiText">CoreAI ANE: 检测中...</span>
+      </div>
+      <div class="badge" id="activeBadge">
+        <span class="dot" id="activeDot"></span>
+        <span id="activeText">加载中...</span>
+      </div>
     </div>
   </header>
 
@@ -331,7 +337,7 @@ SETTINGS_HTML = r"""<!doctype html>
         <div class="row-2">
           <div class="field">
             <label>Model ID（留空或 auto 自动探测）</label>
-            <input id="modelId" placeholder="例如：holo4-27b / qwen2.5-vl-72b" />
+            <input id="modelId" placeholder="例如：qwen4-35b-a3b / qwen2.5-vl-72b" />
           </div>
           <div class="field">
             <label>API Key（可选，留空保持不变）</label>
@@ -391,6 +397,22 @@ function renderHeader() {
   }
   document.getElementById("btnVokie").className = stateData.voice_engine === "vokie" ? "active" : "";
   document.getElementById("btnLocal").className = stateData.voice_engine === "local_duplex" ? "active" : "";
+  const ca = c.coreai || {};
+  const caDot = document.getElementById("coreaiDot");
+  const caText = document.getElementById("coreaiText");
+  if (!ca.enabled) {
+    caDot.className = "dot warn";
+    caText.textContent = ca.available === false ? "CoreAI ANE: 未安装模型" : "CoreAI ANE: 已禁用";
+  } else if (ca.loaded) {
+    caDot.className = "dot";
+    caText.textContent = `CoreAI ANE: 已就绪 (${ca.load_ms || 0} ms)`;
+  } else if (ca.available) {
+    caDot.className = "dot";
+    caText.textContent = "CoreAI ANE: 可用（懒加载）";
+  } else {
+    caDot.className = "dot warn";
+    caText.textContent = "CoreAI ANE: 缺失运行时";
+  }
 }
 
 function renderProfiles() {

@@ -10,3 +10,5 @@ __pycache__/
 .vlm_profiles.json
 .DS_Store
 *.log
+models/
+litert-cache/

@@ -1,7 +1,7 @@
 services:
-  holo4-vlm:
+  qwen4-vlm:
     image: vllm/vllm-openai:latest
-    container_name: skydive-holo4-vlm
+    container_name: skydive-qwen4-vlm
     restart: unless-stopped
     ports:
       - "8000:8000"
@@ -10,10 +10,11 @@ services:
     environment:
       - HF_TOKEN=${HF_TOKEN:-}
       - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+    # Optional presets: Hcompany/Holo4-27B-NVFP4 (--served-model-name holo4-27b), mPLUG/GUI-Owl-1.5-8B-Instruct (--served-model-name gui-owl-8b)
     command:
-      - Hcompany/Holo4-27B-NVFP4
+      - Qwen/Qwen4-35B-A3B-Instruct
       - --served-model-name
-      - holo4-27b
+      - qwen4-35b-a3b
       - --host
       - 0.0.0.0
       - --port

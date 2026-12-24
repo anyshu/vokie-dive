@@ -6,6 +6,7 @@ from difflib import SequenceMatcher
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -18,6 +19,7 @@ from browser_bridge import (
     detect_site_from_url,
     format_dom_snapshot_line,
 )
+from coreai_engine import CoreAIEngine, _has_explicit_click_intent
 from redact import redact_text
 from turbo_engine import (
     _EXPLICIT_WEB_SEARCH_MARKERS,
@@ -294,6 +296,133 @@ class VLMBrain:
         self._last_prewarm_apps_key: str = ""
         self._last_prewarm_prefix_ts: float = 0.0
         self.last_usage: dict[str, Any] | None = None
+        self._coreai: CoreAIEngine | None = None
+        self._coreai_lock = threading.Lock()
+
+    def _get_coreai(self) -> CoreAIEngine:
+        with self._coreai_lock:
+            if self._coreai is None:
+                self._coreai = CoreAIEngine()
+            return self._coreai
+
+    def coreai_ready(self) -> bool:
+        try:
+            engine = self._get_coreai()
+            return bool(engine.is_enabled() and (engine.is_available() or engine.loaded))
+        except Exception:
+            return False
+
+    def close_coreai(self) -> None:
+        with self._coreai_lock:
+            engine = self._coreai
+            self._coreai = None
+        if engine is not None:
+            try:
+                engine.close()
+            except Exception:
+                pass
+
+    def check_coreai_second_opinion(
+        self,
+        action_obj: dict[str, Any],
+        ui_elements: list[dict[str, Any]],
+        *,
+        frontmost_app: str = "",
+        window_title: str = "",
+        history: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if not self.coreai_ready():
+            return {"risky": False, "skipped": True}
+        coreai = self._get_coreai()
+        if not coreai.loaded and coreai.enabled_mode != "1":
+            return {"risky": False, "skipped": True}
+        act = str(action_obj.get("action", "") or "")
+        target_el: dict[str, Any] | None = None
+        target_idx = -1
+        if act in ("click_id", "type_text") and action_obj.get("id") is not None:
+            tid = action_obj.get("id")
+            for idx, el in enumerate(ui_elements or []):
+                if isinstance(el, dict) and el.get("id") == tid:
+                    target_el = el
+                    target_idx = idx
+                    break
+        elif act == "click_text":
+            q = str(action_obj.get("text", "") or "").strip().lower()
+            if q:
+                for idx, el in enumerate(ui_elements or []):
+                    if isinstance(el, dict) and q in str(el.get("text", "") or "").lower():
+                        target_el = el
+                        target_idx = idx
+                        break
+
+        if act in ("click_id", "click_text", "click"):
+            raw_role = str(target_el.get("role", "button") if target_el else "button").strip().lower()
+            role_word = {
+                "button": "button",
+                "link": "link",
+                "checkbox": "checkbox",
+                "menu": "menu item",
+                "menuitem": "menu item",
+                "tab": "tab",
+                "input": "field",
+                "search": "field",
+                "textfield": "field",
+            }.get(raw_role, "control")
+            label = str(
+                (target_el.get("text") if target_el else None)
+                or action_obj.get("text")
+                or ""
+            ).strip()
+            step = f'Click {role_word} "{label}"'
+        elif act == "type_text":
+            raw_role = str(target_el.get("role", "") if target_el else "").strip().lower()
+            el_label = str(target_el.get("text", "") if target_el else "").strip()
+            is_secure = bool(target_el and (target_el.get("secure") or raw_role == "secure_text"))
+            shown = "a password" if is_secure else f'"{str(action_obj.get("text", "") or "")}"'
+            step = f"Type {shown}" + (f' in "{el_label}"' if el_label else "")
+        elif act == "open_url":
+            step = f'Open {str(action_obj.get("url", "") or "").strip()}'
+        else:
+            return {"risky": False, "skipped": True}
+
+        nearby: list[str] = []
+        if target_idx >= 0 and ui_elements:
+            lo = max(0, target_idx - 3)
+            hi = min(len(ui_elements), target_idx + 4)
+            for idx in range(lo, hi):
+                if idx == target_idx:
+                    continue
+                el = ui_elements[idx]
+                if not isinstance(el, dict):
+                    continue
+                txt = str(el.get("text", "") or "").strip()
+                if txt and txt not in nearby:
+                    nearby.append(txt)
+                    if len(nearby) >= 8:
+                        break
+
+        earlier: list[str] = []
+        for item in (history or [])[-4:]:
+            if not isinstance(item, dict):
+                continue
+            h_act = item.get("action") or {}
+            if isinstance(h_act, dict):
+                h_name = str(h_act.get("action", "") or "")
+                h_detail = str(h_act.get("text") or h_act.get("url") or h_act.get("name") or h_act.get("id") or "")
+                desc = f"{h_name} {h_detail}".strip()
+                if desc:
+                    earlier.append(desc)
+
+        try:
+            return self._get_coreai().second_opinion(
+                app=frontmost_app or "Unknown",
+                window=window_title or None,
+                step=step,
+                nearby=nearby,
+                earlier=earlier,
+            )
+        except Exception as exc:
+            return {"risky": False, "error": redact_text(str(exc))}
 
     @staticmethod
     def _history_mode() -> str:
@@ -373,7 +502,23 @@ class VLMBrain:
             )
         return self._async_http_client
 
+    async def _prewarm_coreai_async(self) -> None:
+        engine = self._get_coreai()
+        if not (engine.is_enabled() and engine.is_available()):
+            return
+        try:
+            load_ms = await asyncio.to_thread(engine.ensure_loaded)
+            print(f"[vlm_brain] CoreAI ANE engine prewarmed ({load_ms:.1f} ms)", flush=True)
+        except Exception as exc:
+            print(f"[vlm_brain] CoreAI ANE prewarm skipped ({redact_text(str(exc))})", flush=True)
+
     async def aensure_loaded(self) -> None:
+        try:
+            coreai = self._get_coreai()
+            if coreai.is_enabled() and coreai.is_available():
+                asyncio.create_task(self._prewarm_coreai_async())
+        except Exception:
+            pass
         if not self.is_remote:
             await asyncio.to_thread(self.ensure_loaded)
             return
@@ -412,6 +557,7 @@ class VLMBrain:
             "remote_in_cooldown": in_cooldown,
             "history_mode": self._history_mode(),
             "max_turns": self._max_history_turns(),
+            "coreai": self._get_coreai().get_status(),
         }
 
     async def apply_config(
@@ -625,8 +771,8 @@ class VLMBrain:
                 print(f"[vlm_brain] Auto-discovered remote model: {self._cached_remote_model}", flush=True)
                 return self._cached_remote_model
         except Exception as exc:
-            print(f"[vlm_brain] Could not auto-discover /v1/models ({redact_text(str(exc))}); falling back to 'holo4-27b'", flush=True)
-        return "holo4-27b"
+            print(f"[vlm_brain] Could not auto-discover /v1/models ({redact_text(str(exc))}); falling back to 'qwen4-35b-a3b'", flush=True)
+        return "qwen4-35b-a3b"
 
     def _resolve_remote_model(self) -> str:
         configured = os.environ.get("SKYDIVE_VLM_MODEL", "").strip()
@@ -648,8 +794,8 @@ class VLMBrain:
                 print(f"[vlm_brain] Auto-discovered remote model: {self._cached_remote_model}", flush=True)
                 return self._cached_remote_model
         except Exception as exc:
-            print(f"[vlm_brain] Could not auto-discover /v1/models ({redact_text(str(exc))}); falling back to 'holo4-27b'", flush=True)
-        return "holo4-27b"
+            print(f"[vlm_brain] Could not auto-discover /v1/models ({redact_text(str(exc))}); falling back to 'qwen4-35b-a3b'", flush=True)
+        return "qwen4-35b-a3b"
 
     def _resolve_vlm_path(self) -> str:
         env_path = os.environ.get("SKYDIVE_VLM_PATH", "").strip()
@@ -1313,6 +1459,56 @@ class VLMBrain:
 
         return None
 
+    def _try_coreai_tier15(
+        self,
+        instruction: str,
+        step_idx: int,
+        history: list[dict[str, Any]],
+        screenshot_path: str | None,
+        screen_info: dict[str, Any],
+        *,
+        live_voice_state: dict[str, Any] | None = None,
+        allow_vision_fallback: bool = False,
+    ) -> list[dict[str, Any]] | None:
+        if not self.coreai_ready():
+            return None
+        coreai = self._get_coreai()
+        # Avoid blocking synchronous decisions/fallbacks on an ~11s cold/warm load
+        # when mode is "auto" and background aensure_loaded() has not finished yet.
+        if not coreai.loaded and coreai.enabled_mode != "1":
+            return None
+        try:
+            require_warm = False
+            if not allow_vision_fallback:
+                require_warm = (
+                    self.is_remote
+                    and os.environ.get("SKYDIVE_COREAI_ONLINE_COLD_PREFILL", "0") != "1"
+                )
+                ui_elements = screen_info.get("ui_elements") or []
+                if (
+                    require_warm
+                    and ui_elements
+                    and not coreai.has_cached_elements(ui_elements)
+                    and _has_explicit_click_intent(instruction)
+                ):
+                    coreai.prepare_elements_background(ui_elements)
+                    return None
+            t15 = coreai.decide_tier15_action(
+                instruction,
+                step_idx,
+                history,
+                screenshot_path,
+                screen_info,
+                live_voice_state=live_voice_state,
+                allow_vision_fallback=allow_vision_fallback,
+                require_warm_cache=require_warm,
+            )
+            return t15[0] if t15 is not None else None
+        except Exception as exc:
+            label = "offline fallback" if allow_vision_fallback else "Tier-1.5"
+            print(f"[vlm_brain] CoreAI {label} skipped ({redact_text(str(exc))})", flush=True)
+            return None
+
     def decide_next_actions(
         self,
         instruction: str,
@@ -1341,6 +1537,23 @@ class VLMBrain:
             if grounded:
                 return grounded, "ax_fast_ground"
 
+        live_voice_state = (
+            session_context.get("live_voice_state")
+            if isinstance(session_context, dict)
+            else None
+        )
+        t15_acts = self._try_coreai_tier15(
+            instruction,
+            step_idx,
+            history,
+            screenshot_path,
+            screen_info,
+            live_voice_state=live_voice_state,
+            allow_vision_fallback=False,
+        )
+        if t15_acts is not None:
+            return t15_acts, "coreai_ane"
+
         user_prompt = self._build_user_prompt(
             instruction, step_idx, history, screen_info, session_context=session_context
         )
@@ -1350,7 +1563,20 @@ class VLMBrain:
 
         if self.is_remote:
             auto_fallback = os.environ.get("SKYDIVE_AUTO_FALLBACK_MLX", "1") != "0"
+            coreai_offline = os.environ.get("SKYDIVE_COREAI_OFFLINE_FALLBACK", "1") != "0"
             if auto_fallback and time.monotonic() < self._remote_cooldown_until:
+                if coreai_offline:
+                    t15_fb = self._try_coreai_tier15(
+                        instruction,
+                        step_idx,
+                        history,
+                        screenshot_path,
+                        screen_info,
+                        live_voice_state=live_voice_state,
+                        allow_vision_fallback=True,
+                    )
+                    if t15_fb is not None:
+                        return t15_fb, "coreai_fallback"
                 return self._decide_mlx_batch(user_prompt, screenshot_path), "mlx_fallback"
             try:
                 acts, curr_user_content, raw_assistant = self._decide_remote_batch(
@@ -1363,7 +1589,7 @@ class VLMBrain:
                     roi_b64=roi_b64,
                     screen_info=screen_info,
                     vlm_turns=vlm_turns,
-                    live_voice_state=session_context.get("live_voice_state") if isinstance(session_context, dict) else None,
+                    live_voice_state=live_voice_state,
                 )
                 self._remote_cooldown_until = 0.0
                 if isinstance(vlm_turns, list):
@@ -1394,7 +1620,7 @@ class VLMBrain:
                         roi_b64=None,
                         screen_info=slim_screen,
                         vlm_turns=vlm_turns,
-                        live_voice_state=session_context.get("live_voice_state") if isinstance(session_context, dict) else None,
+                        live_voice_state=live_voice_state,
                     )
                     self._remote_cooldown_until = 0.0
                     if isinstance(vlm_turns, list):
@@ -1404,8 +1630,24 @@ class VLMBrain:
                     raise
                 retry_sec = float(os.environ.get("SKYDIVE_REMOTE_RETRY_SEC", "15.0"))
                 self._remote_cooldown_until = time.monotonic() + retry_sec
+                if coreai_offline:
+                    t15_fb = self._try_coreai_tier15(
+                        instruction,
+                        step_idx,
+                        history,
+                        screenshot_path,
+                        screen_info,
+                        live_voice_state=live_voice_state,
+                        allow_vision_fallback=True,
+                    )
+                    if t15_fb is not None:
+                        self._remote_cooldown_until = time.monotonic() + retry_sec
+                        print(f"[vlm_brain] Remote VLM unreachable; falling back to CoreAI ANE ({redact_text(str(exc))})", flush=True)
+                        return t15_fb, "coreai_fallback"
                 print(f"[vlm_brain] Remote VLM unreachable; hot-falling back to local MLX ({redact_text(str(exc))})", flush=True)
-                return self._decide_mlx_batch(user_prompt, screenshot_path), "mlx_fallback"
+                mlx_res = self._decide_mlx_batch(user_prompt, screenshot_path)
+                self._remote_cooldown_until = time.monotonic() + retry_sec
+                return mlx_res, "mlx_fallback"
         return self._decide_mlx_batch(user_prompt, screenshot_path), "vlm"
 
     async def decide_next_actions_stream(
@@ -1444,6 +1686,26 @@ class VLMBrain:
                     yield act, "ax_fast_ground"
                 return
 
+        live_voice_state = (
+            session_context.get("live_voice_state")
+            if isinstance(session_context, dict)
+            else None
+        )
+        t15_acts = await asyncio.to_thread(
+            self._try_coreai_tier15,
+            instruction,
+            step_idx,
+            history,
+            screenshot_path,
+            screen_info,
+            live_voice_state=live_voice_state,
+            allow_vision_fallback=False,
+        )
+        if t15_acts is not None:
+            for act in t15_acts:
+                yield act, "coreai_ane"
+            return
+
         user_prompt = self._build_user_prompt(
             instruction, step_idx, history, screen_info, session_context=session_context
         )
@@ -1454,7 +1716,23 @@ class VLMBrain:
         mlx_tag = "vlm"
         if self.is_remote:
             auto_fallback = os.environ.get("SKYDIVE_AUTO_FALLBACK_MLX", "1") != "0"
+            coreai_offline = os.environ.get("SKYDIVE_COREAI_OFFLINE_FALLBACK", "1") != "0"
             if auto_fallback and time.monotonic() < self._remote_cooldown_until:
+                if coreai_offline:
+                    t15_fb = await asyncio.to_thread(
+                        self._try_coreai_tier15,
+                        instruction,
+                        step_idx,
+                        history,
+                        screenshot_path,
+                        screen_info,
+                        live_voice_state=live_voice_state,
+                        allow_vision_fallback=True,
+                    )
+                    if t15_fb is not None:
+                        for act in t15_fb:
+                            yield act, "coreai_fallback"
+                        return
                 mlx_tag = "mlx_fallback"
             else:
                 yielded_any = False
@@ -1470,7 +1748,7 @@ class VLMBrain:
                         screen_info=screen_info,
                         vlm_turns=vlm_turns,
                         cancel_event=cancel_event,
-                        live_voice_state=session_context.get("live_voice_state") if isinstance(session_context, dict) else None,
+                        live_voice_state=live_voice_state,
                     ):
                         yielded_any = True
                         self._remote_cooldown_until = 0.0
@@ -1504,7 +1782,7 @@ class VLMBrain:
                             screen_info=slim_screen,
                             vlm_turns=vlm_turns,
                             cancel_event=cancel_event,
-                            live_voice_state=session_context.get("live_voice_state") if isinstance(session_context, dict) else None,
+                            live_voice_state=live_voice_state,
                         ):
                             yielded_any = True
                             self._remote_cooldown_until = 0.0
@@ -1515,6 +1793,23 @@ class VLMBrain:
                         raise
                     retry_sec = float(os.environ.get("SKYDIVE_REMOTE_RETRY_SEC", "15.0"))
                     self._remote_cooldown_until = time.monotonic() + retry_sec
+                    if coreai_offline:
+                        t15_fb = await asyncio.to_thread(
+                            self._try_coreai_tier15,
+                            instruction,
+                            step_idx,
+                            history,
+                            screenshot_path,
+                            screen_info,
+                            live_voice_state=live_voice_state,
+                            allow_vision_fallback=True,
+                        )
+                        if t15_fb is not None:
+                            self._remote_cooldown_until = time.monotonic() + retry_sec
+                            print(f"[vlm_brain] Remote VLM unreachable; falling back to CoreAI ANE ({redact_text(str(exc))})", flush=True)
+                            for act in t15_fb:
+                                yield act, "coreai_fallback"
+                            return
                     print(f"[vlm_brain] Remote VLM unreachable; hot-falling back to local MLX ({redact_text(str(exc))})", flush=True)
                     mlx_tag = "mlx_fallback"
 
@@ -1790,7 +2085,21 @@ class VLMBrain:
         raw = resp_json["choices"][0]["message"]["content"]
         return self._extract_actions(raw), curr_content, str(raw)
 
+    async def _prewarm_coreai_elements_async(self, ui_elements: list[dict[str, Any]]) -> None:
+        try:
+            await asyncio.to_thread(self._get_coreai().prepare_elements, ui_elements)
+        except Exception:
+            pass
+
     async def prewarm_visual_kv(self, obs: dict[str, Any], partial_text: str) -> None:
+        try:
+            ui_elements = obs.get("ui_elements") or []
+            if ui_elements and self.coreai_ready():
+                coreai = self._get_coreai()
+                if coreai.loaded or coreai.enabled_mode == "1":
+                    asyncio.create_task(self._prewarm_coreai_elements_async(ui_elements))
+        except Exception:
+            pass
         if (
             not self.is_remote
             or os.environ.get("SKYDIVE_SPECULATIVE_KV", "1") == "0"
