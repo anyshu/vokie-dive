@@ -113,6 +113,27 @@ def update_dotenv_values(updates: dict[str, str | None], env_path: Path | None =
     path.write_text(content, encoding="utf-8")
 
 
+def _builtin_local_profiles() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "local-coreai",
+            "name": "本机 CoreAI ANE (Gemma 4 E2B Skyfall)",
+            "backend": "coreai",
+            "url": "",
+            "model": "gemma-4-E2B-skyfall_coreai_4k.litertlm",
+            "api_key": "",
+        },
+        {
+            "id": "local-mlx",
+            "name": "本机 MLX (Qwen3-VL-4B)",
+            "backend": "mlx",
+            "url": "",
+            "model": "",
+            "api_key": "",
+        },
+    ]
+
+
 def _default_vlm_profiles() -> dict[str, Any]:
     cur_backend = (os.environ.get("SKYDIVE_VLM_BACKEND", "").strip().lower()
                    or ("vllm" if os.environ.get("SKYDIVE_VLM_URL", "").strip() else "mlx"))
@@ -125,8 +146,9 @@ def _default_vlm_profiles() -> dict[str, Any]:
         cur_key = ""
 
     profiles: list[dict[str, Any]] = []
-    active_id = "local-mlx"
-    if cur_backend in ("vllm", "openai") and cur_url:
+    if cur_backend == "coreai":
+        active_id = "local-coreai"
+    elif cur_backend in ("vllm", "openai") and cur_url:
         active_id = "default-remote"
         profiles.append({
             "id": "default-remote",
@@ -136,14 +158,11 @@ def _default_vlm_profiles() -> dict[str, Any]:
             "model": cur_model or "auto",
             "api_key": cur_key,
         })
-    profiles.append({
-        "id": "local-mlx",
-        "name": "本机 MLX (Qwen3-VL-4B)",
-        "backend": "mlx",
-        "url": "",
-        "model": "",
-        "api_key": "",
-    })
+    elif cur_backend == "mlx":
+        active_id = "local-coreai" if CoreAIEngine().is_available() else "local-mlx"
+    else:
+        active_id = "local-coreai" if CoreAIEngine().is_available() else "local-mlx"
+    profiles.extend(_builtin_local_profiles())
     return {"active_id": active_id, "profiles": profiles}
 
 
@@ -153,9 +172,18 @@ def load_vlm_profiles(profiles_path: Path | None = None) -> dict[str, Any]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+                profiles = [p for p in data["profiles"] if isinstance(p, dict) and p.get("id")]
+                existing_ids = {str(p.get("id")) for p in profiles}
+                for builtin in _builtin_local_profiles():
+                    if builtin["id"] not in existing_ids:
+                        profiles.append(builtin)
+                        existing_ids.add(builtin["id"])
+                active_id = str(data.get("active_id") or "")
+                if not active_id or active_id not in existing_ids:
+                    active_id = str(profiles[0]["id"]) if profiles else ""
                 return {
-                    "active_id": str(data.get("active_id") or ""),
-                    "profiles": [p for p in data["profiles"] if isinstance(p, dict) and p.get("id")],
+                    "active_id": active_id,
+                    "profiles": profiles,
                 }
         except Exception:
             pass
@@ -513,6 +541,9 @@ class VLMBrain:
             print(f"[vlm_brain] CoreAI ANE prewarm skipped ({redact_text(str(exc))})", flush=True)
 
     async def aensure_loaded(self) -> None:
+        if self.backend == "coreai":
+            await self._prewarm_coreai_async()
+            return
         try:
             coreai = self._get_coreai()
             if coreai.is_enabled() and coreai.is_available():
@@ -546,11 +577,20 @@ class VLMBrain:
         raw_key = self._remote_api_key()
         has_key = bool(raw_key and raw_key.upper() != "EMPTY")
         in_cooldown = time.monotonic() < self._remote_cooldown_until
+        if self.backend == "coreai":
+            snap_model = self._get_coreai().model_path.name
+            snap_url = ""
+        elif self.is_remote:
+            snap_model = model
+            snap_url = url
+        else:
+            snap_model = self._resolve_vlm_path()
+            snap_url = ""
         return {
             "backend": self.backend,
             "is_remote": self.is_remote,
-            "url": url if self.is_remote else "",
-            "model": model if self.is_remote else self._resolve_vlm_path(),
+            "url": snap_url,
+            "model": snap_model,
             "cached_remote_model": self._cached_remote_model or "",
             "has_api_key": has_key,
             "api_key_masked": _mask_api_key(raw_key) if has_key else "",
@@ -571,8 +611,8 @@ class VLMBrain:
         env_path: Path | None = None,
     ) -> dict[str, Any]:
         norm_backend = (backend or "").strip().lower()
-        if norm_backend not in ("vllm", "openai", "mlx"):
-            raise ValueError(f"Unsupported VLM backend: {backend!r} (expected vllm, openai, or mlx)")
+        if norm_backend not in ("vllm", "openai", "mlx", "coreai"):
+            raise ValueError(f"Unsupported VLM backend: {backend!r} (expected vllm, openai, mlx, or coreai)")
 
         clean_url = (url or "").strip()
         clean_model = (model or "").strip()
@@ -605,6 +645,13 @@ class VLMBrain:
                     os.environ.pop("VLLM_API_KEY", None)
                     env_updates["OPENAI_API_KEY"] = None
                     env_updates["VLLM_API_KEY"] = None
+        elif norm_backend == "coreai":
+            os.environ.pop("SKYDIVE_VLM_URL", None)
+            os.environ.pop("SKYDIVE_VLM_MODEL", None)
+            os.environ["SKYDIVE_COREAI_ENABLED"] = "1"
+            env_updates["SKYDIVE_VLM_URL"] = None
+            env_updates["SKYDIVE_VLM_MODEL"] = None
+            env_updates["SKYDIVE_COREAI_ENABLED"] = "1"
         else:
             # Local MLX mode
             os.environ.pop("SKYDIVE_VLM_URL", None)
@@ -629,8 +676,9 @@ class VLMBrain:
         if persist_env:
             update_dotenv_values(env_updates, env_path=env_path)
 
+        local_label = "(local coreai ane)" if norm_backend == "coreai" else "(local mlx)"
         print(
-            f"[vlm_brain] Hot-switched VLM config: backend={self.backend} url={clean_url or '(local mlx)'} model={clean_model or 'auto'}",
+            f"[vlm_brain] Hot-switched VLM config: backend={self.backend} url={clean_url or local_label} model={clean_model or 'auto'}",
             flush=True,
         )
         return self.get_config_snapshot()
@@ -645,6 +693,22 @@ class VLMBrain:
     ) -> dict[str, Any]:
         norm_backend = (backend or "").strip().lower()
         t0 = time.monotonic()
+        if norm_backend == "coreai":
+            coreai = self._get_coreai()
+            avail = coreai.is_available()
+            model_name = coreai.model_path.name
+            return {
+                "ok": bool(avail),
+                "backend": "coreai",
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "models": [model_name] if avail else [],
+                "selected_model": model_name if avail else "",
+                "message": (
+                    f"本机 CoreAI ANE 运行时与模型可用：{model_name}"
+                    if avail
+                    else "未找到 CoreAI ANE 运行时或模型，请先运行 `bash scripts/fetch_coreai_runtime.sh`"
+                ),
+            }
         if norm_backend == "mlx":
             vlm_path = self._resolve_vlm_path()
             exists = Path(vlm_path).exists() or "/" in vlm_path
@@ -808,7 +872,7 @@ class VLMBrain:
         return "mlx-community/Qwen3-VL-4B-Instruct-4bit"
 
     def _ensure_loaded_on_worker(self, force_local: bool = False) -> None:
-        if self.is_remote and not force_local:
+        if (self.is_remote or self.backend == "coreai") and not force_local:
             return
         if self._model is None:
             import mlx.core as mx
@@ -821,6 +885,14 @@ class VLMBrain:
             print("[vlm_brain] MLX VLM loaded successfully.", flush=True)
 
     def ensure_loaded(self) -> None:
+        if self.backend == "coreai":
+            coreai = self._get_coreai()
+            if coreai.is_enabled() and coreai.is_available():
+                try:
+                    coreai.ensure_loaded()
+                except Exception as exc:
+                    print(f"[vlm_brain] CoreAI ANE preload skipped ({redact_text(str(exc))})", flush=True)
+            return
         if self.is_remote:
             try:
                 self._resolve_remote_model()
@@ -1469,13 +1541,15 @@ class VLMBrain:
         *,
         live_voice_state: dict[str, Any] | None = None,
         allow_vision_fallback: bool = False,
+        allow_sync_load: bool = False,
     ) -> list[dict[str, Any]] | None:
         if not self.coreai_ready():
             return None
         coreai = self._get_coreai()
         # Avoid blocking synchronous decisions/fallbacks on an ~11s cold/warm load
-        # when mode is "auto" and background aensure_loaded() has not finished yet.
-        if not coreai.loaded and coreai.enabled_mode != "1":
+        # when mode is "auto" and background aensure_loaded() has not finished yet,
+        # unless primary backend is "coreai" (allow_sync_load=True) or mode == "1".
+        if not coreai.loaded and coreai.enabled_mode != "1" and not allow_sync_load:
             return None
         try:
             require_warm = False
@@ -1542,6 +1616,7 @@ class VLMBrain:
             if isinstance(session_context, dict)
             else None
         )
+        is_coreai_primary = self.backend == "coreai"
         t15_acts = self._try_coreai_tier15(
             instruction,
             step_idx,
@@ -1549,7 +1624,8 @@ class VLMBrain:
             screenshot_path,
             screen_info,
             live_voice_state=live_voice_state,
-            allow_vision_fallback=False,
+            allow_vision_fallback=is_coreai_primary,
+            allow_sync_load=is_coreai_primary,
         )
         if t15_acts is not None:
             return t15_acts, "coreai_ane"
@@ -1557,6 +1633,8 @@ class VLMBrain:
         user_prompt = self._build_user_prompt(
             instruction, step_idx, history, screen_info, session_context=session_context
         )
+        if is_coreai_primary:
+            return self._decide_mlx_batch(user_prompt, screenshot_path), "mlx_fallback"
         screenshot_b64 = str(screen_info.get("screenshot_b64") or "").strip() or None
         roi_b64 = str(screen_info.get("roi_b64") or "").strip() or None
         vlm_turns = session_context.get("vlm_turns") if isinstance(session_context, dict) else None
@@ -1691,6 +1769,7 @@ class VLMBrain:
             if isinstance(session_context, dict)
             else None
         )
+        is_coreai_primary = self.backend == "coreai"
         t15_acts = await asyncio.to_thread(
             self._try_coreai_tier15,
             instruction,
@@ -1699,7 +1778,8 @@ class VLMBrain:
             screenshot_path,
             screen_info,
             live_voice_state=live_voice_state,
-            allow_vision_fallback=False,
+            allow_vision_fallback=is_coreai_primary,
+            allow_sync_load=is_coreai_primary,
         )
         if t15_acts is not None:
             for act in t15_acts:
@@ -1713,7 +1793,7 @@ class VLMBrain:
         roi_b64 = str(screen_info.get("roi_b64") or "").strip() or None
         vlm_turns = session_context.get("vlm_turns") if isinstance(session_context, dict) else None
 
-        mlx_tag = "vlm"
+        mlx_tag = "mlx_fallback" if is_coreai_primary else "vlm"
         if self.is_remote:
             auto_fallback = os.environ.get("SKYDIVE_AUTO_FALLBACK_MLX", "1") != "0"
             coreai_offline = os.environ.get("SKYDIVE_COREAI_OFFLINE_FALLBACK", "1") != "0"

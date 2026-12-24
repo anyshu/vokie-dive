@@ -615,6 +615,145 @@ class Tier15AndIntegrationTests(unittest.TestCase):
         self.assertIn("fast_hits=1", formatted)
         self.assertIn("summary=已打开浏览器", formatted)
 
+    def test_coreai_primary_backend_profiles_and_routes(self) -> None:
+        import tempfile
+        from fastapi.testclient import TestClient
+        from settings_ui import SETTINGS_HTML
+        from vlm_brain import load_vlm_profiles
+
+        # 1) load_vlm_profiles() auto-populates local-coreai and local-mlx from legacy file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pfile = Path(tmpdir) / ".vlm_profiles.json"
+            pfile.write_text(
+                json.dumps(
+                    {
+                        "active_id": "custom-remote",
+                        "profiles": [
+                            {
+                                "id": "custom-remote",
+                                "name": "Remote",
+                                "backend": "vllm",
+                                "url": "http://127.0.0.1:8000/v1",
+                                "model": "qwen4-35b-a3b",
+                                "api_key": "",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = load_vlm_profiles(profiles_path=pfile)
+            ids = {p["id"] for p in loaded["profiles"]}
+            self.assertIn("local-coreai", ids)
+            self.assertIn("local-mlx", ids)
+            self.assertIn("custom-remote", ids)
+
+        # 2) apply_config(backend="coreai") & test_connection(backend="coreai")
+        with patch.dict(os.environ, {}, clear=False):
+            brain = VLMBrain()
+            snap = asyncio.run(brain.apply_config(backend="coreai", persist_env=False))
+            self.assertEqual(snap["backend"], "coreai")
+            self.assertEqual(snap["url"], "")
+            self.assertEqual(snap["model"], "gemma-4-E2B-skyfall_coreai_4k.litertlm")
+            self.assertEqual(os.environ.get("SKYDIVE_COREAI_ENABLED"), "1")
+
+            mock_ca = MagicMock()
+            mock_ca.is_available.return_value = True
+            mock_ca.is_enabled.return_value = True
+            mock_ca.loaded = False
+            mock_ca.enabled_mode = "1"
+            mock_ca.model_path = Path("models/coreai/gemma-4-E2B-skyfall_coreai_4k.litertlm")
+            brain._coreai = mock_ca
+
+            tc_ok = asyncio.run(brain.test_connection(backend="coreai"))
+            self.assertTrue(tc_ok["ok"])
+            self.assertEqual(tc_ok["backend"], "coreai")
+            self.assertEqual(tc_ok["selected_model"], "gemma-4-E2B-skyfall_coreai_4k.litertlm")
+
+            mock_ca.is_available.return_value = False
+            tc_missing = asyncio.run(brain.test_connection(backend="coreai"))
+            self.assertFalse(tc_missing["ok"])
+            self.assertIn("fetch_coreai_runtime.sh", tc_missing["message"])
+
+            # aensure_loaded() in coreai mode preloads ANE and skips MLX preload
+            mock_ca.is_available.return_value = True
+            mock_ca.ensure_loaded.return_value = 123.0
+            with patch.object(brain, "ensure_loaded") as mock_mlx_load:
+                asyncio.run(brain.aensure_loaded())
+                mock_ca.ensure_loaded.assert_called_once()
+                mock_mlx_load.assert_not_called()
+
+            # 3) backend="coreai" hit -> coreai_ane; miss -> mlx_fallback (never hits remote)
+            mock_ca.decide_tier15_action.return_value = (
+                [{"action": "click_id", "id": 9}],
+                {"tier": "coreai_ane"},
+            )
+            with patch.object(brain, "_decide_remote_batch") as mock_remote:
+                acts_hit, tag_hit = brain.decide_next_actions(
+                    "点击提交",
+                    1,
+                    [],
+                    None,
+                    {"frontmost_app": "Safari", "ui_elements": [{"id": 9, "source": "ax", "role": "button", "text": "Submit"}]},
+                )
+                self.assertEqual(tag_hit, "coreai_ane")
+                self.assertEqual(acts_hit, [{"action": "click_id", "id": 9}])
+                mock_remote.assert_not_called()
+
+            mock_ca.decide_tier15_action.return_value = None
+            with (
+                patch.object(brain, "_decide_remote_batch") as mock_remote,
+                patch.object(brain, "_decide_mlx_batch", return_value=[{"action": "done", "summary": "mlx_ok"}]),
+            ):
+                acts_miss, tag_miss = brain.decide_next_actions(
+                    "复杂多步分析",
+                    1,
+                    [],
+                    None,
+                    {"frontmost_app": "Safari", "ui_elements": []},
+                )
+                self.assertEqual(tag_miss, "mlx_fallback")
+                self.assertEqual(acts_miss, [{"action": "done", "summary": "mlx_ok"}])
+                mock_remote.assert_not_called()
+
+        # 4) Orchestrator /vlm-config accepts coreai, protects local-coreai, and UI has coreai option
+        self.assertIn('value="coreai"', SETTINGS_HTML)
+        self.assertIn("coreaiNote", SETTINGS_HTML)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_profiles = Path(tmpdir) / ".vlm_profiles.json"
+            client = TestClient(orchestrator.app)
+            orig_apply = orchestrator.brain.apply_config
+            prev_backend = orchestrator.brain.backend
+
+            async def _fake_apply(**kwargs: object) -> dict[str, object]:
+                kwargs["persist_env"] = False
+                return await orig_apply(**kwargs)  # type: ignore[arg-type]
+
+            try:
+                async def _noop_ensure() -> None:
+                    return None
+
+                with (
+                    patch("vlm_brain.VLM_PROFILES_JSON", tmp_profiles),
+                    patch.object(orchestrator.brain, "apply_config", side_effect=_fake_apply),
+                    patch.object(orchestrator.brain, "aensure_loaded", side_effect=_noop_ensure),
+                    patch.dict(os.environ, {}, clear=False),
+                ):
+                    r_del = client.delete("/vlm-config/profiles/local-coreai")
+                    self.assertEqual(r_del.status_code, 400)
+
+                    r_post = client.post(
+                        "/vlm-config",
+                        json={"backend": "coreai", "profile_id": "local-coreai", "save_profile": True},
+                    )
+                    self.assertEqual(r_post.status_code, 200)
+                    body = r_post.json()
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["config"]["backend"], "coreai")
+            finally:
+                orchestrator.brain.backend = prev_backend
+
 
 if __name__ == "__main__":
     unittest.main()

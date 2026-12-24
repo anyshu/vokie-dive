@@ -4475,8 +4475,8 @@ async def post_vlm_config(body: VLMConfigBody) -> dict[str, Any]:
         return _vlm_config_response()
 
     backend = (body.backend or "").strip().lower()
-    if backend not in ("vllm", "openai", "mlx"):
-        raise HTTPException(status_code=400, detail="backend 必须为 vllm、openai 或 mlx")
+    if backend not in ("vllm", "openai", "mlx", "coreai"):
+        raise HTTPException(status_code=400, detail="backend 必须为 vllm、openai、mlx 或 coreai")
 
     existing = next((p for p in profiles if body.profile_id and p.get("id") == body.profile_id), None)
     effective_key = body.api_key
@@ -4494,17 +4494,23 @@ async def post_vlm_config(body: VLMConfigBody) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    is_local = backend in ("mlx", "coreai")
     if body.save_profile:
         pid = (body.profile_id or "").strip() or f"vlm-{uuid.uuid4().hex[:8]}"
-        default_name = "本机 MLX" if backend == "mlx" else (body.model.strip() or body.url.strip() or pid)
+        if backend == "coreai":
+            default_name = "本机 CoreAI ANE"
+        elif backend == "mlx":
+            default_name = "本机 MLX"
+        else:
+            default_name = body.model.strip() or body.url.strip() or pid
         pname = (body.profile_name or "").strip() or (existing.get("name") if existing else default_name)
         new_entry = {
             "id": pid,
             "name": pname,
             "backend": backend,
-            "url": "" if backend == "mlx" else body.url.strip(),
-            "model": "" if backend == "mlx" else body.model.strip(),
-            "api_key": "" if backend == "mlx" else (effective_key or "").strip(),
+            "url": "" if is_local else body.url.strip(),
+            "model": "" if is_local else body.model.strip(),
+            "api_key": "" if is_local else (effective_key or "").strip(),
         }
         if existing is not None:
             existing.update(new_entry)
@@ -4513,7 +4519,8 @@ async def post_vlm_config(body: VLMConfigBody) -> dict[str, Any]:
         store["active_id"] = pid
         save_vlm_profiles(store)
 
-    record_trace_event("vlm_config_switch", detail=f"{backend} {body.url or '(local mlx)'}")
+    local_label = "(local coreai ane)" if backend == "coreai" else "(local mlx)"
+    record_trace_event("vlm_config_switch", detail=f"{backend} {body.url or local_label}")
     asyncio.create_task(brain.aensure_loaded())
     await broadcast_hud_state(force=True)
     return _vlm_config_response()
@@ -4545,8 +4552,8 @@ async def post_vlm_config_test(body: VLMTestBody) -> dict[str, Any]:
 
 @app.delete("/vlm-config/profiles/{profile_id}")
 async def delete_vlm_profile(profile_id: str) -> dict[str, Any]:
-    if profile_id == "local-mlx":
-        raise HTTPException(status_code=400, detail="内置本机 MLX 预设不可删除")
+    if profile_id in ("local-mlx", "local-coreai"):
+        raise HTTPException(status_code=400, detail="内置本机预设不可删除")
     store = load_vlm_profiles()
     before = len(store["profiles"])
     store["profiles"] = [p for p in store["profiles"] if p.get("id") != profile_id]

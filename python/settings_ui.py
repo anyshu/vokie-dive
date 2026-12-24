@@ -432,6 +432,7 @@ SETTINGS_HTML = r"""<!doctype html>
           <select id="backend" onchange="onBackendChange()">
             <option value="vllm">vLLM（远端 OpenAI 兼容）</option>
             <option value="openai">OpenAI / 云端兼容 API</option>
+            <option value="coreai">本机 CoreAI ANE（Gemma 4 E2B 离线）</option>
             <option value="mlx">本机 MLX（离线本地）</option>
           </select>
         </div>
@@ -458,6 +459,9 @@ SETTINGS_HTML = r"""<!doctype html>
         <div class="chips" id="discoveredModels"></div>
       </div>
 
+      <div id="coreaiNote" class="hint" style="display:none;margin-bottom:10px;">
+        将优先使用 Apple Neural Engine 运行本机 Gemma 4 E2B Skyfall CoreAI（不走云端网络，复杂多步任务自动由本机 MLX 兜底）。
+      </div>
       <div id="mlxNote" class="hint" style="display:none;margin-bottom:10px;">
         将直接使用本机 .models.json 中缓存的 Apple Silicon MLX 视觉模型，不走任何外部网络。
       </div>
@@ -489,7 +493,9 @@ function clearMsg() {
 
 function onBackendChange() {
   const b = document.getElementById("backend").value;
-  document.getElementById("remoteFields").style.display = (b === "mlx") ? "none" : "block";
+  const isLocal = (b === "mlx" || b === "coreai");
+  document.getElementById("remoteFields").style.display = isLocal ? "none" : "block";
+  document.getElementById("coreaiNote").style.display = (b === "coreai") ? "block" : "none";
   document.getElementById("mlxNote").style.display = (b === "mlx") ? "block" : "none";
 }
 
@@ -497,7 +503,10 @@ function renderHeader() {
   const c = stateData.config || {};
   const badge = document.getElementById("activeText");
   const dot = document.getElementById("activeDot");
-  if (c.backend === "mlx") {
+  if (c.backend === "coreai") {
+    badge.textContent = "本机 CoreAI ANE · Gemma 4 E2B";
+    dot.className = "dot";
+  } else if (c.backend === "mlx") {
     badge.textContent = "当前：本机 MLX";
     dot.className = "dot";
   } else {
@@ -535,7 +544,10 @@ function renderProfiles() {
     div.className = "profile-item" + (isActive ? " active" : "");
     div.onclick = () => fillForm(p);
 
-    const sub = p.backend === "mlx" ? "本机离线 MLX" : `${p.url || "(未填URL)"} · ${p.model || "auto"}`;
+    const sub = p.backend === "coreai"
+      ? "本机离线 CoreAI ANE"
+      : (p.backend === "mlx" ? "本机离线 MLX" : `${p.url || "(未填URL)"} · ${p.model || "auto"}`);
+    const isProtected = (p.id === "local-mlx" || p.id === "local-coreai");
     div.innerHTML = `
       <div class="profile-top">
         <div class="profile-name">${escapeHtml(p.name)}</div>
@@ -544,7 +556,7 @@ function renderProfiles() {
       <div class="profile-sub">${escapeHtml(sub)}</div>
       <div class="profile-actions">
         ${isActive ? "" : `<button class="sm primary" onclick="event.stopPropagation(); activateProfile('${escapeJs(p.id)}')">切换使用</button>`}
-        ${p.id === "local-mlx" ? "" : `<button class="sm danger" onclick="event.stopPropagation(); deleteProfile('${escapeJs(p.id)}')">删除</button>`}
+        ${isProtected ? "" : `<button class="sm danger" onclick="event.stopPropagation(); deleteProfile('${escapeJs(p.id)}')">删除</button>`}
       </div>
     `;
     list.appendChild(div);
@@ -602,7 +614,7 @@ async function testConn() {
     const data = await res.json();
     showMsg(!!data.ok, data.message || (data.ok ? "连接成功" : "连接失败"));
     const chips = document.getElementById("discoveredModels");
-    if (Array.isArray(data.models) && data.models.length > 0 && body.backend !== "mlx") {
+    if (Array.isArray(data.models) && data.models.length > 0 && body.backend !== "mlx" && body.backend !== "coreai") {
       const seen = new Set();
       for (const m of data.models) {
         if (seen.has(m)) continue;

@@ -104,6 +104,8 @@ wait_for_url "http://127.0.0.1:18761/health" "jev_worker" 90
 VLM_MODE="${SKYDIVE_VLM_BACKEND:-mlx}"
 if [[ "$VLM_MODE" == "vllm" || "$VLM_MODE" == "openai" ]]; then
   echo "[run.sh] Starting Orchestrator (Remote VLM: $VLM_MODE -> ${SKYDIVE_VLM_URL:-$OPENAI_BASE_URL}) on 127.0.0.1:18762..."
+elif [[ "$VLM_MODE" == "coreai" ]]; then
+  echo "[run.sh] Starting Orchestrator (Local CoreAI ANE: Gemma 4 E2B Skyfall) on 127.0.0.1:18762..."
 else
   echo "[run.sh] Starting Orchestrator (Local MLX VLM) on 127.0.0.1:18762..."
 fi
