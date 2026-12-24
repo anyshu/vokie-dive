@@ -461,7 +461,7 @@ class VLMBrain:
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError)):
             return True
         if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
-            return exc.response.status_code in (502, 503, 504)
+            return exc.response.status_code in (404, 500, 502, 503, 504)
         return False
 
     @property

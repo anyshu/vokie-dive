@@ -541,6 +541,80 @@ class Tier15AndIntegrationTests(unittest.TestCase):
             asyncio.run(orchestrator.on_shutdown())
             mock_close.assert_called_once()
 
+    def test_remote_404_fallback_direct_ui_and_cli_cmd(self) -> None:
+        import importlib.util
+        from fastapi.testclient import TestClient
+        from settings_ui import SETTINGS_HTML
+
+        # 1) _is_remote_fallback_error: 404/500/502/503/504 -> True; 401/403/400 -> False
+        req = httpx.Request("POST", "https://example.com/v1/chat/completions")
+        for code in (404, 500, 502, 503, 504):
+            err = httpx.HTTPStatusError("err", request=req, response=httpx.Response(code, request=req))
+            self.assertTrue(VLMBrain._is_remote_fallback_error(err), f"Expected fallback for {code}")
+        for code in (400, 401, 403):
+            err = httpx.HTTPStatusError("err", request=req, response=httpx.Response(code, request=req))
+            self.assertFalse(VLMBrain._is_remote_fallback_error(err), f"Should not fallback for {code}")
+
+        # End-to-end VLMBrain 404 triggers hot fallback and cooldown
+        with patch.dict(
+            os.environ,
+            {
+                "SKYDIVE_VLM_BACKEND": "vllm",
+                "SKYDIVE_VLM_URL": "http://127.0.0.1:9999/v1",
+                "SKYDIVE_COREAI_ENABLED": "0",
+                "SKYDIVE_AUTO_FALLBACK_MLX": "1",
+            },
+            clear=False,
+        ):
+            b404 = VLMBrain()
+            err404 = httpx.HTTPStatusError("404", request=req, response=httpx.Response(404, request=req))
+            with (
+                patch.object(b404, "_decide_remote_batch", side_effect=err404),
+                patch.object(b404, "_decide_mlx_batch", return_value=[{"action": "done", "summary": "ok_404_fb"}]),
+            ):
+                acts404, tag404 = b404.decide_next_actions(
+                    "复杂视觉任务", 1, [], None, {"frontmost_app": "Safari", "ui_elements": []}
+                )
+            self.assertEqual(tag404, "mlx_fallback")
+            self.assertEqual(acts404, [{"action": "done", "summary": "ok_404_fb"}])
+            self.assertGreater(b404._remote_cooldown_until, 0.0)
+
+        # 2) SETTINGS_HTML includes directCmdInput and /enqueue submission logic
+        self.assertIn("directCmdInput", SETTINGS_HTML)
+        self.assertIn("/enqueue", SETTINGS_HTML)
+        self.assertIn("ui_direct", SETTINGS_HTML)
+        self.assertIn("isComposing", SETTINGS_HTML)
+
+        # 3) orchestrator GET / returns 200 and contains directCmdInput
+        client = TestClient(orchestrator.app)
+        resp = client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("directCmdInput", resp.text)
+
+        # 4) python/cmd.py imports cleanly and formats task result with status/tags/summary
+        spec = importlib.util.spec_from_file_location("vokie_cmd", ROOT / "cmd.py")
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        vokie_cmd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vokie_cmd)
+
+        formatted = vokie_cmd.format_task_result(
+            {
+                "status": "completed",
+                "accel_tags": ["zero_observe", "coreai_ane"],
+                "elapsed_ms": 42,
+                "vlm_calls": 0,
+                "fast_hits": 1,
+                "summary": "已打开浏览器",
+            }
+        )
+        self.assertIn("status=completed", formatted)
+        self.assertIn("zero_observe,coreai_ane", formatted)
+        self.assertIn("elapsed_ms=42", formatted)
+        self.assertIn("vlm_calls=0", formatted)
+        self.assertIn("fast_hits=1", formatted)
+        self.assertIn("summary=已打开浏览器", formatted)
+
 
 if __name__ == "__main__":
     unittest.main()

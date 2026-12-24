@@ -268,6 +268,96 @@ SETTINGS_HTML = r"""<!doctype html>
     color: var(--muted);
     margin-top: 4px;
   }
+  .direct-card {
+    margin-bottom: 16px;
+    border-color: rgba(76, 141, 255, 0.35);
+  }
+  .direct-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .direct-row input {
+    flex: 1;
+    min-width: 240px;
+  }
+  .diag-box {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .diag-running {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .hist-list {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .hist-item {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid var(--border);
+  }
+  .hist-item.failed {
+    border-color: rgba(248, 113, 113, 0.45);
+    background: rgba(248, 113, 113, 0.06);
+  }
+  .hist-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .hist-inst {
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .st-badge {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    font-weight: 600;
+  }
+  .st-badge.completed {
+    background: rgba(52, 211, 153, 0.16);
+    color: var(--green);
+  }
+  .st-badge.failed {
+    background: rgba(248, 113, 113, 0.18);
+    color: var(--red);
+  }
+  .st-badge.cancelled {
+    background: rgba(251, 191, 36, 0.16);
+    color: var(--amber);
+  }
+  .hist-meta {
+    margin-top: 3px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .hist-summary {
+    margin-top: 4px;
+    font-size: 12px;
+    word-break: break-word;
+    white-space: pre-wrap;
+  }
+  .hist-summary.failed {
+    color: var(--red);
+  }
 </style>
 </head>
 <body>
@@ -296,6 +386,26 @@ SETTINGS_HTML = r"""<!doctype html>
     <div class="seg">
       <button id="btnVokie" onclick="switchVoice('vokie')">☁️ Vokie 云端 (QUIC + JEV)</button>
       <button id="btnLocal" onclick="switchVoice('local_duplex')">⚡️ 本机全双工 (macOS 端侧)</button>
+    </div>
+  </div>
+
+  <div class="card direct-card">
+    <h2>
+      <span>直接执行指令（输入后按回车立即执行）</span>
+      <span class="hint" id="hostStatusHint" style="margin:0;"></span>
+    </h2>
+    <div class="direct-row">
+      <input
+        id="directCmdInput"
+        autofocus
+        placeholder="输入指令后按回车立即执行，例如：打开浏览器 / 点击回复 / 播放 YouTube 视频..."
+      />
+      <button class="primary" id="btnRunDirect" onclick="submitDirectCmd()">立即执行</button>
+      <button class="danger" id="btnStopDirect" onclick="stopDirectCmd()">停止当前任务</button>
+    </div>
+    <div class="diag-box" id="directDiag">
+      <div class="diag-running" id="directRunning">加载状态中...</div>
+      <div class="hist-list" id="directHistory"></div>
     </div>
   </div>
 
@@ -606,7 +716,123 @@ function escapeJs(s) {
   return String(s || "").replace(/['\\]/g, "\\$&");
 }
 
+let directPollTimer = null;
+
+function renderDirectStatus(st) {
+  const hostHint = document.getElementById("hostStatusHint");
+  if (hostHint) {
+    hostHint.textContent = st.host_connected ? "Mac Host 已连接" : "Mac Host 未连接（仅可运行零观察/接口测试）";
+  }
+  const runEl = document.getElementById("directRunning");
+  const rt = st.running_task;
+  if (rt) {
+    const tags = Array.isArray(rt.accel_tags) && rt.accel_tags.length ? rt.accel_tags.join(", ") : "-";
+    runEl.innerHTML = `
+      <div>
+        <span class="st-badge cancelled">running</span>
+        <strong style="margin-left:6px;">${escapeHtml(rt.instruction)}</strong>
+        <span style="margin-left:8px;color:var(--muted);">${escapeHtml(rt.step_text || "执行中...")}</span>
+      </div>
+      <div class="hint" style="margin:0;">${escapeHtml(String(rt.elapsed_ms || 0))} ms · tags: ${escapeHtml(tags)}</div>
+    `;
+  } else {
+    runEl.innerHTML = `<div style="color:var(--muted);">当前空闲 — 输入指令按回车或点击「立即执行」</div>`;
+  }
+
+  const histEl = document.getElementById("directHistory");
+  const items = Array.isArray(st.completed_history) ? st.completed_history.slice(-5).reverse() : [];
+  if (!items.length) {
+    histEl.innerHTML = `<div class="hint">暂无历史执行记录</div>`;
+  } else {
+    histEl.innerHTML = items.map(item => {
+      const status = String(item.status || "completed");
+      const cls = (status === "failed" || status === "cancelled") ? status : "completed";
+      const tags = Array.isArray(item.accel_tags) && item.accel_tags.length ? item.accel_tags.join(", ") : "none";
+      const sumText = item.summary || item.step_text || "(无摘要)";
+      return `
+        <div class="hist-item ${cls === "failed" ? "failed" : ""}">
+          <div class="hist-top">
+            <div class="hist-inst">${escapeHtml(item.instruction || "")}</div>
+            <span class="st-badge ${cls}">${escapeHtml(status)}</span>
+          </div>
+          <div class="hist-meta">${escapeHtml(String(item.elapsed_ms || 0))} ms · VLM×${escapeHtml(String(item.vlm_calls || 0))} · Fast×${escapeHtml(String(item.fast_hits || 0))} · tags: ${escapeHtml(tags)}</div>
+          <div class="hist-summary ${cls === "failed" ? "failed" : ""}">${escapeHtml(sumText)}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  if (rt) {
+    if (!directPollTimer) {
+      directPollTimer = setInterval(refreshDirectStatus, 1000);
+    }
+  } else if (directPollTimer) {
+    clearInterval(directPollTimer);
+    directPollTimer = null;
+  }
+}
+
+async function refreshDirectStatus() {
+  try {
+    const res = await fetch("/status");
+    if (!res.ok) return;
+    const st = await res.json();
+    renderDirectStatus(st);
+  } catch (_) {}
+}
+
+async function submitDirectCmd() {
+  const input = document.getElementById("directCmdInput");
+  const instruction = (input.value || "").trim();
+  if (!instruction) return;
+  const btn = document.getElementById("btnRunDirect");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/enqueue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction, source: "ui_direct" }),
+    });
+    if (res.ok) {
+      input.value = "";
+      if (!directPollTimer) {
+        directPollTimer = setInterval(refreshDirectStatus, 1000);
+      }
+      await refreshDirectStatus();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      showMsg(false, err.detail || "提交指令失败");
+    }
+  } catch (e) {
+    showMsg(false, "提交指令失败：" + e);
+  } finally {
+    btn.disabled = false;
+    input.focus();
+  }
+}
+
+async function stopDirectCmd() {
+  try {
+    await fetch("/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear_queue: false, reason: "ui_direct_stop" }),
+    });
+    await refreshDirectStatus();
+  } catch (e) {
+    showMsg(false, "停止失败：" + e);
+  }
+}
+
+document.getElementById("directCmdInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();
+    submitDirectCmd();
+  }
+});
+
 loadAll();
+refreshDirectStatus();
 </script>
 </body>
 </html>

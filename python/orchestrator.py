@@ -4422,6 +4422,11 @@ def _vlm_config_response() -> dict[str, Any]:
     }
 
 
+@app.get("/", response_class=HTMLResponse)
+async def get_root_page() -> HTMLResponse:
+    return HTMLResponse(content=SETTINGS_HTML)
+
+
 @app.get("/settings", response_class=HTMLResponse)
 async def get_settings_page() -> HTMLResponse:
     return HTMLResponse(content=SETTINGS_HTML)
