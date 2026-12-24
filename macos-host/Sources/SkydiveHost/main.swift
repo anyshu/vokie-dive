@@ -940,34 +940,34 @@ func runSelfTest() -> Never {
                 now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
                 inPanel: false, accumulatedMove: 200.0
             ) == false
-            // 2. AI active control window (lastSyntheticEventTime > taskStartedTs, within 2.5s), large move -> true
+            // 2. Thinking period (lastSyntheticEventTime == 0), external explicit click -> false
+            && OverlayHUD.shouldTriggerMouseTakeover(
+                isAIRunningTask: true, isEnabled: true, isClick: true,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                inPanel: false, accumulatedMove: 0.0
+            ) == false
+            // 3. AI active control window (lastSyntheticEventTime > taskStartedTs, within 2.5s), large move -> true
             && OverlayHUD.shouldTriggerMouseTakeover(
                 isAIRunningTask: true, isEnabled: true, isClick: false,
                 now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 102.0, lastTakeoverFireTs: 0.0,
                 inPanel: false, accumulatedMove: 80.0
             ) == true
-            // 3. Explicit click inside 1.5s submit grace window -> false
+            // 4. AI active control window, external explicit click -> true
             && OverlayHUD.shouldTriggerMouseTakeover(
                 isAIRunningTask: true, isEnabled: true, isClick: true,
-                now: 101.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
-                inPanel: false, accumulatedMove: 0.0
-            ) == false
-            // 4. Explicit external click after grace window -> true
-            && OverlayHUD.shouldTriggerMouseTakeover(
-                isAIRunningTask: true, isEnabled: true, isClick: true,
-                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 102.0, lastTakeoverFireTs: 0.0,
                 inPanel: false, accumulatedMove: 0.0
             ) == true
-            // 5. Explicit click inside HUD panel -> false
+            // 5. AI active control window, click inside HUD panel -> false
             && OverlayHUD.shouldTriggerMouseTakeover(
                 isAIRunningTask: true, isEnabled: true, isClick: true,
-                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 102.0, lastTakeoverFireTs: 0.0,
                 inPanel: true, accumulatedMove: 0.0
             ) == false
             // 6. Takeover toggle disabled -> false
             && OverlayHUD.shouldTriggerMouseTakeover(
                 isAIRunningTask: true, isEnabled: false, isClick: true,
-                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 102.0, lastTakeoverFireTs: 0.0,
                 inPanel: false, accumulatedMove: 0.0
             ) == false
 

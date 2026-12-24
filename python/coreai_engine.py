@@ -122,8 +122,11 @@ _SEEK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+DEFAULT_MAX_ELEMENTS = 24
+DEFAULT_LABEL_MAX_CHARS = 48
+
 _EXPLICIT_CLICK_INTENT_RE = re.compile(
-    r"(?:点击|点一下|点按|点开|轻点|定位|按钮|图标|控件|\bclick\b|\btap\b|\bbutton\b|\bicon\b)",
+    r"(?:点击|点一下|点按|点开|轻点|定位|按钮|图标|控件|播放第|打开第|选第|点第|\bclick\b|\btap\b|\bbutton\b|\bicon\b|\bplay\s+the\b|\bselect\s+the\b)",
     re.IGNORECASE,
 )
 
@@ -149,21 +152,46 @@ class CoreAIError(RuntimeError):
     """Raised when LiteRT-LM CoreAI initialization or inference fails."""
 
 
-def _clean_label(raw: Any, max_chars: int = 80) -> str:
+def _clean_label(raw: Any, max_chars: int = DEFAULT_LABEL_MAX_CHARS) -> str:
     text = " ".join(str(raw or "").split()).replace('"', "'")
     return text[:max_chars]
 
 
+def _instruction_overlap_score(instruction: str, label: str) -> int:
+    """Score lexical/substring overlap between ``instruction`` and element ``label``."""
+    inst_l = " ".join(str(instruction or "").lower().split())
+    lbl_l = " ".join(str(label or "").lower().split())
+    if not inst_l or not lbl_l:
+        return 0
+    score = 0
+    if len(lbl_l) >= 2 and lbl_l in inst_l:
+        score += 10
+    for tok in re.findall(r"[a-z0-9]+", inst_l):
+        if (len(tok) >= 2 or tok.isdigit()) and tok in lbl_l:
+            score += 4
+    for chunk in re.findall(r"[\u4e00-\u9fff]+", inst_l):
+        if len(chunk) >= 2:
+            for i in range(len(chunk) - 1):
+                if chunk[i : i + 2] in lbl_l:
+                    score += 3
+        for ch in chunk:
+            if ch in lbl_l:
+                score += 1
+    return score
+
+
 def map_vokie_elements_to_ax(
     ui_elements: list[dict[str, Any]] | None,
-    limit: int = 51,
+    limit: int = DEFAULT_MAX_ELEMENTS,
+    instruction: str | None = None,
 ) -> list[dict[str, Any]]:
     """Map Vokie UI elements into Skyfall AX element records (max 51)."""
     if not ui_elements or limit <= 0:
         return []
 
     cap = min(limit, len(MODEL_IDS))
-    scored_items: list[tuple[int, int, dict[str, Any]]] = []
+    inst_text = str(instruction or "").strip()
+    scored_items: list[tuple[int, int, int, dict[str, Any]]] = []
     for idx, el in enumerate(ui_elements):
         if not isinstance(el, dict):
             continue
@@ -192,9 +220,11 @@ def map_vokie_elements_to_ax(
         else:
             continue
 
+        overlap = _instruction_overlap_score(inst_text, label) if inst_text else 0
         scored_items.append(
             (
                 priority,
+                overlap,
                 idx,
                 {
                     "vokie_id": el.get("id"),
@@ -208,11 +238,14 @@ def map_vokie_elements_to_ax(
         )
 
     if len(scored_items) > cap:
-        scored_items.sort(key=lambda item: (item[0], item[1]))
+        if inst_text:
+            scored_items.sort(key=lambda item: (0 if item[1] > 0 else 1, item[0], -item[1], item[2]))
+        else:
+            scored_items.sort(key=lambda item: (item[0], item[2]))
         scored_items = scored_items[:cap]
-        scored_items.sort(key=lambda item: item[1])
+        scored_items.sort(key=lambda item: item[2])
 
-    return [item[2] for item in scored_items]
+    return [item[3] for item in scored_items]
 
 
 def prefix_lines(ax_elements: list[dict[str, Any]]) -> str:
@@ -945,13 +978,28 @@ class CoreAIEngine:
         setattr(self, key_attr, key)
         return session, prefill_ms
 
+    @staticmethod
+    def _max_elements() -> int:
+        raw = os.environ.get("SKYDIVE_COREAI_MAX_ELEMENTS", "").strip()
+        if raw:
+            try:
+                return max(1, min(int(raw), len(MODEL_IDS)))
+            except ValueError:
+                pass
+        return DEFAULT_MAX_ELEMENTS
+
     def _prepare_elements_on_worker(
         self,
         ui_elements: list[dict[str, Any]],
         shuffled: bool = False,
+        instruction: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[int], float]:
         self._load_on_worker()
-        ax_elements = map_vokie_elements_to_ax(ui_elements, limit=len(MODEL_IDS))
+        ax_elements = map_vokie_elements_to_ax(
+            ui_elements,
+            limit=self._max_elements(),
+            instruction=instruction,
+        )
         if shuffled and ax_elements:
             perm = _shuffle_permutation(len(ax_elements))
             ordered = [ax_elements[i] for i in perm]
@@ -970,7 +1018,7 @@ class CoreAIEngine:
         """Return True if the main base session KV cache matches ``ui_elements``."""
         if not ui_elements:
             return False
-        ax_elements = map_vokie_elements_to_ax(ui_elements, limit=len(MODEL_IDS))
+        ax_elements = map_vokie_elements_to_ax(ui_elements, limit=self._max_elements())
         if not ax_elements:
             return False
         key = _cache_key(prefix_lines(ax_elements))
@@ -989,7 +1037,7 @@ class CoreAIEngine:
         """Schedule non-blocking background prefill for ``ui_elements`` if not cached."""
         if not ui_elements:
             return False
-        ax_elements = map_vokie_elements_to_ax(ui_elements, limit=len(MODEL_IDS))
+        ax_elements = map_vokie_elements_to_ax(ui_elements, limit=self._max_elements())
         if not ax_elements:
             return False
         key = _cache_key(prefix_lines(ax_elements))
@@ -1030,7 +1078,12 @@ class CoreAIEngine:
         consistency_check: bool = True,
     ) -> dict[str, Any]:
         self._load_on_worker()
-        ordered, _, prefill_ms = self._prepare_elements_on_worker(ui_elements, shuffled=False)
+        eff_instruction = None if self.has_cached_elements(ui_elements) else instruction
+        ordered, _, prefill_ms = self._prepare_elements_on_worker(
+            ui_elements,
+            shuffled=False,
+            instruction=eff_instruction,
+        )
         if not ordered:
             return {
                 "index": None,
@@ -1042,6 +1095,7 @@ class CoreAIEngine:
                 "shuffled_p": 1.0,
                 "prefill_ms": prefill_ms,
                 "decide_ms": 0.0,
+                "safety_ms": 0.0,
                 "total_ms": prefill_ms,
             }
 
@@ -1061,12 +1115,23 @@ class CoreAIEngine:
         chosen_el = None if is_none else ordered[best_idx]
         decide_ms = (time.monotonic() - t0) * 1000.0
 
+        consistency_mode = os.environ.get("SKYDIVE_COREAI_CONSISTENCY_CHECK", "auto").strip().lower()
+        if consistency_mode in ("0", "off", "false"):
+            run_consistency = False
+        elif consistency_mode in ("1", "always", "true"):
+            run_consistency = consistency_check
+        else:
+            # auto: skip redundant 2nd shuffled prefill on very high confidence predictions
+            run_consistency = consistency_check and p_best < 0.95
+
         shuffled_agreed = True
         shuffled_p = p_best
         safety_ms = 0.0
-        if consistency_check and chosen_orig_idx is not None and len(ordered) > 1:
+        if run_consistency and chosen_orig_idx is not None and len(ordered) > 1:
             shuf_ordered, shuf_perm, shuf_prefill_ms = self._prepare_elements_on_worker(
-                ui_elements, shuffled=True
+                ui_elements,
+                shuffled=True,
+                instruction=eff_instruction,
             )
             assert self._shuffled_session is not None
             t_shuf = time.monotonic()
@@ -1118,7 +1183,11 @@ class CoreAIEngine:
         use_letters: bool = True,
     ) -> dict[str, Any]:
         self._load_on_worker()
-        ax_elements = map_vokie_elements_to_ax(ui_elements, limit=len(MODEL_IDS))
+        ax_elements = map_vokie_elements_to_ax(
+            ui_elements,
+            limit=self._max_elements(),
+            instruction=instruction,
+        )
         summary = router_summary(ax_elements)
         prefix = router_prefix_text(app_name, summary, use_letters=use_letters)
         key = _cache_key(prefix)
@@ -1500,24 +1569,28 @@ class CoreAIEngine:
                 and p_decide >= decide_thresh
                 and bool(decided.get("shuffled_agreed"))
             ):
+                print(
+                    f"[coreai] decide hit vokie_id={vokie_id} p={p_decide:.3f} ms={float(decided.get('total_ms', 0.0)):.1f}",
+                    flush=True,
+                )
                 meta = {
                     "tier": "coreai_ane",
                     "decide": decided,
                 }
                 return [{"action": "click_id", "id": vokie_id}], meta
+            print(
+                f"[coreai] decide miss vokie_id={vokie_id} p={p_decide:.3f} agreed={bool(decided.get('shuffled_agreed'))} ms={float(decided.get('total_ms', 0.0)):.1f}",
+                flush=True,
+            )
             return None
 
-        # Offline fallback path: full router + decide + click-gated vision grounding
+        # Offline fallback path: skip redundant router prefill when instruction already
+        # carries explicit click intent, otherwise route first + click-gated vision grounding.
         allow_vision_here = False
+        route_label = "skipped"
         if ui_elements:
-            routed = self.route_request(
-                instruction,
-                app_name=app_name,
-                ui_elements=ui_elements,
-            )
-            is_click_route = routed.get("route") == "click"
-            allow_vision_here = is_click_route
-            if is_click_route and float(routed.get("p", 0.0)) >= route_thresh:
+            if _has_explicit_click_intent(instruction):
+                allow_vision_here = True
                 decided = self.decide_element(
                     ui_elements,
                     instruction,
@@ -1530,12 +1603,52 @@ class CoreAIEngine:
                     and p_decide >= decide_thresh
                     and bool(decided.get("shuffled_agreed"))
                 ):
+                    print(
+                        f"[coreai] decide hit vokie_id={vokie_id} p={p_decide:.3f} ms={float(decided.get('total_ms', 0.0)):.1f}",
+                        flush=True,
+                    )
                     meta = {
                         "tier": "coreai_ane",
-                        "route": routed,
                         "decide": decided,
                     }
                     return [{"action": "click_id", "id": vokie_id}], meta
+                print(
+                    f"[coreai] decide miss vokie_id={vokie_id} p={p_decide:.3f} agreed={bool(decided.get('shuffled_agreed'))} ms={float(decided.get('total_ms', 0.0)):.1f}",
+                    flush=True,
+                )
+            else:
+                routed = self.route_request(
+                    instruction,
+                    app_name=app_name,
+                    ui_elements=ui_elements,
+                )
+                route_label = str(routed.get("route", ""))
+                is_click_route = route_label == "click"
+                allow_vision_here = is_click_route
+                if is_click_route and float(routed.get("p", 0.0)) >= route_thresh:
+                    decided = self.decide_element(
+                        ui_elements,
+                        instruction,
+                        consistency_check=True,
+                    )
+                    vokie_id = decided.get("vokie_id")
+                    p_decide = float(decided.get("p", 0.0))
+                    if (
+                        vokie_id is not None
+                        and p_decide >= decide_thresh
+                        and bool(decided.get("shuffled_agreed"))
+                    ):
+                        total_ms = float(routed.get("total_ms", 0.0)) + float(decided.get("total_ms", 0.0))
+                        print(
+                            f"[coreai] route+decide hit route={route_label} rp={float(routed.get('p', 0.0)):.3f} vokie_id={vokie_id} p={p_decide:.3f} ms={total_ms:.1f}",
+                            flush=True,
+                        )
+                        meta = {
+                            "tier": "coreai_ane",
+                            "route": routed,
+                            "decide": decided,
+                        }
+                        return [{"action": "click_id", "id": vokie_id}], meta
         else:
             allow_vision_here = _has_explicit_click_intent(instruction)
 
@@ -1546,12 +1659,20 @@ class CoreAIEngine:
         ):
             vis = self.ground_vision(screenshot_path, instruction)
             if vis is not None:
+                print(
+                    f"[coreai] vision hit ({vis['x']}, {vis['y']}) ms={float(vis.get('ms', 0.0)):.1f}",
+                    flush=True,
+                )
                 meta = {
                     "tier": "coreai_vision",
                     "vision": vis,
                 }
                 return [{"action": "click", "x": vis["x"], "y": vis["y"], "count": 1}], meta
 
+        print(
+            f"[coreai] miss route={route_label} vision={bool(allow_vision_here)}",
+            flush=True,
+        )
         return None
 
     def _close_on_worker(self) -> None:

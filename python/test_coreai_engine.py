@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +24,7 @@ from coreai_engine import (
     ROUTE_LETTERS,
     ROUTE_ORDER,
     CoreAIEngine,
+    _has_explicit_click_intent,
     extract_stream_chunk_text,
     map_vokie_elements_to_ax,
     parse_ground_point,
@@ -84,6 +87,20 @@ class CoreAIPromptAndMappingTests(unittest.TestCase):
         capped = map_vokie_elements_to_ax(many, limit=51)
         self.assertEqual(len(capped), 51)
         self.assertIn(999, [m["vokie_id"] for m in capped])
+
+        # Default limit is 24, label truncated to 48 chars, and instruction overlap retains matching item
+        many_ax = [
+            {"id": 200 + i, "source": "ax", "role": "button", "text": f"Other Item {i}"}
+            for i in range(30)
+        ]
+        long_target_label = "第2个视频 Python 教程 " + ("x" * 60)
+        many_ax.append({"id": 888, "source": "ax", "role": "button", "text": long_target_label})
+        default_capped = map_vokie_elements_to_ax(many_ax, instruction="播放第2个视频")
+        self.assertEqual(len(default_capped), 24)
+        ids = [m["vokie_id"] for m in default_capped]
+        self.assertIn(888, ids)
+        matched = next(m for m in default_capped if m["vokie_id"] == 888)
+        self.assertEqual(len(matched["label"]), 48)
 
     def test_skyfall_prompt_templates(self) -> None:
         ax = [
@@ -341,7 +358,146 @@ class Tier15AndIntegrationTests(unittest.TestCase):
                 mock_gv_click.assert_called_once()
                 self.assertIsNotNone(fb_empty)
                 self.assertEqual(fb_empty[0], [{"action": "click", "x": 500, "y": 500, "count": 1}])
+
+            # 4) Explicit selection intents ("播放第2个视频", "播放第一行第四个视频")
+            self.assertTrue(_has_explicit_click_intent("播放第2个视频"))
+            self.assertTrue(_has_explicit_click_intent("播放第一行第四个视频"))
+            self.assertTrue(_has_explicit_click_intent("play the second video"))
+            self.assertTrue(_has_explicit_click_intent("select the first item"))
+
+            # 5) Offline fallback with explicit click intent ("播放第2个视频") skips route_request
+            #    and invokes decide_element directly; on miss, falls back to ground_vision
+            with (
+                patch.object(engine, "route_request") as mock_route_skip_offline,
+                patch.object(
+                    engine,
+                    "decide_element",
+                    return_value={"vokie_id": None, "p": 0.60, "shuffled_agreed": True, "total_ms": 12.0},
+                ) as mock_decide_offline,
+                patch.object(
+                    engine,
+                    "ground_vision",
+                    return_value={"x": 410, "y": 290, "raw": "[290, 410]", "ms": 35.0},
+                ) as mock_gv_offline,
+            ):
+                res_video = engine.decide_tier15_action(
+                    "播放第2个视频",
+                    1,
+                    [],
+                    str(fake_img),
+                    screen,
+                    allow_vision_fallback=True,
+                )
+                mock_route_skip_offline.assert_not_called()
+                mock_decide_offline.assert_called_once()
+                mock_gv_offline.assert_called_once()
+                self.assertIsNotNone(res_video)
+                self.assertEqual(res_video[0], [{"action": "click", "x": 410, "y": 290, "count": 1}])
         engine.close()
+
+    def test_consistency_check_auto_threshold(self) -> None:
+        engine = CoreAIEngine(model_path="/tmp/fake.litertlm", lib_path="/tmp/fake.dylib", dispatch_dir="/tmp")
+        ui_els = [
+            {"id": 1, "source": "ax", "role": "button", "text": "Play"},
+            {"id": 2, "source": "ax", "role": "button", "text": "Pause"},
+        ]
+        ordered = map_vokie_elements_to_ax(ui_els)
+        engine._base_session = object()  # type: ignore[assignment]
+        engine._shuffled_session = object()  # type: ignore[assignment]
+
+        def _fake_prepare(els, shuffled=False, instruction=None):
+            if shuffled:
+                return [ordered[1], ordered[0]], [1, 0], 5.0
+            return ordered, [0, 1], 5.0
+
+        with (
+            patch.dict(os.environ, {"SKYDIVE_COREAI_CONSISTENCY_CHECK": "auto"}, clear=False),
+            patch.object(engine, "_load_on_worker"),
+            patch.object(engine, "has_cached_elements", return_value=False),
+            patch.object(engine, "_prepare_elements_on_worker", side_effect=_fake_prepare) as mock_prep,
+            patch.object(engine, "_clone_session", side_effect=lambda s: object()),
+            patch.object(engine, "_prefill_session"),
+            patch.object(engine, "_delete_session"),
+        ):
+            # p_best >= 0.95 -> skips 2nd shuffled prefill
+            with patch.object(engine, "_score_session", return_value=[5.0, 0.0, -5.0]):
+                res_hi = engine._decide_element_on_worker(ui_els, "点击 Play", consistency_check=True)
+                self.assertEqual(res_hi["vokie_id"], 1)
+                self.assertGreaterEqual(res_hi["p"], 0.95)
+                self.assertTrue(res_hi["shuffled_agreed"])
+                self.assertEqual(res_hi["safety_ms"], 0.0)
+                self.assertEqual(mock_prep.call_count, 1)
+
+            mock_prep.reset_mock()
+            # 0.90 <= p_best < 0.95 -> runs shuffled consistency check
+            # scores [2.3, 0.0, -5.0] -> p_best ~= 0.9083 (< 0.95)
+            # In shuffled order [Pause, Play], index 1 corresponds to original index 0 (Play)
+            with patch.object(engine, "_score_session", side_effect=[[2.3, 0.0, -5.0], [0.0, 2.3, -5.0]]):
+                res_mid = engine._decide_element_on_worker(ui_els, "点击 Play", consistency_check=True)
+                self.assertEqual(res_mid["vokie_id"], 1)
+                self.assertLess(res_mid["p"], 0.95)
+                self.assertGreaterEqual(res_mid["p"], 0.90)
+                self.assertTrue(res_mid["shuffled_agreed"])
+                self.assertGreater(res_mid["safety_ms"], 0.0)
+                self.assertEqual(mock_prep.call_count, 2)
+                self.assertTrue(mock_prep.call_args_list[1].kwargs.get("shuffled"))
+        engine._base_session = None
+        engine._shuffled_session = None
+        engine.close()
+
+    def test_stream_cancel_event_and_prewarm_dedup(self) -> None:
+        with patch.dict(os.environ, {"SKYDIVE_VLM_BACKEND": "coreai"}, clear=False):
+            brain = VLMBrain()
+            fake_engine = MagicMock()
+            fake_engine.loaded = True
+            fake_engine.is_enabled.return_value = True
+            fake_engine.is_available.return_value = True
+            brain._coreai = fake_engine
+
+            # _prewarm_coreai_async skips ensure_loaded() when engine.loaded is already True
+            asyncio.run(brain._prewarm_coreai_async())
+            fake_engine.ensure_loaded.assert_not_called()
+
+            # decide_next_actions_stream returns immediately when cancel_event is set during blocked CoreAI
+            started = threading.Event()
+            release = threading.Event()
+
+            def _slow_tier15(*args, **kwargs):
+                started.set()
+                release.wait(timeout=5.0)
+                return [{"action": "done", "summary": "should_not_emit"}], {"tier": "coreai_ane"}
+
+            async def _run_cancel_test() -> list[tuple[dict, str]]:
+                cancel_ev = asyncio.Event()
+
+                async def _trigger_cancel() -> None:
+                    while not started.is_set():
+                        await asyncio.sleep(0.01)
+                    cancel_ev.set()
+
+                trigger_task = asyncio.create_task(_trigger_cancel())
+                emitted: list[tuple[dict, str]] = []
+                t0 = time.monotonic()
+                try:
+                    with patch.object(brain, "_try_coreai_tier15", side_effect=_slow_tier15):
+                        async for item in brain.decide_next_actions_stream(
+                            "播放第2个视频",
+                            1,
+                            [],
+                            None,
+                            {"frontmost_app": "Safari", "ui_elements": []},
+                            cancel_event=cancel_ev,
+                        ):
+                            emitted.append(item)
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 1.0)
+                finally:
+                    release.set()
+                    await trigger_task
+                return emitted
+
+            emitted_items = asyncio.run(_run_cancel_test())
+            self.assertEqual(emitted_items, [])
 
     def test_vlm_brain_qwen4_default_tier15_and_offline_fallback(self) -> None:
         with patch.dict(os.environ, {"SKYDIVE_VLM_BACKEND": "vllm", "SKYDIVE_VLM_URL": "http://127.0.0.1:9999/v1"}, clear=False):

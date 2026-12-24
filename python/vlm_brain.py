@@ -532,6 +532,8 @@ class VLMBrain:
 
     async def _prewarm_coreai_async(self) -> None:
         engine = self._get_coreai()
+        if engine.loaded:
+            return
         if not (engine.is_enabled() and engine.is_available()):
             return
         try:
@@ -1770,17 +1772,28 @@ class VLMBrain:
             else None
         )
         is_coreai_primary = self.backend == "coreai"
-        t15_acts = await asyncio.to_thread(
-            self._try_coreai_tier15,
-            instruction,
-            step_idx,
-            history,
-            screenshot_path,
-            screen_info,
-            live_voice_state=live_voice_state,
-            allow_vision_fallback=is_coreai_primary,
-            allow_sync_load=is_coreai_primary,
+        coreai_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._try_coreai_tier15,
+                instruction,
+                step_idx,
+                history,
+                screenshot_path,
+                screen_info,
+                live_voice_state=live_voice_state,
+                allow_vision_fallback=is_coreai_primary,
+                allow_sync_load=is_coreai_primary,
+            )
         )
+        if cancel_event is not None:
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            await asyncio.wait({coreai_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+            cancel_task.cancel()
+            if cancel_event.is_set():
+                if not coreai_task.done():
+                    coreai_task.cancel()
+                return
+        t15_acts = await coreai_task
         if t15_acts is not None:
             for act in t15_acts:
                 yield act, "coreai_ane"

@@ -695,12 +695,15 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         if now - lastSyntheticEventTime < 0.06 {
             return false
         }
+        let aiActivelyControlling = lastSyntheticEventTime > taskStartedTs
+            && (now - lastSyntheticEventTime) <= activeControlWindowSec
+        guard aiActivelyControlling else {
+            return false
+        }
         if isClick {
             return !inPanel
         }
-        return lastSyntheticEventTime > taskStartedTs
-            && (now - lastSyntheticEventTime) <= activeControlWindowSec
-            && accumulatedMove >= moveThreshold
+        return accumulatedMove >= moveThreshold
     }
 
     private func handlePossibleHumanMouseEvent(type: NSEvent.EventType, location: NSPoint) {
