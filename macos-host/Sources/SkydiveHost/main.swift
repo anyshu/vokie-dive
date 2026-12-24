@@ -73,6 +73,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             self?.sendJSON(["type": "emergency_stop", "reason": "human_mouse_takeover"])
             OverlayHUD.shared.hideCursorPill()
             OverlayHUD.shared.updateConnectionStatus("Vokie Dive · ✋ 已手动接管鼠标")
+            OverlayHUD.shared.updateTranscript("✋ 已手动接管鼠标（当前任务已中断）")
             OverlayHUD.shared.playFeedbackSound("stopped")
         }
         OverlayHUD.shared.onToggleMute = { [weak self] muted in
@@ -932,6 +933,44 @@ func runSelfTest() -> Never {
             && ScreenObserver.shouldPreindex(isStreaming: true, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0.8, now: 1.0, activatedPID: 200, ownPID: 100) == false
             && ScreenObserver.shouldPreindex(isStreaming: false, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0, now: 1.0, activatedPID: 200, ownPID: 100) == false
 
+        let mouseTakeoverThinkingGuardPassed =
+            // 1. Thinking period (lastSyntheticEventTime == 0), large move -> false
+            OverlayHUD.shouldTriggerMouseTakeover(
+                isAIRunningTask: true, isEnabled: true, isClick: false,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                inPanel: false, accumulatedMove: 200.0
+            ) == false
+            // 2. AI active control window (lastSyntheticEventTime > taskStartedTs, within 2.5s), large move -> true
+            && OverlayHUD.shouldTriggerMouseTakeover(
+                isAIRunningTask: true, isEnabled: true, isClick: false,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 102.0, lastTakeoverFireTs: 0.0,
+                inPanel: false, accumulatedMove: 80.0
+            ) == true
+            // 3. Explicit click inside 1.5s submit grace window -> false
+            && OverlayHUD.shouldTriggerMouseTakeover(
+                isAIRunningTask: true, isEnabled: true, isClick: true,
+                now: 101.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                inPanel: false, accumulatedMove: 0.0
+            ) == false
+            // 4. Explicit external click after grace window -> true
+            && OverlayHUD.shouldTriggerMouseTakeover(
+                isAIRunningTask: true, isEnabled: true, isClick: true,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                inPanel: false, accumulatedMove: 0.0
+            ) == true
+            // 5. Explicit click inside HUD panel -> false
+            && OverlayHUD.shouldTriggerMouseTakeover(
+                isAIRunningTask: true, isEnabled: true, isClick: true,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                inPanel: true, accumulatedMove: 0.0
+            ) == false
+            // 6. Takeover toggle disabled -> false
+            && OverlayHUD.shouldTriggerMouseTakeover(
+                isAIRunningTask: true, isEnabled: false, isClick: true,
+                now: 103.0, taskStartedTs: 100.0, lastSyntheticEventTime: 0.0, lastTakeoverFireTs: 0.0,
+                inPanel: false, accumulatedMove: 0.0
+            ) == false
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -975,6 +1014,7 @@ func runSelfTest() -> Never {
             "dirtyRectOCRPassed": dirtyRectOCRPassed,
             "frameHashPassed": frameHashPassed,
             "preindexGatePassed": preindexGatePassed,
+            "mouseTakeoverThinkingGuardPassed": mouseTakeoverThinkingGuardPassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -1011,6 +1051,7 @@ func runSelfTest() -> Never {
             && dirtyRectOCRPassed
             && frameHashPassed
             && preindexGatePassed
+            && mouseTakeoverThinkingGuardPassed
         ) ? 0 : 1
         sem.signal()
     }

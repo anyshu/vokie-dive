@@ -66,6 +66,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var isCursorless = false
     private var isDryRun = false
     private var isContinuousExecution = true
+    private var isMouseTakeoverEnabled = true
     private var currentVoiceEngineMode: VoiceEngineMode = .vokie
     private var statusItem: NSStatusItem?
     private var micSubmenu: NSMenu?
@@ -74,6 +75,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var cursorlessMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
     private var continuousMenuItem: NSMenuItem?
+    private var mouseTakeoverMenuItem: NSMenuItem?
     private var muteMenuItem: NSMenuItem?
     private var stopMenuItem: NSMenuItem?
     private var permParentMenuItem: NSMenuItem?
@@ -84,6 +86,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var lastEscTime: TimeInterval = 0
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
+    private var taskStartedTs: TimeInterval = 0
     private var lastSyntheticEventTime: TimeInterval = 0
     private var humanMoveAccum: CGFloat = 0
     private var lastHumanMousePt: NSPoint?
@@ -274,6 +277,16 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         continuousItem.state = isContinuousExecution ? .on : .off
         menu.addItem(continuousItem)
         continuousMenuItem = continuousItem
+
+        let takeoverItem = NSMenuItem(
+            title: "动鼠标自动让权 (Mouse Takeover)",
+            action: #selector(handleMenuToggleMouseTakeover),
+            keyEquivalent: ""
+        )
+        takeoverItem.target = self
+        takeoverItem.state = isMouseTakeoverEnabled ? .on : .off
+        menu.addItem(takeoverItem)
+        mouseTakeoverMenuItem = takeoverItem
 
         menu.addItem(NSMenuItem.separator())
 
@@ -656,47 +669,78 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         lastSyntheticEventTime = Date().timeIntervalSince1970
     }
 
+    nonisolated static func shouldTriggerMouseTakeover(
+        isAIRunningTask: Bool,
+        isEnabled: Bool,
+        isClick: Bool,
+        now: TimeInterval,
+        taskStartedTs: TimeInterval,
+        lastSyntheticEventTime: TimeInterval,
+        lastTakeoverFireTs: TimeInterval,
+        inPanel: Bool,
+        accumulatedMove: CGFloat,
+        moveThreshold: CGFloat = 75.0,
+        submitGraceSec: TimeInterval = 1.5,
+        activeControlWindowSec: TimeInterval = 2.5
+    ) -> Bool {
+        guard isAIRunningTask && isEnabled else {
+            return false
+        }
+        if now - lastTakeoverFireTs < 1.0 {
+            return false
+        }
+        if now - taskStartedTs < submitGraceSec {
+            return false
+        }
+        if now - lastSyntheticEventTime < 0.06 {
+            return false
+        }
+        if isClick {
+            return !inPanel
+        }
+        return lastSyntheticEventTime > taskStartedTs
+            && (now - lastSyntheticEventTime) <= activeControlWindowSec
+            && accumulatedMove >= moveThreshold
+    }
+
     private func handlePossibleHumanMouseEvent(type: NSEvent.EventType, location: NSPoint) {
-        guard isAIRunningTask else {
+        guard isAIRunningTask && isMouseTakeoverEnabled else {
             humanMoveAccum = 0
             lastHumanMousePt = nil
             return
         }
         let now = Date().timeIntervalSince1970
-        if now - lastTakeoverFireTs < 1.0 {
-            return
-        }
-
         let isClick = (type == .leftMouseDown || type == .rightMouseDown)
-        if isClick {
-            if let p = panel, p.frame.contains(location) {
-                return
-            }
+        let inPanel = panel?.frame.contains(location) ?? false
+
+        if !isClick {
             if now - lastSyntheticEventTime < 0.06 {
                 return
             }
-            lastTakeoverFireTs = now
-            humanMoveAccum = 0
-            lastHumanMousePt = nil
-            onPhysicalMouseTakeover?()
-            return
-        }
-
-        if now - lastSyntheticEventTime < 0.06 {
-            return
-        }
-        if now - lastHumanMoveTs > 0.45 {
-            humanMoveAccum = 0
+            if now - lastHumanMoveTs > 0.45 {
+                humanMoveAccum = 0
+                lastHumanMousePt = location
+                lastHumanMoveTs = now
+                return
+            }
+            if let prev = lastHumanMousePt {
+                humanMoveAccum += hypot(location.x - prev.x, location.y - prev.y)
+            }
             lastHumanMousePt = location
             lastHumanMoveTs = now
-            return
         }
-        if let prev = lastHumanMousePt {
-            humanMoveAccum += hypot(location.x - prev.x, location.y - prev.y)
-        }
-        lastHumanMousePt = location
-        lastHumanMoveTs = now
-        if humanMoveAccum >= 75.0 {
+
+        if OverlayHUD.shouldTriggerMouseTakeover(
+            isAIRunningTask: isAIRunningTask,
+            isEnabled: isMouseTakeoverEnabled,
+            isClick: isClick,
+            now: now,
+            taskStartedTs: taskStartedTs,
+            lastSyntheticEventTime: lastSyntheticEventTime,
+            lastTakeoverFireTs: lastTakeoverFireTs,
+            inPanel: inPanel,
+            accumulatedMove: humanMoveAccum
+        ) {
             lastTakeoverFireTs = now
             humanMoveAccum = 0
             lastHumanMousePt = nil
@@ -840,6 +884,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         onToggleContinuousExecution?(!isContinuousExecution)
     }
 
+    @objc private func handleMenuToggleMouseTakeover() {
+        isMouseTakeoverEnabled.toggle()
+        mouseTakeoverMenuItem?.state = isMouseTakeoverEnabled ? .on : .off
+        humanMoveAccum = 0
+        lastHumanMousePt = nil
+    }
+
     @objc private func handleMenuQuit() {
         NSApplication.shared.terminate(nil)
     }
@@ -974,6 +1025,9 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         }
         let text = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        taskStartedTs = Date().timeIntervalSince1970
+        humanMoveAccum = 0
+        lastHumanMousePt = nil
         inputField.stringValue = ""
         onSubmitInstruction?(text)
     }
@@ -1067,7 +1121,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         queuedPreview: [String],
         pendingConfirmation: String? = nil
     ) {
+        let wasRunning = isAIRunningTask
         isAIRunningTask = (running != nil)
+        if !wasRunning && isAIRunningTask {
+            taskStartedTs = Date().timeIntervalSince1970
+            humanMoveAccum = 0
+            lastHumanMousePt = nil
+        }
         (panel as? KeyableHUDPanel)?.allowKeyFocus = !isAIRunningTask
         if isAIRunningTask {
             releaseKeyFocusForAI()
