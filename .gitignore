@@ -8,5 +8,7 @@ __pycache__/
 .skill_cache.json
 .env
 .vlm_profiles.json
+.flashcua_profiles.json
+native/livenet/target/
 .DS_Store
 *.log

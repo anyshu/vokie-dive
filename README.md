@@ -136,6 +136,13 @@
 /opt/homebrew/anaconda3/envs/skydive-mvp/bin/python python/bench_vlm.py --json
 ```
 
+## 双操控引擎架构（Classic / FlashCUA 独立切换）
+- **统一语音与交互外壳**：单一 `SkydiveHost.app` 共享麦克风/扬声器选择、硬件 AEC、`Vokie 云端 / 本机全双工` ASR、顶部 HUD、`Esc×2` 急停与设置窗口。
+- **独立操控引擎与独立模型配置**（详见 [docs/FLASHCUA_INTEGRATION_DESIGN.md](docs/FLASHCUA_INTEGRATION_DESIGN.md)）：
+  - **`classic`（默认，Vokie Dive 原生 / SoM）**：使用 `ScreenObserver`（AX/OCR/SoM）+ `ActionExecutor` + `orchestrator.py` + `vlm_brain.py` + `.vlm_profiles.json`。
+  - **`flashcua`（独立 FlashCUA 实时引擎 / RIL + QUIC）**：独立 `native/livenet` + `CLiveNet` + `FlashCUAEngine` + `python/flashcua/` + `.flashcua_profiles.json`，支持直连远端 FlashCUA Native QUIC 服务与按需托管的本地 OpenAI 兼容桥接。
+- 可通过状态栏「**操控引擎 (Engine)**」、设置窗口顶部开关、`POST /mode {"execution_engine": "flashcua"}` 或 MCP `skydive_set_mode` 随时热切换。
+
 ## 运行自动化测试
 
 ```bash

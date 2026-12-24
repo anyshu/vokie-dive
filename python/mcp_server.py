@@ -66,13 +66,18 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "skydive_set_mode",
-        "description": "Configure Skydive execution modes: cursorless (direct AX actions), dry_run (cyan preview without input), and continuous_execution (live mid-speech streaming execution) (POST /mode).",
+        "description": "Configure Skydive execution engine (classic|flashcua) and modes: cursorless, dry_run, and continuous_execution (POST /mode).",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "execution_engine": {
+                    "type": "string",
+                    "enum": ["classic", "flashcua"],
+                    "description": "Switch active desktop control engine between classic (AX/OCR/SoM) and flashcua (RIL/QUIC).",
+                },
                 "cursorless": {
                     "type": "boolean",
-                    "description": "Enable or disable cursorless direct AX execution.",
+                    "description": "Enable or disable cursorless direct AX execution (classic engine).",
                 },
                 "dry_run": {
                     "type": "boolean",
@@ -80,7 +85,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "continuous_execution": {
                     "type": "boolean",
-                    "description": "Enable or disable continuous live-speech execution mode.",
+                    "description": "Enable or disable continuous live-speech execution mode (classic engine).",
                 },
             },
             "additionalProperties": False,
@@ -202,6 +207,8 @@ def _call_tool(client: httpx.Client, name: str, arguments: dict[str, Any]) -> di
 
     if name == "skydive_set_mode":
         body: dict[str, Any] = {}
+        if "execution_engine" in arguments and arguments["execution_engine"] is not None:
+            body["execution_engine"] = str(arguments["execution_engine"])
         if "cursorless" in arguments and arguments["cursorless"] is not None:
             body["cursorless"] = bool(arguments["cursorless"])
         if "dry_run" in arguments and arguments["dry_run"] is not None:

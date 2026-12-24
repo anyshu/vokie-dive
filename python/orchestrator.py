@@ -19,6 +19,16 @@ from PIL import Image
 from pydantic import BaseModel
 
 from app_notes import app_notes_store
+from flashcua.bridge_manager import FlashCUABridgeManager
+from flashcua.config import (
+    get_active_flashcua_profile,
+    has_pyav,
+    load_flashcua_profiles,
+    probe_native_quic_rtt,
+    sanitize_flashcua_profiles_for_ui,
+    save_flashcua_profiles,
+    test_openai_bridge_target,
+)
 from browser_bridge import (
     annotate_media_transition,
     canonical_browser_app,
@@ -69,6 +79,7 @@ app = FastAPI(title="Skydive MVP Orchestrator")
 brain = VLMBrain()
 skill_cache = SkillCache()
 task_planner = TaskPlanner()
+flashcua_bridge = FlashCUABridgeManager()
 
 FILLER_WORDS = {"嗯", "啊", "呃", "哦", "哎", "额", "um", "uh"}
 PAUSE_LISTENING_COMMANDS = {"停止收音", "停止录音", "停止监听", "关闭麦克风", "暂停收音", "暂停监听"}
@@ -206,6 +217,15 @@ class OrchestratorState:
         # Continuous Streaming Execution (live session while speaking)
         self.continuous_execution: bool = os.environ.get("SKYDIVE_CONTINUOUS_EXECUTION", "1") != "0"
         self.voice_engine: str = normalize_voice_engine(os.environ.get("SKYDIVE_VOICE_ENGINE"))
+        self.execution_engine: str = normalize_execution_engine(os.environ.get("SKYDIVE_EXECUTION_ENGINE"))
+        self.flashcua_status: dict[str, Any] = {
+            "host_state": "off",
+            "detail": "",
+            "rtt_ms": None,
+            "answer_ms": None,
+            "last_ril": "",
+            "last_result": "",
+        }
         self.trace_events: list[dict[str, Any]] = []
         self.live_session_task: TaskItem | None = None
         self.live_session_turns: list[str] = []
@@ -224,6 +244,13 @@ def normalize_voice_engine(raw: str | None) -> str:
     if norm in ("local", "local_duplex", "local-duplex", "apple", "native", "macos", "duplex"):
         return "local_duplex"
     return "vokie"
+
+
+def normalize_execution_engine(raw: str | None) -> str:
+    norm = (raw or "").strip().lower()
+    if norm in ("flashcua", "flash", "ril", "live"):
+        return "flashcua"
+    return "classic"
 
 
 TRACE_JSONL_PATH = Path(os.environ.get("SKYDIVE_TRACE_JSONL", "/tmp/skydive_trace.jsonl"))
@@ -269,6 +296,11 @@ def snapshot_dict() -> dict[str, Any]:
         "vlm_url": brain.get_config_snapshot().get("url", ""),
         "vlm_model": brain.get_config_snapshot().get("model", ""),
         "voice_engine": state.voice_engine,
+        "execution_engine": state.execution_engine,
+        "flashcua_status": {
+            **state.flashcua_status,
+            "bridge": flashcua_bridge.status_dict(),
+        },
         "speech_prob": state.speech_prob,
         "in_speech": state.in_speech,
         "live_transcript": state.current_utterance_text,
@@ -521,6 +553,7 @@ async def broadcast_hud_state(force: bool = False) -> None:
             "dry_run": state.dry_run,
             "continuous_execution": state.continuous_execution,
             "voice_engine": state.voice_engine,
+            "execution_engine": state.execution_engine,
             "listening_paused": state.listening_paused,
         }
     )
@@ -538,7 +571,83 @@ async def sync_voiceprint_status() -> None:
         pass
 
 
+async def _resolve_and_push_flashcua_config(push_switch: bool = False) -> dict[str, Any]:
+    profile = get_active_flashcua_profile()
+    cfg = await flashcua_bridge.resolve_host_config(profile)
+    cfg["dry_run"] = state.dry_run
+    if push_switch:
+        await send_host_json({
+            "type": "set_execution_engine",
+            "execution_engine": state.execution_engine,
+            "flashcua_config": cfg,
+        })
+    else:
+        await send_host_json({"type": "flashcua_config", "config": cfg})
+    return cfg
+
+
+async def apply_execution_engine_switch(new_engine: str, push_to_host: bool = True) -> None:
+    norm = normalize_execution_engine(new_engine)
+    prev = state.execution_engine
+    state.execution_engine = norm
+    if norm == "flashcua":
+        if prev != "flashcua":
+            if state.running_task is not None:
+                state.running_task.status = "cancelled"
+                state.running_task.summary = "Switched to flashcua"
+                state.cancel_current_event.set()
+                await send_host_json({"type": "abort_execution"})
+            _reset_live_session_state()
+        cfg = await _resolve_and_push_flashcua_config(push_switch=push_to_host)
+        record_trace_event("execution_engine_switch", detail=f"flashcua ({cfg.get('mode')})")
+    else:
+        if prev == "flashcua":
+            await send_host_json({"type": "flashcua_stop"})
+            if state.running_task is not None and "flashcua_ril" in state.running_task.accel_tags:
+                state.running_task.status = "cancelled"
+                state.running_task.summary = "Switched to classic"
+                state.completed_history.append(state.running_task)
+                state.running_task = None
+        await flashcua_bridge.stop()
+        if push_to_host:
+            await send_host_json({
+                "type": "set_execution_engine",
+                "execution_engine": "classic",
+            })
+        record_trace_event("execution_engine_switch", detail="classic")
+    await broadcast_hud_state(force=True)
+
+
+async def dispatch_flashcua_instruction(instruction: str, source: str = "voice") -> TaskItem:
+    state.last_stop_ts = 0.0
+    clean = instruction.strip()
+    if state.running_task is not None and "flashcua_ril" in state.running_task.accel_tags:
+        prev = state.running_task
+        prev.status = "completed"
+        prev.summary = prev.summary or "Superseded by new instruction"
+        state.completed_history.append(prev)
+        if len(state.completed_history) > 20:
+            del state.completed_history[:-20]
+
+    item = TaskItem(
+        id=uuid.uuid4().hex[:8],
+        instruction=clean,
+        source=source,
+        status="running",
+        step_text="⚡️ FlashCUA 执行中...",
+        accel_tags=["flashcua_ril"],
+    )
+    state.running_task = item
+    record_trace_event("flashcua_dispatch", run_id=item.id, detail=clean, extra={"source": source})
+    await send_host_json({"type": "feedback_sound", "kind": "enqueued"})
+    await send_host_json({"type": "flashcua_say", "run_id": item.id, "text": clean})
+    await broadcast_hud_state(force=True)
+    return item
+
+
 async def enqueue_task(instruction: str, source: str = "voice") -> TaskItem:
+    if state.execution_engine == "flashcua":
+        return await dispatch_flashcua_instruction(instruction, source=source)
     state.last_stop_ts = 0.0
     item = TaskItem(
         id=uuid.uuid4().hex[:8],
@@ -594,7 +703,16 @@ async def trigger_stop(
         else:
             state.running_task.summary = f"Stopped ({reason})"
         state.cancel_current_event.set()
-        asyncio.create_task(send_host_json({"type": "abort_execution"}))
+        if state.execution_engine == "flashcua":
+            asyncio.create_task(send_host_json({"type": "flashcua_stop"}))
+            state.completed_history.append(state.running_task)
+            if len(state.completed_history) > 20:
+                del state.completed_history[:-20]
+            state.running_task = None
+        else:
+            asyncio.create_task(send_host_json({"type": "abort_execution"}))
+    elif state.execution_engine == "flashcua":
+        asyncio.create_task(send_host_json({"type": "flashcua_stop"}))
     if clear_queue:
         state.last_scroll_state = None
         for item in state.queued_items:
@@ -1503,6 +1621,8 @@ async def interruptible_sleep(seconds: float) -> bool:
 
 
 async def maybe_speculative_prewarm(partial_text: str) -> None:
+    if state.execution_engine == "flashcua":
+        return
     if os.environ.get("SKYDIVE_SPECULATIVE_PREWARM", "1") == "0":
         return
     if (
@@ -1648,6 +1768,8 @@ async def pause_briefly_if_user_speaking() -> None:
 async def maybe_advance_continuous_speech(trigger: str = "asr") -> None:
     """Start or incrementally update a continuous live-voice session while the user is still speaking."""
     _ = trigger
+    if state.execution_engine == "flashcua":
+        return
     if (
         not state.continuous_execution
         or state.listening_paused
@@ -4087,7 +4209,8 @@ async def jev_client_loop() -> None:
                             state.pending_jev_turn_until = 0.0
                             await send_host_json({"type": "voice_stop"})
                             if (
-                                state.running_task is None
+                                state.execution_engine == "classic"
+                                and state.running_task is None
                                 and state.pending_confirmation is None
                                 and state.live_session_task is None
                                 and (now_onset - state.last_preindex_ts) >= 0.45
@@ -4219,6 +4342,11 @@ async def on_startup() -> None:
             pass
     elif os.environ.get("SKYDIVE_PRELOAD_VLM", "1") == "1":
         await asyncio.to_thread(brain.ensure_loaded)
+    if state.execution_engine == "flashcua":
+        try:
+            await _resolve_and_push_flashcua_config(push_switch=False)
+        except Exception as exc:
+            print(f"[orchestrator] FlashCUA startup bridge warning: {exc}", flush=True)
     app.state.bg_tasks = [
         asyncio.create_task(jev_client_loop()),
         asyncio.create_task(task_runner_loop()),
@@ -4228,6 +4356,7 @@ async def on_startup() -> None:
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
+    await flashcua_bridge.stop()
     for t in getattr(app.state, "bg_tasks", []):
         t.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -4300,6 +4429,7 @@ class ModeBody(BaseModel):
     dry_run: bool | None = None
     continuous_execution: bool | None = None
     voice_engine: str | None = None
+    execution_engine: str | None = None
 
 
 @app.post("/mode")
@@ -4316,6 +4446,11 @@ async def post_mode(body: ModeBody) -> dict[str, Any]:
             state.voice_engine = new_engine
             await send_host_json({"type": "set_voice_engine", "voice_engine": new_engine})
             record_trace_event("voice_engine_switch", detail=new_engine)
+    if body.execution_engine is not None:
+        try:
+            await apply_execution_engine_switch(body.execution_engine, push_to_host=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     await broadcast_hud_state(force=True)
     return {
         "ok": True,
@@ -4323,6 +4458,7 @@ async def post_mode(body: ModeBody) -> dict[str, Any]:
         "dry_run": state.dry_run,
         "continuous_execution": state.continuous_execution,
         "voice_engine": state.voice_engine,
+        "execution_engine": state.execution_engine,
     }
 
 
@@ -4334,7 +4470,169 @@ def _vlm_config_response() -> dict[str, Any]:
         "active_id": profiles_data["active_id"],
         "profiles": profiles_data["profiles"],
         "voice_engine": state.voice_engine,
+        "execution_engine": state.execution_engine,
     }
+
+
+def _flashcua_config_response() -> dict[str, Any]:
+    profiles_data = sanitize_flashcua_profiles_for_ui(load_flashcua_profiles())
+    return {
+        "ok": True,
+        "active_id": profiles_data["active_id"],
+        "profiles": profiles_data["profiles"],
+        "pyav_available": has_pyav(),
+        "bridge": flashcua_bridge.status_dict(),
+        "execution_engine": state.execution_engine,
+        "flashcua_status": state.flashcua_status,
+    }
+
+
+@app.get("/flashcua-config")
+async def get_flashcua_config() -> dict[str, Any]:
+    return _flashcua_config_response()
+
+
+class FlashCUAConfigBody(BaseModel):
+    profile_id: str | None = None
+    profile_name: str | None = None
+    mode: str | None = None
+    relay: str = ""
+    key: str | None = None
+    url: str = ""
+    model: str = ""
+    api_key: str | None = None
+    bridge_port: int = 18765
+    thinking: bool = True
+    reasoning_effort: str = "low"
+    max_turns: int = 25
+    size: str = "1280x736"
+    tick_ms: int = 100
+    keep_pointer: bool = True
+    overlay: bool = True
+    prompt_file: str = ""
+    save_profile: bool = True
+    activate_only: bool = False
+
+
+@app.post("/flashcua-config")
+async def post_flashcua_config(body: FlashCUAConfigBody) -> dict[str, Any]:
+    store = load_flashcua_profiles()
+    profiles: list[dict[str, Any]] = store["profiles"]
+
+    if body.activate_only:
+        target = next((p for p in profiles if p.get("id") == body.profile_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"未找到 FlashCUA 预设: {body.profile_id}")
+        store["active_id"] = str(target["id"])
+        save_flashcua_profiles(store)
+        if state.execution_engine == "flashcua":
+            try:
+                await _resolve_and_push_flashcua_config(push_switch=False)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        record_trace_event("flashcua_config_switch", detail=str(target.get("name")))
+        await broadcast_hud_state(force=True)
+        return _flashcua_config_response()
+
+    mode = (body.mode or "native_quic").strip().lower()
+    if mode not in ("native_quic", "openai_bridge"):
+        raise HTTPException(status_code=400, detail="mode 必须为 native_quic 或 openai_bridge")
+
+    existing = next((p for p in profiles if body.profile_id and p.get("id") == body.profile_id), None)
+    effective_key = body.key
+    if effective_key is None and existing is not None:
+        effective_key = str(existing.get("key") or "")
+    effective_api_key = body.api_key
+    if effective_api_key is None and existing is not None:
+        effective_api_key = str(existing.get("api_key") or "")
+
+    pid = (body.profile_id or "").strip() or f"fc-{uuid.uuid4().hex[:8]}"
+    default_name = (
+        body.relay.strip() or "FlashCUA QUIC"
+        if mode == "native_quic"
+        else (body.model.strip() or body.url.strip() or "FlashCUA Bridge")
+    )
+    pname = (body.profile_name or "").strip() or (existing.get("name") if existing else default_name)
+
+    new_entry = {
+        "id": pid,
+        "name": pname,
+        "mode": mode,
+        "relay": body.relay.strip() if mode == "native_quic" else "",
+        "key": (effective_key or "") if mode == "native_quic" else "",
+        "url": body.url.strip() if mode == "openai_bridge" else "",
+        "model": body.model.strip() if mode == "openai_bridge" else "",
+        "api_key": (effective_api_key or "").strip() if mode == "openai_bridge" else "",
+        "bridge_port": body.bridge_port,
+        "thinking": body.thinking,
+        "reasoning_effort": body.reasoning_effort,
+        "max_turns": body.max_turns,
+        "size": body.size,
+        "tick_ms": body.tick_ms,
+        "keep_pointer": body.keep_pointer,
+        "overlay": body.overlay,
+        "prompt_file": body.prompt_file.strip(),
+    }
+
+    if body.save_profile:
+        if existing is not None:
+            existing.update(new_entry)
+        else:
+            profiles.append(new_entry)
+        store["active_id"] = pid
+        save_flashcua_profiles(store)
+
+    if state.execution_engine == "flashcua":
+        try:
+            await _resolve_and_push_flashcua_config(push_switch=False)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    record_trace_event("flashcua_config_switch", detail=f"{mode} {pname}")
+    await broadcast_hud_state(force=True)
+    return _flashcua_config_response()
+
+
+class FlashCUATestBody(BaseModel):
+    mode: str = "native_quic"
+    relay: str = ""
+    key: str | None = None
+    url: str = ""
+    model: str = ""
+    api_key: str | None = None
+    profile_id: str | None = None
+
+
+@app.post("/flashcua-config/test")
+async def post_flashcua_config_test(body: FlashCUATestBody) -> dict[str, Any]:
+    effective_key = body.key
+    effective_api_key = body.api_key
+    if body.profile_id:
+        store = load_flashcua_profiles()
+        existing = next((p for p in store["profiles"] if p.get("id") == body.profile_id), None)
+        if existing is not None:
+            if not effective_key:
+                effective_key = str(existing.get("key") or "")
+            if not effective_api_key:
+                effective_api_key = str(existing.get("api_key") or "")
+    mode = (body.mode or "native_quic").strip().lower()
+    if mode == "openai_bridge":
+        return await test_openai_bridge_target(body.url, body.model, effective_api_key)
+    return await probe_native_quic_rtt(body.relay, effective_key or "")
+
+
+@app.delete("/flashcua-config/profiles/{profile_id}")
+async def delete_flashcua_profile(profile_id: str) -> dict[str, Any]:
+    if profile_id in ("flashcua-native", "flashcua-openai-bridge"):
+        raise HTTPException(status_code=400, detail="内置 FlashCUA 预设不可删除")
+    store = load_flashcua_profiles()
+    before = len(store["profiles"])
+    store["profiles"] = [p for p in store["profiles"] if p.get("id") != profile_id]
+    if len(store["profiles"]) == before:
+        raise HTTPException(status_code=404, detail=f"未找到 FlashCUA 预设: {profile_id}")
+    if store["active_id"] == profile_id:
+        store["active_id"] = store["profiles"][0]["id"] if store["profiles"] else ""
+    save_flashcua_profiles(store)
+    return _flashcua_config_response()
 
 
 @app.get("/settings", response_class=HTMLResponse)
@@ -4586,6 +4884,13 @@ async def host_ws(ws: WebSocket) -> None:
                     state.host_capabilities = {str(c) for c in (data.get("capabilities") or [])}
                     if data.get("voice_engine"):
                         state.voice_engine = normalize_voice_engine(str(data["voice_engine"]))
+                    if state.execution_engine == "flashcua":
+                        try:
+                            await _resolve_and_push_flashcua_config(push_switch=True)
+                        except Exception as exc:
+                            print(f"[orchestrator] FlashCUA hello push error: {exc}", flush=True)
+                    else:
+                        await send_host_json({"type": "set_execution_engine", "execution_engine": "classic"})
                     await broadcast_hud_state(force=True)
                 elif mtype == "instant_executed":
                     inst_text = str(data.get("text", "")).strip()
@@ -4716,7 +5021,48 @@ async def host_ws(ws: WebSocket) -> None:
                         state.continuous_execution = bool(data["continuous_execution"])
                     if data.get("voice_engine") is not None:
                         state.voice_engine = normalize_voice_engine(str(data["voice_engine"]))
+                    if data.get("execution_engine") is not None:
+                        try:
+                            await apply_execution_engine_switch(str(data["execution_engine"]), push_to_host=True)
+                        except Exception as exc:
+                            print(f"[orchestrator] set_mode execution_engine failed: {exc}", flush=True)
                     await broadcast_hud_state(force=True)
+                elif mtype == "flashcua_event":
+                    evt_name = str(data.get("event") or "")
+                    if evt_name == "state_changed":
+                        state.flashcua_status["host_state"] = str(data.get("state") or "off")
+                        state.flashcua_status["detail"] = str(data.get("detail") or "")
+                        if data.get("rtt_ms") is not None:
+                            state.flashcua_status["rtt_ms"] = float(data["rtt_ms"])
+                    elif evt_name == "turn_metrics":
+                        if data.get("rtt_ms") is not None:
+                            state.flashcua_status["rtt_ms"] = float(data["rtt_ms"])
+                        if data.get("answer_ms") is not None:
+                            state.flashcua_status["answer_ms"] = float(data["answer_ms"])
+                            if state.running_task is not None and "flashcua_ril" in state.running_task.accel_tags:
+                                state.running_task.ttfa_ms = int(float(data["answer_ms"]))
+                    elif evt_name == "action_stream":
+                        ril_txt = str(data.get("ril") or "")
+                        state.flashcua_status["last_ril"] = ril_txt
+                        if state.running_task is not None and "flashcua_ril" in state.running_task.accel_tags:
+                            state.running_task.step_text = ril_txt[:120]
+                            if data.get("is_final"):
+                                state.running_task.current_step += 1
+                    elif evt_name == "turn_finished":
+                        summary = str(data.get("summary") or "")
+                        failed = bool(data.get("failed", False))
+                        run_id = str(data.get("run_id") or "")
+                        state.flashcua_status["last_result"] = summary
+                        rt = state.running_task
+                        if rt is not None and "flashcua_ril" in rt.accel_tags and (not run_id or rt.id == run_id):
+                            rt.status = "failed" if failed else "completed"
+                            rt.summary = summary
+                            rt.elapsed_ms = int((time.time() - rt.created_at) * 1000)
+                            state.completed_history.append(rt)
+                            if len(state.completed_history) > 20:
+                                del state.completed_history[:-20]
+                            state.running_task = None
+                    await broadcast_hud_state(force=(evt_name in ("state_changed", "turn_finished")))
                 elif mtype in ("observe_response", "execute_result", "browser_control_result", "rpc_response"):
                     req_id = str(data.get("request_id", ""))
                     fut = state.pending_requests.get(req_id)

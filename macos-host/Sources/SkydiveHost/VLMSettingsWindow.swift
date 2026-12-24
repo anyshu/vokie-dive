@@ -42,7 +42,7 @@ final class VLMSettingsWindow: NSObject, WKUIDelegate, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "Vokie Dive · VLM 大脑与语音设置"
+        win.title = "Vokie Dive · 引擎、模型与语音设置"
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.09, alpha: 1.0)
         win.minSize = NSSize(width: 680, height: 480)

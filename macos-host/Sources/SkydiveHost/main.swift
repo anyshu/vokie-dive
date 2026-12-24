@@ -1,17 +1,20 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import FlashCUAEngine
 import Foundation
 
 final class HostAppController: NSObject, NSApplicationDelegate {
     private let wsURL: URL
     private let speechEngine = SpeechEngine()
+    private var engineRouter: ExecutionEngineRouter!
     private var webSocketTask: URLSessionWebSocketTask?
     private let urlSession = URLSession(configuration: .default)
     private var isConnected = false
     private var reconnectScheduled = false
     private let aiRunningLock = NSLock()
     private var aiRunningSnapshot = false
+    private var isFlashCUAModeSnapshot = false
 
     init(wsURL: URL) {
         self.wsURL = wsURL
@@ -20,6 +23,9 @@ final class HostAppController: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { @MainActor in
+            self.engineRouter = ExecutionEngineRouter()
+            self.setFlashCUAModeSnapshot(self.engineRouter.currentMode == .flashcua)
+            self.wireFlashCUAEvents()
             OverlayHUD.shared.show()
             setupHUDCallbacks()
             await refreshPermissionsAndStartSpeech()
@@ -27,10 +33,77 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func setFlashCUAModeSnapshot(_ active: Bool) {
+        aiRunningLock.lock()
+        isFlashCUAModeSnapshot = active
+        aiRunningLock.unlock()
+    }
+
+    @MainActor
+    private func wireFlashCUAEvents() {
+        FlashCUAEngine.shared.onEvent = { [weak self] evt in
+            guard let self else { return }
+            switch evt {
+            case .stateChanged(let st, let detail, let rttMs):
+                let rttStr = rttMs.map { String(format: " · %.0fms", $0) } ?? ""
+                if self.engineRouter.currentMode == .flashcua {
+                    OverlayHUD.shared.updateConnectionStatus("FlashCUA · \(detail)\(rttStr)")
+                }
+                var payload: [String: Any] = [
+                    "type": "flashcua_event",
+                    "event": "state_changed",
+                    "state": st.rawValue,
+                    "detail": detail,
+                ]
+                if let rttMs { payload["rtt_ms"] = rttMs }
+                self.sendJSON(payload)
+
+            case .actionStream(let runId, let actId, let ril, let isFinal):
+                var payload: [String: Any] = [
+                    "type": "flashcua_event",
+                    "event": "action_stream",
+                    "act_id": Int(actId),
+                    "ril": ril,
+                    "is_final": isFinal,
+                ]
+                if let runId { payload["run_id"] = runId }
+                self.sendJSON(payload)
+
+            case .turnFinished(let runId, let summary, let failed, let reason):
+                OverlayHUD.shared.playFeedbackSound(failed ? "confirm" : "done")
+                var payload: [String: Any] = [
+                    "type": "flashcua_event",
+                    "event": "turn_finished",
+                    "summary": summary,
+                    "failed": failed,
+                    "reason": reason,
+                ]
+                if let runId { payload["run_id"] = runId }
+                self.sendJSON(payload)
+
+            case .turnMetrics(let rttMs, let answerMs):
+                if self.engineRouter.currentMode == .flashcua {
+                    OverlayHUD.shared.updateConnectionStatus(
+                        String(format: "FlashCUA · RTT %.0fms · 首包 %.0fms", rttMs, answerMs)
+                    )
+                }
+                self.sendJSON([
+                    "type": "flashcua_event",
+                    "event": "turn_metrics",
+                    "rtt_ms": rttMs,
+                    "answer_ms": answerMs,
+                ])
+            }
+        }
+    }
+
     @MainActor
     private func setupHUDCallbacks() {
         OverlayHUD.shared.onEmergencyStop = { [weak self] in
             ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
+            if self?.engineRouter.currentMode == .flashcua {
+                FlashCUAEngine.shared.stopCurrentTurn()
+            }
             self?.speechEngine.commitUtterance()
             let paused = OverlayHUD.shared.isStopped
             self?.sendJSON([
@@ -53,23 +126,28 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                     "clear_queue": true,
                     "pause_listening": true
                 ])
+                Task { @MainActor [weak self] in
+                    await self?.engineRouter.handleStoppedChanged(true)
+                }
             } else {
                 self?.sendJSON(["type": "set_listening", "paused": false])
-                Task { [weak self] in
+                Task { @MainActor [weak self] in
                     guard let self = self else { return }
+                    await self.engineRouter.handleStoppedChanged(false)
                     do {
                         try await self.speechEngine.start()
                     } catch {
-                        await MainActor.run {
-                            OverlayHUD.shared.applyStoppedUI(true)
-                            OverlayHUD.shared.updateConnectionStatus("Vokie Dive · 启动失败: \(error.localizedDescription)")
-                        }
+                        OverlayHUD.shared.applyStoppedUI(true)
+                        OverlayHUD.shared.updateConnectionStatus("Vokie Dive · 启动失败: \(error.localizedDescription)")
                     }
                 }
             }
         }
         OverlayHUD.shared.onPhysicalMouseTakeover = { [weak self] in
             ActionExecutor.shared.cancelActiveExecutionAndReleaseInputs()
+            if self?.engineRouter.currentMode == .flashcua {
+                FlashCUAEngine.shared.stopCurrentTurn()
+            }
             self?.sendJSON(["type": "emergency_stop", "reason": "human_mouse_takeover"])
             OverlayHUD.shared.hideCursorPill()
             OverlayHUD.shared.updateConnectionStatus("Vokie Dive · ✋ 已手动接管鼠标")
@@ -86,12 +164,18 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             self?.sendJSON(["type": "toggle_voiceprint"])
         }
         OverlayHUD.shared.onSubmitInstruction = { [weak self] text in
-            self?.sendJSON(["type": "manual_instruction", "text": text])
+            guard let self else { return }
+            if self.isConnected {
+                self.sendJSON(["type": "manual_instruction", "text": text])
+            } else if self.engineRouter.currentMode == .flashcua {
+                FlashCUAEngine.shared.say(text, runId: nil)
+            }
         }
         OverlayHUD.shared.onToggleCursorless = { [weak self] enabled in
             self?.sendJSON(["type": "set_mode", "cursorless": enabled])
         }
         OverlayHUD.shared.onToggleDryRun = { [weak self] enabled in
+            self?.engineRouter.setDryRun(enabled)
             self?.sendJSON(["type": "set_mode", "dry_run": enabled])
         }
         OverlayHUD.shared.onToggleContinuousExecution = { [weak self] enabled in
@@ -103,6 +187,15 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         OverlayHUD.shared.onSelectOutputSpeaker = { uid in
             _ = SpeechEngine.setSystemOutputDevice(uid: uid)
         }
+        OverlayHUD.shared.onSelectExecutionEngine = { [weak self] mode in
+            guard let self else { return }
+            self.setFlashCUAModeSnapshot(mode == .flashcua)
+            self.sendJSON(["type": "set_mode", "execution_engine": mode.rawValue])
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.engineRouter.switchEngine(to: mode, isStopped: OverlayHUD.shared.isStopped)
+            }
+        }
         OverlayHUD.shared.onSelectVoiceEngine = { [weak self] mode in
             self?.speechEngine.selectVoiceEngineMode(mode)
             self?.sendJSON(["type": "set_mode", "voice_engine": mode.rawValue])
@@ -113,6 +206,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 await self.reRequestAllPermissions(resetFirst: resetFirst)
             }
         }
+        OverlayHUD.shared.updateExecutionEngineMode(engineRouter.currentMode)
         OverlayHUD.shared.updateVoiceEngineMode(speechEngine.currentVoiceEngineMode)
     }
 
@@ -163,7 +257,8 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         }
 
         if finalScreenOK {
-            await ScreenObserver.shared.startLiveStream()
+            let stopped = await MainActor.run { OverlayHUD.shared.isStopped }
+            await self.engineRouter.startInitial(isStopped: stopped)
         }
     }
 
@@ -188,8 +283,8 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         }
 
         if finalScreenOK {
-            Task {
-                await ScreenObserver.shared.startLiveStream()
+            Task { @MainActor [weak self] in
+                await self?.engineRouter.startInitial(isStopped: OverlayHUD.shared.isStopped)
             }
         }
 
@@ -231,7 +326,7 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             guard let self else { return false }
             self.aiRunningLock.lock()
             defer { self.aiRunningLock.unlock() }
-            return self.aiRunningSnapshot
+            return self.aiRunningSnapshot || self.isFlashCUAModeSnapshot
         }
 
         speechEngine.onVoiceEngineModeChanged = { [weak self] mode in
@@ -296,11 +391,15 @@ final class HostAppController: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             OverlayHUD.shared.updateConnectionStatus("Vokie Dive · 已连接")
         }
+        aiRunningLock.lock()
+        let execEngineRaw = isFlashCUAModeSnapshot ? ExecutionEngineMode.flashcua.rawValue : ExecutionEngineMode.classic.rawValue
+        aiRunningLock.unlock()
         sendJSON([
             "type": "hello",
             "installed_apps": ScreenObserver.shared.installedApps,
-            "capabilities": ["browser_control", "scroll_until", "voice_engine_switch"],
-            "voice_engine": speechEngine.currentVoiceEngineMode.rawValue
+            "capabilities": ["browser_control", "scroll_until", "voice_engine_switch", "flashcua_engine"],
+            "voice_engine": speechEngine.currentVoiceEngineMode.rawValue,
+            "execution_engine": execEngineRaw
         ])
         Task { @MainActor [weak self] in
             if OverlayHUD.shared.isStopped {
@@ -389,12 +488,47 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 }
             }
 
+        case "set_execution_engine":
+            if let raw = json["execution_engine"] as? String,
+               let mode = ExecutionEngineMode.parse(raw) {
+                let flashCfg = json["flashcua_config"] as? [String: Any]
+                self.setFlashCUAModeSnapshot(mode == .flashcua)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let flashCfg {
+                        await self.engineRouter.updateFlashConfig(flashCfg, applyIfActive: false)
+                    }
+                    await self.engineRouter.switchEngine(to: mode, isStopped: OverlayHUD.shared.isStopped)
+                }
+            }
+
+        case "flashcua_config":
+            if let cfg = json["config"] as? [String: Any] {
+                Task { @MainActor [weak self] in
+                    await self?.engineRouter.updateFlashConfig(cfg, applyIfActive: true)
+                }
+            }
+
+        case "flashcua_say":
+            if let text = json["text"] as? String, !text.isEmpty {
+                let runId = json["run_id"] as? String
+                Task { @MainActor in
+                    FlashCUAEngine.shared.say(text, runId: runId)
+                }
+            }
+
+        case "flashcua_stop":
+            Task { @MainActor in
+                FlashCUAEngine.shared.stopCurrentTurn()
+            }
+
         case "hud_state":
             let speechProb = json["speech_prob"] as? Double ?? 0.0
             let inSpeech = json["in_speech"] as? Bool ?? false
             let running = json["running_task"] as? String
             aiRunningLock.lock()
             aiRunningSnapshot = (running != nil && !running!.isEmpty)
+            let isFlashMode = isFlashCUAModeSnapshot
             aiRunningLock.unlock()
             let stepText = json["step_text"] as? String
             let queuedCount = json["queued_count"] as? Int ?? 0
@@ -403,12 +537,13 @@ final class HostAppController: NSObject, NSApplicationDelegate {
             let vpArmed = json["voiceprint_armed"] as? Bool ?? false
             let pendingConfirm = json["pending_confirmation"] as? String
             ScreenObserver.shared.setPreindexSuppressed(
-                (running != nil && !running!.isEmpty) || (pendingConfirm != nil && !pendingConfirm!.isEmpty)
+                isFlashMode || (running != nil && !running!.isEmpty) || (pendingConfirm != nil && !pendingConfirm!.isEmpty)
             )
             let cursorless = json["cursorless"] as? Bool ?? false
             let dryRun = json["dry_run"] as? Bool ?? false
             let continuousExecution = json["continuous_execution"] as? Bool ?? true
             let voiceEngineRaw = json["voice_engine"] as? String
+            let execEngineRaw = json["execution_engine"] as? String
             let micOK = speechEngine.hasMicrophonePermission()
             let screenOK = ScreenObserver.shared.hasScreenCapturePermission()
             let axOK = ActionExecutor.shared.hasAccessibilityPermission()
@@ -423,6 +558,11 @@ final class HostAppController: NSObject, NSApplicationDelegate {
                 if let raw = voiceEngineRaw, let mode = VoiceEngineMode.parse(raw) {
                     OverlayHUD.shared.updateVoiceEngineMode(mode)
                 }
+                if let raw = execEngineRaw, let mode = ExecutionEngineMode.parse(raw), mode != self.engineRouter.currentMode {
+                    self.setFlashCUAModeSnapshot(mode == .flashcua)
+                    await self.engineRouter.switchEngine(to: mode, isStopped: OverlayHUD.shared.isStopped)
+                }
+                self.engineRouter.setDryRun(dryRun)
                 OverlayHUD.shared.updateModes(
                     cursorless: cursorless,
                     dryRun: dryRun,
@@ -932,6 +1072,23 @@ func runSelfTest() -> Never {
             && ScreenObserver.shouldPreindex(isStreaming: true, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0.8, now: 1.0, activatedPID: 200, ownPID: 100) == false
             && ScreenObserver.shouldPreindex(isStreaming: false, isPreindexing: false, suppressed: false, activeActions: 0, lastTs: 0, now: 1.0, activatedPID: 200, ownPID: 100) == false
 
+        // FlashCUA isolated engine RIL parser & validation self-test
+        var rilReader = FlashRilReader()
+        var rilSteps: [FlashRilStep] = []
+        for chunk in ["«click!511,41", "3>type!\"你好\\u00abX\\u00bb", "\">done!\"ok\"»"] {
+            rilSteps.append(contentsOf: rilReader.feed(Substring(chunk)))
+        }
+        let endingOK = FlashRilReader.parseEnding("«done!\"完成\"»")?.summary == "完成"
+            && FlashRilReader.parseEnding("«fail!\"err\"»")?.failed == true
+        let validationOK = FlashHands.problem(.event("click", ["10", "20"], [])) == nil
+            && FlashHands.problem(.event("click", ["bad", "20"], [])) != nil
+            && FlashHands.problem(.event("bogus", [], [])) != nil
+        let flashcuaRilSelfTestPassed = rilSteps == [
+            .event("click", ["511", "413"], []),
+            .text("你好«X»"),
+            .event("done", ["ok"], [])
+        ] && endingOK && validationOK
+
         let report: [String: Any] = [
             "permissions": [
                 "microphone": micOK,
@@ -975,6 +1132,7 @@ func runSelfTest() -> Never {
             "dirtyRectOCRPassed": dirtyRectOCRPassed,
             "frameHashPassed": frameHashPassed,
             "preindexGatePassed": preindexGatePassed,
+            "flashcuaRilSelfTestPassed": flashcuaRilSelfTestPassed,
             "audioInputDevicesCount": inputDevices.count,
             "audioOutputDevicesCount": outputDevices.count,
             "somDebugImagePath": somTest.somImagePath,
@@ -1011,6 +1169,7 @@ func runSelfTest() -> Never {
             && dirtyRectOCRPassed
             && frameHashPassed
             && preindexGatePassed
+            && flashcuaRilSelfTestPassed
         ) ? 0 : 1
         sem.signal()
     }

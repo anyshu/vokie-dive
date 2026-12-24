@@ -12,6 +12,8 @@ This repository adapts selected algorithms and design patterns from the followin
   - Adapted: localized macOS Dock (`com.apple.dock` / `程序坞`) and hardware cursor sprite (`kCGCursorWindowLevelKey`) window filtering (`isSystemOverlayOrCursorWindow`) in `macos-host/Sources/SkydiveHost/ScreenObserver.swift`.
 - **localdive** (https://github.com/EschatiaLabs/localdive) — MIT License, Copyright (c) 2026 EschatiaLabs.
   - Adapted: localized system authorization dialog detection (`is_system_auth_dialog`) in `python/orchestrator.py`; non-loopback plaintext HTTP API key rejection (`validate_remote_endpoint_security`) and reasoning-model probe token budget in `python/vlm_brain.py`.
+- **FlashCUA** (https://github.com/Pranjal2041/FlashCUA) — Copyright (c) 2026 Pranjal Aggarwal & Sean Welleck, Carnegie Mellon University (with internal customizations from `gitbfb/main` @ `0e33fe9`).
+  - Integrated as an isolated optional execution engine: Rust QUIC+FEC transport (`native/livenet/`), C FFI bridge (`macos-host/Sources/CLiveNet/`), Swift streaming RIL/HEVC/overlay/execution engine (`macos-host/Sources/FlashCUAEngine/`), and standalone Python wire/RIL/OpenAI-bridge package (`python/flashcua/`). Note: upstream repository does not include a separate LICENSE file.
 
 ## MIT License
 

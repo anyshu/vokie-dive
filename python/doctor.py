@@ -11,11 +11,16 @@ import sys
 from typing import Any
 
 import httpx
+import importlib.util
 
 from redact import redact_obj, redact_text
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 HOST_APP = ROOT_DIR / "macos-host" / ".build" / "release" / "SkydiveHost.app"
+LIVENET_A = ROOT_DIR / "native" / "livenet" / "target" / "release" / "liblivenet.a"
+LIVENET_DYLIB = ROOT_DIR / "native" / "livenet" / "target" / "release" / "liblivenet_mac.dylib"
+if not LIVENET_DYLIB.exists():
+    LIVENET_DYLIB = ROOT_DIR / "native" / "livenet" / "target" / "release" / "liblivenet.dylib"
 DEFAULT_JEV_URL = os.environ.get("SKYDIVE_JEV_HTTP", "http://127.0.0.1:18761").rstrip("/")
 DEFAULT_ORCH_URL = os.environ.get("SKYDIVE_ORCHESTRATOR_HTTP", "http://127.0.0.1:18762").rstrip("/")
 
@@ -66,6 +71,13 @@ def run_diagnostics(
     jev_info: dict[str, Any] = {"ok": False, "url": jev_url, "error": "", "hint": ""}
     orch_info: dict[str, Any] = {"ok": False, "url": orch_url, "error": "", "hint": ""}
     vlm_info: dict[str, Any] = {"ok": False, "config": {}}
+    flashcua_info: dict[str, Any] = {
+        "ok": False,
+        "livenet_static_exists": LIVENET_A.exists(),
+        "livenet_dylib_exists": LIVENET_DYLIB.exists(),
+        "pyav_available": importlib.util.find_spec("av") is not None,
+        "config": {},
+    }
     notes_info: dict[str, Any] = {"ok": False, "apps_count": 0}
 
     with httpx.Client(timeout=timeout_sec) as client:
@@ -88,6 +100,8 @@ def run_diagnostics(
             orch_info["vlm_backend"] = st.get("vlm_backend", "")
             orch_info["vlm_model"] = st.get("vlm_model", "")
             orch_info["voice_engine"] = st.get("voice_engine", "")
+            orch_info["execution_engine"] = st.get("execution_engine", "classic")
+            orch_info["flashcua_status"] = st.get("flashcua_status", {})
             orch_info["modes"] = {
                 "cursorless": bool(st.get("cursorless")),
                 "dry_run": bool(st.get("dry_run")),
@@ -108,6 +122,14 @@ def run_diagnostics(
                     vlm_info["config"] = redact_obj(rv.json())
             except Exception as exc:
                 vlm_info["error"] = redact_text(str(exc))
+
+            try:
+                rf = client.get(f"{orch_url}/flashcua-config")
+                if rf.status_code == 200:
+                    flashcua_info["ok"] = True
+                    flashcua_info["config"] = redact_obj(rf.json())
+            except Exception as exc:
+                flashcua_info["error"] = redact_text(str(exc))
 
             try:
                 rn = client.get(f"{orch_url}/app-notes")
@@ -137,6 +159,7 @@ def run_diagnostics(
         "jev_worker": jev_info,
         "orchestrator": orch_info,
         "vlm_config": vlm_info,
+        "flashcua": flashcua_info,
         "app_notes": notes_info,
         "hints": hints,
     }
@@ -157,10 +180,17 @@ def _format_human(report: dict[str, Any]) -> str:
         f"[{'OK' if host['exists'] and host['signed'] else 'WARN'}] SkydiveHost.app: {host['summary']}",
         f"[{'OK' if jev['ok'] else 'DOWN'}] jev_worker ({jev['url']}): {'healthy' if jev['ok'] else jev.get('error', 'unreachable')}",
     ]
+    fc = report.get("flashcua") or {}
+    lines.append(
+        f"[{'OK' if fc.get('livenet_static_exists') and fc.get('livenet_dylib_exists') else 'WARN'}] "
+        f"FlashCUA livenet: static={fc.get('livenet_static_exists')}, dylib={fc.get('livenet_dylib_exists')}, "
+        f"pyav={fc.get('pyav_available')}"
+    )
     if orch["ok"]:
         lines.append(
             f"[OK] orchestrator ({orch['url']}): host={'connected' if orch['host_connected'] else 'disconnected'}, "
             f"jev={'connected' if orch['jev_connected'] else 'disconnected'}, "
+            f"engine={orch.get('execution_engine', 'classic')}, "
             f"vlm={orch['vlm_backend']}/{orch['vlm_model']}, "
             f"voice={orch['voice_engine']}, skills={orch['skill_cache_count']}"
         )

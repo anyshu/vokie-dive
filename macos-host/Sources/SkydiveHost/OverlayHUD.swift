@@ -35,6 +35,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     var onSelectMicrophone: ((String) -> Void)?
     var onSelectOutputSpeaker: ((String) -> Void)?
     var onSelectVoiceEngine: ((VoiceEngineMode) -> Void)?
+    var onSelectExecutionEngine: ((ExecutionEngineMode) -> Void)?
     var onRequestPermissions: ((Bool) -> Void)?
 
     private var panel: NSPanel!
@@ -67,9 +68,11 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     private var isDryRun = false
     private var isContinuousExecution = true
     private var currentVoiceEngineMode: VoiceEngineMode = .vokie
+    private var currentExecutionEngineMode: ExecutionEngineMode = .classic
     private var statusItem: NSStatusItem?
     private var micSubmenu: NSMenu?
     private var speakerSubmenu: NSMenu?
+    private var executionEngineSubmenu: NSMenu?
     private var voiceEngineSubmenu: NSMenu?
     private var cursorlessMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
@@ -132,14 +135,15 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     }
 
     private func refreshStatusBarTitle() {
+        let base = currentExecutionEngineMode == .flashcua ? "✦ Vokie Dive · Flash" : "✦ Vokie Dive"
         if isStopped {
-            statusItem?.button?.title = "✦ Vokie Dive ⏹"
+            statusItem?.button?.title = "\(base) ⏹"
         } else if isAIRunningTask {
-            statusItem?.button?.title = "✦ Vokie Dive ▶"
+            statusItem?.button?.title = "\(base) ▶"
         } else if isMuted {
-            statusItem?.button?.title = "✦ Vokie Dive 🔇"
+            statusItem?.button?.title = "\(base) 🔇"
         } else {
-            statusItem?.button?.title = "✦ Vokie Dive"
+            statusItem?.button?.title = base
         }
     }
 
@@ -182,6 +186,13 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         menu.addItem(speakerMenuItem)
         speakerSubmenu = spkSub
 
+        let execEngineMenuItem = NSMenuItem(title: "操控引擎 (Engine)", action: nil, keyEquivalent: "")
+        let eeSub = NSMenu(title: "操控引擎 (Engine)")
+        execEngineMenuItem.submenu = eeSub
+        menu.addItem(execEngineMenuItem)
+        executionEngineSubmenu = eeSub
+        rebuildExecutionEngineSubmenu()
+
         let voiceEngineMenuItem = NSMenuItem(title: "语音引擎 (ASR)", action: nil, keyEquivalent: "")
         let veSub = NSMenu(title: "语音引擎 (ASR)")
         voiceEngineMenuItem.submenu = veSub
@@ -190,7 +201,7 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
         rebuildVoiceEngineSubmenu()
 
         let vlmSettingsItem = NSMenuItem(
-            title: "🧠 VLM 大脑设置...",
+            title: "🧠 引擎与模型设置...",
             action: #selector(handleMenuOpenVLMSettings),
             keyEquivalent: ","
         )
@@ -857,6 +868,42 @@ final class OverlayHUD: NSObject, NSTextFieldDelegate, NSMenuDelegate {
     @objc private func handleSpeakerMenuItemSelected(_ sender: NSMenuItem) {
         let uid = (sender.representedObject as? String) ?? ""
         onSelectOutputSpeaker?(uid)
+    }
+
+    @objc private func handleExecutionEngineMenuItemSelected(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = ExecutionEngineMode.parse(raw) else { return }
+        updateExecutionEngineMode(mode)
+        onSelectExecutionEngine?(mode)
+    }
+
+    private func rebuildExecutionEngineSubmenu() {
+        guard let sub = executionEngineSubmenu else { return }
+        sub.removeAllItems()
+        let entries: [(ExecutionEngineMode, String)] = [
+            (.classic, "🧠 Vokie Dive 原生引擎 (Classic / SoM)"),
+            (.flashcua, "⚡️ FlashCUA 实时引擎 (RIL / QUIC)")
+        ]
+        for (mode, title) in entries {
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(handleExecutionEngineMenuItemSelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (mode == currentExecutionEngineMode) ? .on : .off
+            sub.addItem(item)
+        }
+    }
+
+    func updateExecutionEngineMode(_ mode: ExecutionEngineMode) {
+        currentExecutionEngineMode = mode
+        rebuildExecutionEngineSubmenu()
+        let classicActive = (mode == .classic)
+        cursorlessMenuItem?.isEnabled = classicActive
+        continuousMenuItem?.isEnabled = classicActive
+        refreshStatusBarTitle()
     }
 
     @objc private func handleVoiceEngineMenuItemSelected(_ sender: NSMenuItem) {

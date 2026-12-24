@@ -31,6 +31,23 @@ if [[ ! -x "$PY" ]]; then
 fi
 
 if [[ $HEADLESS -eq 0 ]]; then
+  LIVENET_DIR="$ROOT_DIR/native/livenet"
+  LIVENET_A="$LIVENET_DIR/target/release/liblivenet.a"
+  LIVENET_DYLIB="$LIVENET_DIR/target/release/liblivenet.dylib"
+  LIVENET_MAC_DYLIB="$LIVENET_DIR/target/release/liblivenet_mac.dylib"
+  if [[ ! -f "$LIVENET_A" || ! -f "$LIVENET_DYLIB" || -n "$(find "$LIVENET_DIR/Cargo.toml" "$LIVENET_DIR/src" -newer "$LIVENET_A" -print -quit 2>/dev/null)" ]]; then
+    echo "Building native/livenet..."
+    (cd "$LIVENET_DIR" && env -u MACOSX_DEPLOYMENT_TARGET cargo build --release --locked)
+  fi
+  if [[ ! -f "$LIVENET_MAC_DYLIB" || "$LIVENET_A" -nt "$LIVENET_MAC_DYLIB" ]]; then
+    echo "Linking liblivenet_mac.dylib..."
+    clang -dynamiclib -arch arm64 -mmacosx-version-min=14.0 \
+      -Wl,-force_load,"$LIVENET_A" \
+      -framework Security -framework CoreFoundation -lSystem -liconv -lm \
+      -install_name @rpath/liblivenet_mac.dylib \
+      -o "$LIVENET_MAC_DYLIB"
+  fi
+
   NEED_BUILD=0
   if [[ ! -x "$HOST_BIN" ]]; then
     NEED_BUILD=1
@@ -119,7 +136,7 @@ else
   OPEN_ENV_ARGS=()
   while IFS='=' read -r k v; do
     case "$k" in
-      SKYDIVE_*|VOKIE_*|OPENAI_*|PATH)
+      SKYDIVE_*|FLASHCUA_*|VOKIE_*|OPENAI_*|PATH)
         OPEN_ENV_ARGS+=(--env "${k}=${v}")
         ;;
     esac
